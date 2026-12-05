@@ -193,8 +193,11 @@ voltasm/
 
 ---
 
-## Upstream Attribution & License
+## License & Upstream Attribution
 
-Derived under the MIT License from [`alesha-pro/llm.asm`](https://github.com/alesha-pro/llm.asm)
-(base commit `cb3d23c`, `Copyright (c) 2026 Alexey Fateev`). See [`NOTICE`](NOTICE) for exact
-file-by-file provenance and [`LICENSE`](LICENSE) for the full MIT License text.
+`voltasm` is released under the [MIT License](LICENSE) (`Copyright (c) 2026 Midhat Nashar`).
+
+Portions of the zero-libc x86-64 host runtime, initial NVRM skeleton, and `SM86`/`SM89`
+SASS toolchain originate from [`alesha-pro/llm.asm`](https://github.com/alesha-pro/llm.asm)
+(base commit `cb3d23c`, MIT License). See [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)
+for the preserved upstream MIT license text and [`NOTICE`](NOTICE) for exact file-by-file provenance.

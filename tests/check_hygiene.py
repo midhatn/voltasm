@@ -38,18 +38,33 @@ def strip_code_spans(line):
 
 
 def check_required_files(errors):
-    for rel in ("LICENSE", "NOTICE", "README.md", "CHANGELOG.md", "Makefile", "toolchain/PROVENANCE.json"):
+    for rel in (
+        "LICENSE",
+        "THIRD_PARTY_LICENSES.md",
+        "NOTICE",
+        "README.md",
+        "CHANGELOG.md",
+        "Makefile",
+        "toolchain/PROVENANCE.json",
+    ):
         p = REPO_ROOT / rel
         if not p.is_file() or p.stat().st_size == 0:
             errors.append(f"missing or empty required file: {rel}")
 
     lic = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8") if (REPO_ROOT / "LICENSE").is_file() else ""
-    for holder in ("Alexey Fateev", "Midhat Nashar"):
-        if holder not in lic:
-            errors.append(f"LICENSE missing copyright holder: {holder}")
+    if "Midhat Nashar" not in lic:
+        errors.append("LICENSE missing copyright holder: Midhat Nashar")
+
+    third_party = (
+        (REPO_ROOT / "THIRD_PARTY_LICENSES.md").read_text(encoding="utf-8")
+        if (REPO_ROOT / "THIRD_PARTY_LICENSES.md").is_file()
+        else ""
+    )
+    if "Alexey Fateev" not in third_party or "Permission is hereby granted, free of charge" not in third_party:
+        errors.append("THIRD_PARTY_LICENSES.md missing upstream MIT notice for Alexey Fateev")
 
     notice = (REPO_ROOT / "NOTICE").read_text(encoding="utf-8") if (REPO_ROOT / "NOTICE").is_file() else ""
-    if "alesha-pro/llm.asm" not in notice or "cb3d23c" not in notice:
+    if "alesha-pro/llm.asm" not in notice or "cb3d23c" not in notice or "Alexey Fateev" not in notice:
         errors.append("NOTICE missing upstream attribution to alesha-pro/llm.asm @ cb3d23c")
 
 
