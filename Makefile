@@ -132,6 +132,7 @@ $(BUILD)/test_nvlink: $(BUILD)/nvrm.o $(BUILD)/test_nvlink.o
 verify-static: voltasm $(BUILD)/voltasm-prof $(BUILD)/test_hello $(BUILD)/test_nvlink
 	bash tests/verify_static_elf.sh $^
 	./voltasm --help | grep -q '^Usage: voltasm '
+	./$(BUILD)/voltasm-prof --help | grep -q '^Usage: voltasm '
 
 test: $(BUILD)/kernels_all_q38.o voltasm | $(BUILD)
 	PYTHONPATH=toolchain $(PYTHON) -B -m unittest discover -s tests -v

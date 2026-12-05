@@ -119,7 +119,7 @@ make clean && make all prof
 ./voltasm -m Qwen3.8-27B-V100-FP6-Diamond \
   --dflash2 Qwen3.8-27B-V100-FP6-Diamond/dflash2 --frspec 64k --raw -p "The capital of France is" -n 128
 
-# 3. Native Zero-VRAM Vision + Lossless DFlash2 (11,814 MiB/GPU; 0.00 MiB explicit ViT VRAM)
+# 3. Native Zero-VRAM Vision + Lossless DFlash2 (0.00 MiB explicit ViT VRAM; +2 MiB/GPU UVM PTE over text baseline)
 ./voltasm -m Qwen3.8-27B-V100-FP6-Diamond \
   --dflash2 Qwen3.8-27B-V100-FP6-Diamond/dflash2 \
   --image ocr_code_576.ppm -p "Read every line of text and code in this image verbatim." -n 128

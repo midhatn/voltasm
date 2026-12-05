@@ -279,6 +279,27 @@ class VoltasmBinaryAnd216KernelTests(unittest.TestCase):
         self.assertEqual(r_empty.returncode, 1)
         self.assertTrue(r_empty.stdout.startswith("Usage: voltasm "), r_empty.stdout)
 
+        # --help after another flag exits 0; -p consumes "--help" as prompt text (missing model -> rc=1)
+        r_after = subprocess.run([str(exe), "-m", "fake_model", "--help"], capture_output=True, text=True)
+        self.assertEqual(r_after.returncode, 0, r_after.stderr)
+        self.assertTrue(r_after.stdout.startswith("Usage: voltasm "), r_after.stdout)
+
+        r_prompt_help = subprocess.run([str(exe), "-p", "--help"], capture_output=True, text=True)
+        self.assertEqual(r_prompt_help.returncode, 1)
+        self.assertTrue(r_prompt_help.stdout.startswith("Usage: voltasm "), r_prompt_help.stdout)
+
+        # Bounds and enum validation fail closed with Usage (rc=1)
+        for bad_args in (["-m", "fake", "--max-seq", "511"], ["-m", "fake", "--max-seq", "262145"], ["-m", "fake", "--frspec", "128k"]):
+            r_bad = subprocess.run([str(exe), *bad_args], capture_output=True, text=True)
+            self.assertEqual(r_bad.returncode, 1, f"expected rc=1 for {bad_args}")
+            self.assertTrue(r_bad.stdout.startswith("Usage: voltasm "), r_bad.stdout)
+
+        prof = REPO_ROOT / "build/voltasm-prof"
+        if prof.is_file():
+            r_prof = subprocess.run([str(prof), "--help"], capture_output=True, text=True)
+            self.assertEqual(r_prof.returncode, 0, r_prof.stderr)
+            self.assertTrue(r_prof.stdout.startswith("Usage: voltasm "), r_prof.stdout)
+
     @unittest.skipUnless(
         (REPO_ROOT / "build/kernels_all_q38.o").is_file()
         and (REPO_ROOT / "voltasm").is_file()

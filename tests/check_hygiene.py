@@ -28,12 +28,14 @@ SELF_EXEMPT = {"tests/check_hygiene.py"}
 PROSE_DOCS = [
     "README.md",
     "CHANGELOG.md",
+    "THIRD_PARTY_LICENSES.md",
+    "NOTICE",
     "toolchain/README.md",
     "examples/README.md",
 ]
 
 DOC_BANNED_PATTERNS = [
-    ("banned-post-ampere-arch", re.compile(r"\b(?:SM89|SM90|Hopper|Ada\s+Lovelace)\b", re.I)),
+    ("banned-post-ampere-arch", re.compile(r"\b(?:SM89|SM90|Hopper|Ada(?:\s+Lovelace)?|AD10\d|H100|H200)\b", re.I)),
     ("unverified-xid-claim", re.compile(r"0`?\s+new\s+(?:kernel\s+)?Xids", re.I)),
     ("old-binary-name", re.compile(r"\basm-llm-qwen38(?:-prof)?\b")),
 ]
