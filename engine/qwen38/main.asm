@@ -2,8 +2,8 @@
 ; main.asm - CLI Driver for Pure-NASM + Volta SM70 SASS Qwen3.8-27B --tp 2
 ;
 ; Usage:
-;   asm-llm-qwen38 <model.gguf> [-p "prompt"] [-n gen_toks] [--raw] [--tokens]
-;                               [--bench-pp B] [--bench-iters N] [--bench-warm W]
+;   voltasm [-m] <model.gguf|diamond_dir> [-p "prompt"] [-n gen_toks] [--image path.ppm]
+;           [--dflash2 df2.gguf|dir] [--raw] [--tokens] [--bench-pp B]
 ;
 ; Zero libc. Zero libcuda.so. Static ELF binary built only with nasm + ld.
 ; ============================================================================
@@ -18,12 +18,27 @@ extern q38_gguf_load, q38_engine_init, q38_engine_reset, q38_forward_batch
 extern df2_gguf_load, q38_df2_ingest_tap_slice, q38_df2_begin_decode
 extern q38_df2_step, q38_df2_commit_meta, q38_df2_flush
 extern g_df2_steps, g_df2_acc_total, g_df2_draft_ns, g_df2_verify_ns
+extern st_vfp6_load_dir
+extern g_vfp6_dir, g_tok_gguf_path, g_prompt_ids_str
+extern g_kv_q8, g_kv_fp16_force, g_max_seq, g_rope_fp64, g_kv_fp16_valid_end
+extern g_frspec_m, g_sam_enabled, g_sam_min_len, g_spec_auto
+extern g_embed_host
+extern g_sam_steps, g_sam_acc_total, g_sam_draft_toks, g_plain_steps
+extern g_df2_last_verify_b, g_df2_last_mode, g_df2_last_k
+extern g_df2_last_draft_ns, g_df2_last_verify_ns
+extern q38_sam_init, q38_sam_reset, q38_sam_feed_prompt
+extern q38_sam_step_anchor, q38_sam_on_step_done, q38_sam_record_commit
+extern g_vis_mmproj_path, g_vis_dump_emb_path
+extern g_vis_resident, g_vis_max_pixels, g_vis_max_patches
+extern g_vis_n_images, g_vis_img_paths, g_vis_img_nm
+extern g_vis_rope_delta, g_vis_last_ns, g_vis_last_hits, g_vis_last_patches, g_vis_last_merged
+extern q38_vision_prepare_images, q38_vision_encode_all, q38_vision_setup_mrope
 %ifdef PROFILE_QMD
 extern q38_print_profile
 %endif
 extern sys_clock_ns, sys_exit_group
 extern sys_write_str, sys_print_u64
-extern str_eq, parse_u64, write_f64_2dp
+extern str_eq, str_len, parse_u64, write_f64_2dp, sys_munmap
 %ifdef DUMP_DF2_TAPS
 extern g_tap_dump_va, sys_openat_wr, sys_write_all, sys_close
 %endif
@@ -32,8 +47,11 @@ extern q38_dump_gdn_state
 %endif
 
 section .rodata
-m_usage:    db "Usage: asm-llm-qwen38 <model.gguf> [-p prompt] [-n N] [--raw] [--tokens] [--dflash2 df2.gguf] [--bench-pp B]", 10, 0
+m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--kv-q8|--kv-fp16] [--max-seq N] [--rope-fp64] [--embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--bench-pp B]", 10, 0
+m_fl_help:  db "--help", 0
+m_fl_h:     db "-h", 0
 m_def_p:    db "The capital of France is", 0
+m_fl_m:     db "-m", 0
 m_fl_p:     db "-p", 0
 m_fl_n:     db "-n", 0
 m_fl_raw:   db "--raw", 0
@@ -47,6 +65,49 @@ m_fl_rep:   db "--repeat", 0
 m_fl_t2:    db "--turn2", 0
 m_fl_draw:  db "--decode-raw", 0
 m_fl_dcmp:  db "--decode-compact", 0
+m_fl_vfp6:  db "--vfp6", 0
+m_fl_tokg:  db "--tokenizer", 0
+m_fl_pids:  db "--prompt-ids", 0
+m_fl_kvq8:  db "--kv-q8", 0
+m_fl_kv16:  db "--kv-fp16", 0
+m_fl_mseq:  db "--max-seq", 0
+m_fl_rf64:  db "--rope-fp64", 0
+m_fl_frsp:  db "--frspec", 0
+m_fl_sam:   db "--sam", 0
+m_fl_sml:   db "--sam-min-len", 0
+m_fl_spec:  db "--spec", 0
+m_fl_ehst:  db "--embed-host", 0
+m_fl_img:   db "--image", 0
+m_fl_mmp:   db "--mmproj", 0
+m_fl_dve:   db "--dump-vision-emb", 0
+m_fl_vres:  db "--vision-resident", 0
+m_fl_vmpx:  db "--vision-max-pixels", 0
+m_fl_vmpt:  db "--vision-max-patches", 0
+m_vis_x:    db "X", 0
+m_vis_y:    db "Y", 0
+m_vis_tag:  db "<image>", 0
+m_vs_st:    db "<|vision_start|>", 0
+m_vs_en:    db "<|vision_end|>", 0
+m_vs_ip:    db "<|image_pad|>", 0
+m_vs_vp:    db "<|video_pad|>", 0
+m_vis_h1:   db "[Vision] ", 0
+m_vis_h2:   db " ms (hits=", 0
+m_vis_sl:   db "/", 0
+m_vis_h3:   db ", patches=", 0
+m_vis_h4:   db ", merged=", 0
+m_vis_h5:   db ", rope_delta=", 0
+m_vis_min:  db "-", 0
+m_vis_end:  db ")", 10, 0
+m_val_32k:  db "32k", 0
+m_val_64k:  db "64k", 0
+m_val_off:  db "off", 0
+m_val_auto: db "auto", 0
+m_val_sam:  db "sam", 0
+m_suf_st:   db ".safetensors", 0
+m_sam_h1:   db "M8-SAM:  steps=", 0
+m_sam_h2:   db " acc=", 0
+m_sam_h3:   db " draft_toks=", 0
+m_sam_h4:   db " plain_steps=", 0
 %ifdef DUMP_DF2_TAPS
 m_fl_dump:  db "--dump-taps", 0
 %endif
@@ -106,11 +167,16 @@ cfg_dst_path:   resq 1
 %endif
 
 alignb 16
-prompt_buf:     resd 4096
-gen_buf:        resd 4096
+prompt_buf:     resd 262144
+gen_buf:        resd 262144
 one_tok:        resd 4
 df2_vids:       resd 8
 df2_ttoks:      resd 8
+cfg_has_tok:    resq 1
+main_stat_buf:  resb 160
+vis_tmp_tok1:   resd 64
+vis_tmp_tok2:   resd 64
+vis_seg_buf:    resb 65536
 
 section .text
 global _start
@@ -131,6 +197,25 @@ _start:
     mov     qword [rel cfg_turn2], 0
     mov     dword [rel g_decode_raw], 0
     mov     dword [rel g_decode_compact], 0
+    mov     qword [rel g_vfp6_dir], 0
+    mov     qword [rel g_tok_gguf_path], 0
+    mov     qword [rel g_prompt_ids_str], 0
+    mov     dword [rel g_kv_q8], 0
+    mov     dword [rel g_kv_fp16_force], 0
+    mov     dword [rel g_max_seq], 4096
+    mov     dword [rel g_rope_fp64], 0
+    mov     dword [rel g_frspec_m], 0
+    mov     dword [rel g_sam_enabled], 0
+    mov     dword [rel g_sam_min_len], 10
+    mov     dword [rel g_spec_auto], 0
+    mov     dword [rel g_embed_host], 0
+    mov     qword [rel cfg_has_tok], 0
+    mov     qword [rel g_vis_mmproj_path], 0
+    mov     qword [rel g_vis_dump_emb_path], 0
+    mov     dword [rel g_vis_resident], 0
+    mov     dword [rel g_vis_max_pixels], 16777216
+    mov     dword [rel g_vis_max_patches], 65536
+    mov     dword [rel g_vis_n_images], 0
 %ifdef DUMP_GDN_STATE
     mov     qword [rel cfg_dst_path], 0
 %endif
@@ -140,19 +225,48 @@ _start:
 %endif
 
     ; Parse argc/argv from initial stack: [rsp]=argc, [rsp+8]=argv[0], [rsp+16]=argv[1]...
+    mov     qword [rel cfg_model], 0
     mov     r12, [rsp]                          ; argc
     lea     r13, [rsp + 8]                      ; argv
     cmp     r12, 2
     jl      .usage
-    mov     rax, [r13 + 8]
-    mov     [rel cfg_model], rax
-    mov     rbx, 2
+    mov     rbx, 1
 
 .arg_lp:
     cmp     rbx, r12
     jge     .args_done
     mov     r14, [r13 + rbx*8]
 
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_help]
+    call    str_eq
+    test    rax, rax
+    jnz     .help
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_h]
+    call    str_eq
+    test    rax, rax
+    jnz     .help
+
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_m]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_pos_model
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rax, [r13 + rbx*8]
+    mov     [rel cfg_model], rax
+    jmp     .arg_next
+.chk_pos_model:
+    cmp     qword [rel cfg_model], 0
+    jne     .chk_p
+    cmp     byte [r14], '-'
+    je      .chk_p
+    mov     [rel cfg_model], r14
+    jmp     .arg_next
+.chk_p:
     mov     rdi, r14
     lea     rsi, [rel m_fl_p]
     call    str_eq
@@ -175,6 +289,10 @@ _start:
     jge     .usage
     mov     rdi, [r13 + rbx*8]
     call    parse_u64
+    cmp     rax, 262144
+    jbe     .ngen_ok
+    mov     rax, 262144
+.ngen_ok:
     mov     [rel cfg_n_gen], rax
     jmp     .arg_next
 .chk_raw:
@@ -295,8 +413,251 @@ _start:
     lea     rsi, [rel m_fl_dcmp]
     call    str_eq
     test    rax, rax
-    jz      .chk_extra_fl
+    jz      .chk_pr3_flags
     mov     dword [rel g_decode_compact], 1
+    jmp     .arg_next
+.chk_pr3_flags:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_vfp6]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_tokg
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rax, [r13 + rbx*8]
+    mov     [rel g_vfp6_dir], rax
+    jmp     .arg_next
+.chk_tokg:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_tokg]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_pids
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rax, [r13 + rbx*8]
+    mov     [rel g_tok_gguf_path], rax
+    jmp     .arg_next
+.chk_pids:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_pids]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_kvq8
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rax, [r13 + rbx*8]
+    mov     [rel g_prompt_ids_str], rax
+    jmp     .arg_next
+.chk_kvq8:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_kvq8]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_kv16
+    mov     dword [rel g_kv_q8], 1
+    jmp     .arg_next
+.chk_kv16:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_kv16]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_mseq
+    mov     dword [rel g_kv_q8], 0
+    mov     dword [rel g_kv_fp16_force], 1
+    jmp     .arg_next
+.chk_mseq:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_mseq]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_rf64
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_u64
+    cmp     rax, 512
+    jb      .usage
+    cmp     rax, 262144
+    ja      .usage
+    mov     [rel g_max_seq], eax
+    jmp     .arg_next
+.chk_rf64:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_rf64]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_frsp
+    mov     dword [rel g_rope_fp64], 1
+    jmp     .arg_next
+.chk_frsp:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_frsp]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_sam
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    push    rdi
+    lea     rsi, [rel m_val_32k]
+    call    str_eq
+    pop     rdi
+    test    rax, rax
+    jz      .fr_64
+    mov     dword [rel g_frspec_m], 16384
+    jmp     .arg_next
+.fr_64:
+    push    rdi
+    lea     rsi, [rel m_val_64k]
+    call    str_eq
+    pop     rdi
+    test    rax, rax
+    jz      .fr_off
+    mov     dword [rel g_frspec_m], 32768
+    jmp     .arg_next
+.fr_off:
+    lea     rsi, [rel m_val_off]
+    call    str_eq
+    test    rax, rax
+    jz      .usage
+    mov     dword [rel g_frspec_m], -1
+    jmp     .arg_next
+.chk_sam:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_sam]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_sml
+    mov     dword [rel g_sam_enabled], 1
+    jmp     .arg_next
+.chk_sml:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_sml]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_spec
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_u64
+    mov     [rel g_sam_min_len], eax
+    jmp     .arg_next
+.chk_spec:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_spec]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_ehst
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    push    rdi
+    lea     rsi, [rel m_val_auto]
+    call    str_eq
+    pop     rdi
+    test    rax, rax
+    jz      .sp_sam
+    mov     dword [rel g_spec_auto], 1
+    mov     dword [rel g_sam_enabled], 1
+    jmp     .arg_next
+.sp_sam:
+    lea     rsi, [rel m_val_sam]
+    call    str_eq
+    test    rax, rax
+    jz      .usage
+    mov     dword [rel g_sam_enabled], 1
+    jmp     .arg_next
+.chk_ehst:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_ehst]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_img
+    mov     dword [rel g_embed_host], 1
+    jmp     .arg_next
+.chk_img:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_img]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_mmp
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     eax, [rel g_vis_n_images]
+    cmp     eax, 64
+    jae     .usage
+    mov     rcx, [r13 + rbx*8]
+    lea     rdx, [rel g_vis_img_paths]
+    mov     [rdx + rax*8], rcx
+    inc     eax
+    mov     [rel g_vis_n_images], eax
+    jmp     .arg_next
+.chk_mmp:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_mmp]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_dve
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rax, [r13 + rbx*8]
+    mov     [rel g_vis_mmproj_path], rax
+    jmp     .arg_next
+.chk_dve:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_dve]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_vres
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rax, [r13 + rbx*8]
+    mov     [rel g_vis_dump_emb_path], rax
+    jmp     .arg_next
+.chk_vres:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_vres]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_vmpx
+    mov     dword [rel g_vis_resident], 1
+    jmp     .arg_next
+.chk_vmpx:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_vmpx]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_vmpt
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_u64
+    mov     [rel g_vis_max_pixels], eax
+    jmp     .arg_next
+.chk_vmpt:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_vmpt]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_extra_fl
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_u64
+    mov     [rel g_vis_max_patches], eax
     jmp     .arg_next
 .chk_extra_fl:
 %ifdef DUMP_DF2_TAPS
@@ -330,11 +691,81 @@ _start:
     jmp     .arg_lp
 
 .args_done:
-    ; 1. Load GGUF + Tokenizer
+    ; 1. Auto-detect Diamond .safetensors dir/file vs GGUF (zero GGUF regression!)
+    cmp     qword [rel g_vfp6_dir], 0
+    jne     .load_diamond
+    cmp     qword [rel cfg_model], 0
+    je      .usage
+    ; Check stat(cfg_model).st_mode -> S_IFDIR (0040000)
+    mov     eax, 4                              ; SYS_stat
+    mov     rdi, [rel cfg_model]
+    lea     rsi, [rel main_stat_buf]
+    syscall
+    test    rax, rax
+    js      .chk_st_suffix
+    mov     eax, [rel main_stat_buf + 24]       ; st_mode on x86-64 Linux struct stat
+    and     eax, 0xF000
+    cmp     eax, 0x4000                         ; S_IFDIR
+    je      .auto_is_diamond
+.chk_st_suffix:
+    ; Check if cfg_model ends with ".safetensors" (len 12)
+    mov     rdi, [rel cfg_model]
+    xor     ecx, ecx
+.sl_lp:
+    cmp     byte [rdi + rcx], 0
+    je      .sl_end
+    inc     rcx
+    jmp     .sl_lp
+.sl_end:
+    cmp     rcx, 12
+    jb      .load_gguf
+    lea     rdi, [rdi + rcx - 12]
+    lea     rsi, [rel m_suf_st]
+    call    str_eq
+    test    rax, rax
+    jz      .load_gguf
+.auto_is_diamond:
+    mov     rax, [rel cfg_model]
+    mov     [rel g_vfp6_dir], rax
+.load_diamond:
+    ; Default Q8_0_64 KV ON for Diamond unless --kv-fp16 was explicitly passed!
+    cmp     dword [rel g_kv_fp16_force], 0
+    jne     .dia_kv_ok
+    mov     dword [rel g_kv_q8], 1
+.dia_kv_ok:
+    mov     rdi, [rel g_vfp6_dir]
+    call    st_vfp6_load_dir
+    test    rax, rax
+    js      .die
+    ; Tokenizer: explicit --tokenizer <gguf> override OR native HF vocab.json + merges.txt!
+    mov     rdi, [rel g_tok_gguf_path]
+    test    rdi, rdi
+    jz      .dia_try_hftok
+    call    q38_gguf_load
+    test    rax, rax
+    js      .die
+    mov     qword [rel cfg_has_tok], 1
+    jmp     .load_done
+.dia_try_hftok:
+    mov     rdi, [rel g_vfp6_dir]
+    call    hf_load_tokenizer
+    test    rax, rax
+    js      .load_done
+    mov     qword [rel cfg_has_tok], 1
+    jmp     .load_done
+
+.load_gguf:
     mov     rdi, [rel cfg_model]
     call    q38_gguf_load
     test    rax, rax
     js      .die
+    mov     qword [rel cfg_has_tok], 1
+.load_done:
+    cmp     qword [rel cfg_has_tok], 0
+    jne     .eos_ok
+    lea     rax, [rel g_ctx]
+    mov     qword [rax + CTX_EOS_1], -1
+.eos_ok:
 
     ; 1b. Optional DFlash2 GGUF load BEFORE engine init
     mov     rdi, [rel cfg_df2_path]
@@ -350,15 +781,64 @@ _start:
     test    rax, rax
     js      .die
 
+    ; 2b. Load & smart-resize --image PPM files (no-op when text-only)
+    cmp     dword [rel g_vis_n_images], 0
+    je      .no_vis_prep
+    call    q38_vision_prepare_images
+    test    rax, rax
+    js      .die
+.no_vis_prep:
+
     ; Branch: --bench-pp B mode vs normal prompt generation mode!
     mov     r15, [rel cfg_bench_pp]
     test    r15, r15
     jnz     .do_bench_pp
 
     ; --- Normal Prompt + Generation Mode ---
+    mov     rsi, [rel g_prompt_ids_str]
+    test    rsi, rsi
+    jz      .enc_text_prompt
+    ; Parse CSV/whitespace-separated token IDs directly into prompt_buf (up to g_max_seq!)
+    xor     r12, r12
+    mov     ecx, [rel g_max_seq]
+.pid_lp:
+    movzx   eax, byte [rsi]
+    test    al, al
+    jz      .pid_done
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      .pid_skip
+    xor     edx, edx
+.pid_dig:
+    movzx   eax, byte [rsi]
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      .pid_store
+    imul    rdx, rdx, 10
+    add     rdx, rax
+    inc     rsi
+    jmp     .pid_dig
+.pid_store:
+    cmp     r12, rcx
+    jae     .pid_done
+    mov     [prompt_buf + r12*4], edx
+    inc     r12
+    jmp     .pid_lp
+.pid_skip:
+    inc     rsi
+    jmp     .pid_lp
+.pid_done:
+    test    r12, r12
+    jle     .die
+    jmp     .enc_done
+.enc_text_prompt:
+    cmp     qword [rel cfg_has_tok], 0
+    je      .die                                ; need --tokenizer <gguf> or --prompt-ids!
+    cmp     dword [rel g_vis_n_images], 0
+    jne     .enc_vis_prompt
     mov     rdi, [rel cfg_prompt]
     lea     rsi, [rel prompt_buf]
-    mov     edx, 4096
+    mov     edx, [rel g_max_seq]
     mov     rcx, [rel cfg_raw]
     xor     r8d, r8d                            ; think = 0
     mov     r9d, 1                              ; is_first_turn = 1
@@ -366,6 +846,17 @@ _start:
     test    rax, rax
     jle     .die
     mov     r12, rax                            ; n_prompt
+    jmp     .enc_done
+.enc_vis_prompt:
+    mov     rdi, [rel cfg_prompt]
+    lea     rsi, [rel prompt_buf]
+    mov     edx, [rel g_max_seq]
+    mov     rcx, [rel cfg_raw]
+    call    encode_multimodal_prompt
+    test    rax, rax
+    jle     .die
+    mov     r12, rax
+.enc_done:
 
     cmp     qword [rel cfg_tokens], 0
     je      .no_ptok
@@ -407,9 +898,11 @@ _start:
     call    q38_engine_reset
     cmp     qword [rel cfg_turn2], 0
     je      .rep_no_rst
+    cmp     dword [rel g_vis_n_images], 0
+    jne     .rep_reenc_vis
     mov     rdi, [rel cfg_prompt]
     lea     rsi, [rel prompt_buf]
-    mov     edx, 4096
+    mov     edx, [rel g_max_seq]
     mov     rcx, [rel cfg_raw]
     xor     r8d, r8d
     mov     r9d, 1
@@ -417,10 +910,88 @@ _start:
     test    rax, rax
     jle     .die
     mov     r12, rax
+    jmp     .rep_no_rst
+.rep_reenc_vis:
+    mov     rdi, [rel cfg_prompt]
+    lea     rsi, [rel prompt_buf]
+    mov     edx, [rel g_max_seq]
+    mov     rcx, [rel cfg_raw]
+    call    encode_multimodal_prompt
+    test    rax, rax
+    jle     .die
+    mov     r12, rax
 .rep_no_rst:
+    cmp     dword [rel g_vis_n_images], 0
+    je      .rep_no_vis
+    call    q38_vision_encode_all
+    test    rax, rax
+    js      .die
+    lea     rdi, [rel prompt_buf]
+    mov     esi, r12d
+    call    q38_vision_setup_mrope
+    test    rax, rax
+    js      .die
+    ; Print [Vision] timing & cache hit summary
+    lea     rdi, [rel m_vis_h1]
+    call    sys_write_str
+    mov     rax, [rel g_vis_last_ns]
+    cvtsi2sd xmm0, rax
+    divsd   xmm0, [rel d_1e6]
+    mov     edi, 1
+    call    write_f64_2dp
+    lea     rdi, [rel m_vis_h2]
+    call    sys_write_str
+    mov     edi, [rel g_vis_last_hits]
+    call    sys_print_u64
+    lea     rdi, [rel m_vis_sl]
+    call    sys_write_str
+    mov     edi, [rel g_vis_n_images]
+    call    sys_print_u64
+    lea     rdi, [rel m_vis_h3]
+    call    sys_write_str
+    mov     edi, [rel g_vis_last_patches]
+    call    sys_print_u64
+    lea     rdi, [rel m_vis_h4]
+    call    sys_write_str
+    mov     edi, [rel g_vis_last_merged]
+    call    sys_print_u64
+    lea     rdi, [rel m_vis_h5]
+    call    sys_write_str
+    mov     eax, [rel g_vis_rope_delta]
+    test    eax, eax
+    jns     .rep_vrd_pos
+    push    rax
+    lea     rdi, [rel m_vis_min]
+    call    sys_write_str
+    pop     rax
+    neg     eax
+.rep_vrd_pos:
+    mov     edi, eax
+    call    sys_print_u64
+    lea     rdi, [rel m_vis_end]
+    call    sys_write_str
+.rep_no_vis:
     mov     qword [rel cur_turn_idx], 0
     xor     ebx, ebx                            ; global pos = 0
 .turn_entry:
+    cmp     qword [rel cur_turn_idx], 0
+    jne     .te_no_sam_rst
+    call    q38_sam_reset
+    lea     rdi, [rel prompt_buf]
+    mov     esi, r12d
+    call    q38_sam_feed_prompt
+    jmp     .te_sam_fed
+.te_no_sam_rst:
+    lea     rdi, [rel prompt_buf]
+    mov     esi, r12d
+    cmp     qword [rel cfg_df2_path], 0
+    je      .te_feed_go
+    ; Turn 2 prompt_buf[0] is Turn 1's last generated token (already fed via q38_sam_record_commit!)
+    add     rdi, 4
+    dec     esi
+.te_feed_go:
+    call    q38_sam_feed_prompt
+.te_sam_fed:
     call    sys_clock_ns
     mov     r13, rax                            ; t0_pp
     xor     ebp, ebp                            ; local offset in prompt_buf = 0
@@ -433,13 +1004,33 @@ _start:
     jbe     .pp_sz_ok
     mov     rax, 512
 .pp_sz_ok:
-    mov     rdx, 4096
+    mov     edx, [rel g_max_seq]
     sub     rdx, rbx
     jle     .pp_done
     cmp     rax, rdx
     jbe     .pp_sz2
     mov     rax, rdx
 .pp_sz2:
+    ; Under --kv-q8: align prefill chunk to 4096 boundary and use B<=8 directly when >4K or after B<=8 decode
+    ; (guarantees 100% exact Q8_0_64 KV attention AND exact per-chunk DFlash2 tap ingestion!)
+    cmp     dword [rel g_kv_q8], 0
+    je      .pp_sz3
+    cmp     rax, 8
+    jbe     .pp_sz3
+    mov     edx, [rel g_kv_fp16_valid_end]
+    cmp     rbx, rdx
+    ja      .pp_cap8
+    cmp     rbx, 4096
+    jae     .pp_cap8
+    lea     rcx, [rbx + rax]
+    cmp     rcx, 4096
+    jbe     .pp_sz3
+    mov     rax, 4096
+    sub     rax, rbx                            ; finish <=4K cleanly on fast FP16 prefill!
+    jmp     .pp_sz3
+.pp_cap8:
+    mov     rax, 8
+.pp_sz3:
     push    rax
     lea     rdi, [prompt_buf + rbp*4]
     mov     esi, eax
@@ -511,7 +1102,10 @@ _start:
     ; --- DFlash2 100%-Lossless Speculative Decode Loop ---
     mov     [gen_buf + rbp*4], r14d
     mov     edi, r14d
+    cmp     qword [rel cfg_has_tok], 0
+    je      .skip_tws_1
     call    tok_write_stdout
+.skip_tws_1:
     inc     rbp
     cmp     rbp, r15
     jge     .gen_lp_end
@@ -519,6 +1113,8 @@ _start:
     cmp     r14, [rax + CTX_EOS_1]
     je      .gen_lp_end
 
+    mov     edi, r14d
+    call    q38_sam_step_anchor
     mov     edi, ebx
     mov     esi, r14d
     call    q38_df2_begin_decode
@@ -536,7 +1132,7 @@ _start:
     mov     rax, rcx
     sub     rax, rbp                            ; rem = limit - gen_cnt
     jle     .df2_lp_end
-    mov     rdx, 4096
+    mov     edx, [rel g_max_seq]
     sub     rdx, rbx                            ; max_seq_rem = 4096 - pos
     jle     .df2_lp_end
     cmp     rax, rdx
@@ -560,6 +1156,7 @@ _start:
 
     pop     r9                                  ; max_b (1..8)
     pop     r10                                 ; limit
+    mov     r9d, [rel g_df2_last_verify_b]      ; actual verify_B (1..max_b, handles SAM/plain!)
 
     ; Exact lossless greedy acceptance loop (j = 0..max_b-1)
     xor     ecx, ecx                            ; j = 0
@@ -575,7 +1172,10 @@ _start:
     push    r9
     push    r10
     mov     edi, r14d
+    cmp     qword [rel cfg_has_tok], 0
+    je      .skip_tws_2
     call    tok_write_stdout
+.skip_tws_2:
     pop     r10
     pop     r9
     pop     r8
@@ -605,6 +1205,23 @@ _start:
     call    q38_df2_commit_meta
     pop     r10
     pop     r8
+    push    r8
+    push    r10
+    mov     edi, [rel g_df2_last_mode]
+    mov     esi, [rel g_df2_last_k]
+    mov     edx, r8d                            ; a_committed
+    mov     rcx, [rel g_df2_last_draft_ns]
+    mov     r8,  [rel g_df2_last_verify_ns]
+    call    q38_sam_on_step_done
+    pop     r10
+    pop     r8
+    push    r8
+    push    r10
+    lea     rdi, [rel df2_ttoks]
+    mov     esi, r8d
+    call    q38_sam_record_commit
+    pop     r10
+    pop     r8
     add     rbx, r8                             ; pos += a
 
     lea     rax, [rel g_ctx]
@@ -624,7 +1241,8 @@ _start:
     lea     rax, [rel g_ctx]
     cmp     r14, [rax + CTX_EOS_1]
     je      .gen_lp_end
-    cmp     rbx, 4096
+    mov     eax, [rel g_max_seq]
+    cmp     rbx, rax
     jge     .gen_lp_end
     mov     [rel one_tok], r14d
     lea     rdi, [rel one_tok]
@@ -639,7 +1257,10 @@ _start:
 .gen_lp:
     mov     [gen_buf + rbp*4], r14d
     mov     edi, r14d
+    cmp     qword [rel cfg_has_tok], 0
+    je      .skip_tws_3
     call    tok_write_stdout
+.skip_tws_3:
     inc     rbp
     cmp     rbp, r15
     jge     .gen_lp_end
@@ -647,7 +1268,8 @@ _start:
     lea     rax, [rel g_ctx]
     cmp     r14, [rax + CTX_EOS_1]
     je      .gen_lp_end
-    cmp     rbx, 4096
+    mov     eax, [rel g_max_seq]
+    cmp     rbx, rax
     jge     .gen_lp_end
     ; Forward next 1 token at pos = rbx
     mov     [rel one_tok], r14d
@@ -788,6 +1410,27 @@ _start:
     call    write_f64_2dp
     lea     rdi, [rel m_df2_h6]
     call    sys_write_str
+    mov     eax, [rel g_sam_enabled]
+    or      eax, [rel g_spec_auto]
+    jz      .gen_done
+    lea     rdi, [rel m_sam_h1]
+    call    sys_write_str
+    mov     rdi, [rel g_sam_steps]
+    call    sys_print_u64
+    lea     rdi, [rel m_sam_h2]
+    call    sys_write_str
+    mov     rdi, [rel g_sam_acc_total]
+    call    sys_print_u64
+    lea     rdi, [rel m_sam_h3]
+    call    sys_write_str
+    mov     rdi, [rel g_sam_draft_toks]
+    call    sys_print_u64
+    lea     rdi, [rel m_sam_h4]
+    call    sys_write_str
+    mov     rdi, [rel g_plain_steps]
+    call    sys_print_u64
+    lea     rdi, [rel m_nl]
+    call    sys_write_str
 
 .gen_done:
     cmp     qword [rel cur_turn_idx], 0
@@ -795,12 +1438,15 @@ _start:
     mov     rdi, [rel cfg_turn2]
     test    rdi, rdi
     jz      .turn_all_done
-    cmp     rbx, 4094
+    mov     eax, [rel g_max_seq]
+    sub     eax, 2
+    cmp     rbx, rax
     jge     .turn_all_done
     mov     qword [rel cur_turn_idx], 1
     mov     [rel prompt_buf], r14d
     lea     rsi, [rel prompt_buf + 4]
-    mov     edx, 4095
+    mov     edx, [rel g_max_seq]
+    dec     edx
     mov     rcx, [rel cfg_raw]
     xor     r8d, r8d
     xor     r9d, r9d
@@ -927,9 +1573,497 @@ _start:
     xor     edi, edi
     call    sys_exit_group
 
+.help:
+    lea     rdi, [rel m_usage]
+    call    sys_write_str
+    xor     edi, edi
+    call    sys_exit_group
+
 .usage:
     lea     rdi, [rel m_usage]
     call    sys_write_str
 .die:
     mov     edi, 1
     call    sys_exit_group
+
+
+; ----------------------------------------------------------------------------
+; Internal helper: find_img_tag(rdi = str) -> rax = ptr to "<image>" or 0
+; ----------------------------------------------------------------------------
+find_img_tag:
+    mov     rax, rdi
+.fit_lp:
+    mov     dl, [rax]
+    test    dl, dl
+    jz      .fit_none
+    cmp     dl, '<'
+    jne     .fit_nxt
+    cmp     byte [rax + 1], 'i'
+    jne     .fit_nxt
+    cmp     byte [rax + 2], 'm'
+    jne     .fit_nxt
+    cmp     byte [rax + 3], 'a'
+    jne     .fit_nxt
+    cmp     byte [rax + 4], 'g'
+    jne     .fit_nxt
+    cmp     byte [rax + 5], 'e'
+    jne     .fit_nxt
+    cmp     byte [rax + 6], '>'
+    je      .fit_hit
+.fit_nxt:
+    inc     rax
+    jmp     .fit_lp
+.fit_none:
+    xor     eax, eax
+.fit_hit:
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal helper: emit_one_image_span(rdi = out_cur, rsi = rem_toks, edx = img_idx)
+;   -> rax = new out_cur (0 on overflow), rdx = new rem_toks
+;   Emits: 248053 (<|vision_start|>), N_m x 248056 (<|image_pad|>), 248054 (<|vision_end|>)
+; ----------------------------------------------------------------------------
+emit_one_image_span:
+    lea     r8, [rel g_vis_img_nm]
+    mov     ecx, [r8 + rdx*4]                   ; N_m
+    lea     r9d, [ecx + 2]                      ; need N_m + 2 tokens
+    cmp     rsi, r9
+    jb      .eois_ovf
+    mov     dword [rdi], 248053
+    add     rdi, 4
+    test    ecx, ecx
+    jz      .eois_end
+.eois_lp:
+    mov     dword [rdi], 248056
+    add     rdi, 4
+    dec     ecx
+    jnz     .eois_lp
+.eois_end:
+    mov     dword [rdi], 248054
+    add     rdi, 4
+    sub     rsi, r9
+    mov     rax, rdi
+    mov     rdx, rsi
+    ret
+.eois_ovf:
+    xor     eax, eax
+    xor     edx, edx
+    ret
+
+; ----------------------------------------------------------------------------
+; encode_multimodal_prompt(rdi = user_prompt, rsi = out_buf, edx = max_toks, rcx = is_raw)
+;   -> rax = total tokens (or -1 on error)
+;   Supports BOTH auto-prepend (no "<image>") and in-place "<image>" replacement
+;   in chat mode (raw=0) and raw mode (raw=1), multi-image safe!
+; ----------------------------------------------------------------------------
+encode_multimodal_prompt:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    ; [rsp+0]=user_str, [rsp+8]=out_base, [rsp+16]=n1, [rsp+24]=P(prefix), [rsp+32]=S(suffix), [rsp+40]=img_i
+    sub     rsp, 48
+    mov     [rsp + 0], rdi
+    mov     [rsp + 8], rsi
+    mov     r12, rsi                            ; out_cur
+    mov     r13d, edx                           ; rem_toks
+    mov     qword [rsp + 24], 0                 ; P = 0
+    mov     qword [rsp + 32], 0                 ; S = 0
+    mov     qword [rsp + 40], 0                 ; img_i = 0
+
+    test    rcx, rcx
+    jnz     .emp_ps_done
+
+    ; Probe exact chat template prefix & suffix tokens via "X" vs "Y"
+    lea     rdi, [rel m_vis_x]
+    lea     rsi, [rel vis_tmp_tok1]
+    mov     edx, 64
+    xor     ecx, ecx                            ; raw = 0
+    xor     r8d, r8d                            ; think = 0
+    mov     r9d, 1                              ; is_first_turn = 1
+    call    gg_encode_prompt
+    test    rax, rax
+    jle     .emp_fail
+    mov     r14, rax                            ; n1
+    mov     [rsp + 16], rax
+
+    lea     rdi, [rel m_vis_y]
+    lea     rsi, [rel vis_tmp_tok2]
+    mov     edx, 64
+    xor     ecx, ecx
+    xor     r8d, r8d
+    mov     r9d, 1
+    call    gg_encode_prompt
+    test    rax, rax
+    jle     .emp_fail
+    mov     r15, rax                            ; n2
+
+    ; Common prefix length P
+    xor     ebx, ebx
+    lea     r8, [rel vis_tmp_tok1]
+    lea     r9, [rel vis_tmp_tok2]
+.emp_pref:
+    cmp     rbx, r14
+    jae     .emp_pref_done
+    cmp     rbx, r15
+    jae     .emp_pref_done
+    mov     eax, [r8 + rbx*4]
+    cmp     eax, [r9 + rbx*4]
+    jne     .emp_pref_done
+    inc     rbx
+    jmp     .emp_pref
+.emp_pref_done:
+    mov     [rsp + 24], rbx                     ; P
+
+    ; Common suffix length S
+    xor     ebp, ebp
+.emp_suf:
+    lea     rax, [rbx + rbp]
+    cmp     rax, r14
+    jae     .emp_suf_done
+    cmp     rax, r15
+    jae     .emp_suf_done
+    mov     rcx, r14
+    dec     rcx
+    sub     rcx, rbp
+    mov     rdx, r15
+    dec     rdx
+    sub     rdx, rbp
+    mov     eax, [r8 + rcx*4]
+    cmp     eax, [r9 + rdx*4]
+    jne     .emp_suf_done
+    inc     ebp
+    jmp     .emp_suf
+.emp_suf_done:
+    mov     [rsp + 32], rbp                     ; S
+
+    ; Emit prefix tokens vis_tmp_tok1[0..P-1]
+    cmp     r13, rbx
+    jb      .emp_fail
+    xor     ecx, ecx
+.emp_ep:
+    cmp     rcx, rbx
+    jae     .emp_ep_done
+    mov     eax, [r8 + rcx*4]
+    mov     [r12], eax
+    add     r12, 4
+    dec     r13
+    inc     rcx
+    jmp     .emp_ep
+.emp_ep_done:
+.emp_ps_done:
+
+    ; Check if user prompt contains "<image>"
+    mov     rdi, [rsp + 0]
+    call    find_img_tag
+    test    rax, rax
+    jnz     .emp_has_tags
+
+    ; Case A: No "<image>" -> prepend all images before user text
+    xor     ebx, ebx
+    mov     ebp, [rel g_vis_n_images]
+.emp_pre_img:
+    cmp     ebx, ebp
+    jae     .emp_pre_txt
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     edx, ebx
+    call    emit_one_image_span
+    test    rax, rax
+    jz      .emp_fail
+    mov     r12, rax
+    mov     r13, rdx
+    inc     ebx
+    jmp     .emp_pre_img
+.emp_pre_txt:
+    mov     rdi, [rsp + 0]
+    cmp     byte [rdi], 0
+    je      .emp_emit_suf
+    call    str_len
+    mov     rdi, [rsp + 0]
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     rcx, r13
+    call    vis_encode_plain_seg
+    test    rax, rax
+    jz      .emp_fail
+    mov     r12, rax
+    mov     r13, rdx
+    jmp     .emp_emit_suf
+
+.emp_has_tags:
+    ; Case B: Replace each "<image>" in-place up to g_vis_n_images; keep any extra "<image>" literal!
+    mov     r14, [rsp + 0]                      ; cur_str
+.emp_tag_lp:
+    mov     edx, [rsp + 40]                     ; img_i
+    cmp     edx, [rel g_vis_n_images]
+    jae     .emp_tag_tail                       ; all images placed -> encode remainder verbatim (literal extra <image>!)
+    mov     rdi, r14
+    call    find_img_tag
+    test    rax, rax
+    jz      .emp_tag_tail
+    mov     r15, rax                            ; match_ptr
+    mov     rbx, r15
+    sub     rbx, r14                            ; seg_len
+    test    rbx, rbx
+    jz      .emp_tag_ins
+    mov     rdi, r14
+    mov     rsi, rbx
+    mov     rdx, r12
+    mov     rcx, r13
+    call    vis_encode_plain_seg
+    test    rax, rax
+    jz      .emp_fail
+    mov     r12, rax
+    mov     r13, rdx
+.emp_tag_ins:
+    mov     edx, [rsp + 40]                     ; img_i
+    mov     rdi, r12
+    mov     rsi, r13
+    call    emit_one_image_span
+    test    rax, rax
+    jz      .emp_fail
+    mov     r12, rax
+    mov     r13, rdx
+    inc     qword [rsp + 40]
+    lea     r14, [r15 + 7]                      ; skip "<image>"
+    jmp     .emp_tag_lp
+
+.emp_tag_tail:
+    cmp     byte [r14], 0
+    je      .emp_tag_rem
+    mov     rdi, r14
+    call    str_len
+    mov     rdi, r14
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     rcx, r13
+    call    vis_encode_plain_seg
+    test    rax, rax
+    jz      .emp_fail
+    mov     r12, rax
+    mov     r13, rdx
+.emp_tag_rem:
+    ; Append any remaining --image flags not matched by "<image>" tags
+    mov     ebx, [rsp + 40]
+    mov     ebp, [rel g_vis_n_images]
+.emp_rem_lp:
+    cmp     ebx, ebp
+    jae     .emp_emit_suf
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     edx, ebx
+    call    emit_one_image_span
+    test    rax, rax
+    jz      .emp_fail
+    mov     r12, rax
+    mov     r13, rdx
+    inc     ebx
+    jmp     .emp_rem_lp
+
+.emp_emit_suf:
+    mov     rbp, [rsp + 32]                     ; S
+    test    rbp, rbp
+    jz      .emp_ok
+    cmp     r13, rbp
+    jb      .emp_fail
+    mov     rcx, [rsp + 16]                     ; n1
+    sub     rcx, rbp                            ; n1 - S
+    lea     r8, [rel vis_tmp_tok1]
+    xor     edx, edx
+.emp_es:
+    cmp     rdx, rbp
+    jae     .emp_ok
+    lea     rax, [rcx + rdx]
+    mov     eax, [r8 + rax*4]
+    mov     [r12], eax
+    add     r12, 4
+    dec     r13
+    inc     rdx
+    jmp     .emp_es
+
+.emp_ok:
+    mov     rax, r12
+    sub     rax, [rsp + 8]
+    shr     rax, 2
+    jmp     .emp_ret
+.emp_fail:
+    mov     rax, -1
+.emp_ret:
+    add     rsp, 48
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal helper: find_vis_special(rdi = str) -> rax = ptr to <|vision_*|>/<|image_pad|>/<|video_pad|> or 0
+; ----------------------------------------------------------------------------
+find_vis_special:
+    push    rbx
+    push    rsi
+    mov     rbx, rdi
+.fvs_lp:
+    mov     al, [rbx]
+    test    al, al
+    jz      .fvs_none
+    cmp     al, '<'
+    jne     .fvs_nxt
+    cmp     byte [rbx + 1], '|'
+    jne     .fvs_nxt
+    lea     rsi, [rel m_vs_ip]
+    mov     ecx, 13
+    mov     rdi, rbx
+    cld
+    repe    cmpsb
+    je      .fvs_hit
+    lea     rsi, [rel m_vs_st]
+    mov     ecx, 16
+    mov     rdi, rbx
+    repe    cmpsb
+    je      .fvs_hit
+    lea     rsi, [rel m_vs_en]
+    mov     ecx, 14
+    mov     rdi, rbx
+    repe    cmpsb
+    je      .fvs_hit
+    lea     rsi, [rel m_vs_vp]
+    mov     ecx, 13
+    mov     rdi, rbx
+    repe    cmpsb
+    je      .fvs_hit
+.fvs_nxt:
+    inc     rbx
+    jmp     .fvs_lp
+.fvs_hit:
+    mov     rax, rbx
+    pop     rsi
+    pop     rbx
+    ret
+.fvs_none:
+    xor     eax, eax
+    pop     rsi
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal helper: vis_encode_plain_seg(rdi = src, rsi = seg_len, rdx = out_cur, rcx = rem_toks)
+;   -> rax = new out_cur (0 on error), rdx = new rem_toks
+;   1. Zero-alloc fast path via vis_seg_buf for seg_len <= 65535; dynamic mmap for >65535 (no truncation!).
+;   2. Neutralizes literal <|image_pad|>/<|vision_start|>/<|vision_end|>/<|video_pad|> inside plain user
+;      text by splitting right after '<' so exact characters are preserved as plain BPE tokens.
+; ----------------------------------------------------------------------------
+vis_encode_plain_seg:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    ; [rsp+0]=buf_base, [rsp+8]=mmap_len (0 if static vis_seg_buf)
+    sub     rsp, 24
+    mov     r12, rdx                            ; out_cur
+    mov     r13, rcx                            ; rem_toks
+    test    rsi, rsi
+    jz      .veps_ok_noop
+    mov     r14, rdi                            ; src
+    mov     r15, rsi                            ; seg_len
+    cmp     r15, 65535
+    ja      .veps_mmap
+    lea     rbx, [rel vis_seg_buf]
+    mov     qword [rsp + 8], 0
+    jmp     .veps_copy
+.veps_mmap:
+    lea     rdi, [r15 + 1]
+    mov     [rsp + 8], rdi
+    call    sys_mmap_anon
+    cmp     rax, -4095
+    jae     .veps_fail_nomap
+    mov     rbx, rax
+.veps_copy:
+    mov     [rsp + 0], rbx
+    cld
+    mov     rdi, rbx
+    mov     rsi, r14
+    mov     rcx, r15
+    rep     movsb
+    mov     byte [rdi], 0
+
+    ; Encode [rbx..] splitting right after '<' on any literal vision special token
+    mov     rbp, rbx                            ; cur
+.veps_lp:
+    cmp     byte [rbp], 0
+    je      .veps_done
+    mov     rdi, rbp
+    call    find_vis_special
+    test    rax, rax
+    jz      .veps_tail
+    mov     r14, rax                            ; hit ('<' of <|...|>)
+    mov     byte [r14 + 1], 0                   ; terminate right after '<' (prev byte was '|')
+    mov     rdi, rbp
+    mov     rsi, r12
+    mov     edx, r13d
+    mov     ecx, 1                              ; raw = 1
+    xor     r8d, r8d
+    xor     r9d, r9d
+    call    gg_encode_prompt
+    mov     byte [r14 + 1], '|'                 ; restore '|'
+    test    rax, rax
+    js      .veps_fail
+    sub     r13, rax
+    shl     rax, 2
+    add     r12, rax
+    lea     rbp, [r14 + 1]                      ; resume at "|image_pad|>..."
+    jmp     .veps_lp
+.veps_tail:
+    mov     rdi, rbp
+    mov     rsi, r12
+    mov     edx, r13d
+    mov     ecx, 1
+    xor     r8d, r8d
+    xor     r9d, r9d
+    call    gg_encode_prompt
+    test    rax, rax
+    js      .veps_fail
+    sub     r13, rax
+    shl     rax, 2
+    add     r12, rax
+.veps_done:
+    mov     rsi, [rsp + 8]
+    test    rsi, rsi
+    jz      .veps_ok
+    mov     rdi, [rsp + 0]
+    call    sys_munmap
+.veps_ok:
+    mov     rax, r12
+    mov     rdx, r13
+    jmp     .veps_ret
+.veps_ok_noop:
+    mov     rax, r12
+    mov     rdx, r13
+    jmp     .veps_ret
+.veps_fail:
+    mov     rsi, [rsp + 8]
+    test    rsi, rsi
+    jz      .veps_fail_nomap
+    mov     rdi, [rsp + 0]
+    call    sys_munmap
+.veps_fail_nomap:
+    xor     eax, eax
+    xor     edx, edx
+.veps_ret:
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+%include "hf_tokenizer.inc"

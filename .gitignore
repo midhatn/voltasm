@@ -1,3 +1,4 @@
+/voltasm
 build/
 __pycache__/
 *.o

@@ -1,9 +1,9 @@
 # Testing & Verification Matrix
 
 `voltasm` separates verification into three explicit tiers:
-1. **Tier 1 — Zero-CUDA CPU CI** (runs on every push in GitHub Actions `ubuntu-24.04` in `< 45s`)
+1. **Tier 1 — Zero-CUDA CPU CI** (runs on every push in GitHub Actions `ubuntu-24.04` in `< 60s`)
 2. **Tier 2 — Optional CUDA `12.x` Independent Differential Oracle** (CPU-only, requires CUDA `12.x` `nvdisasm`)
-3. **Tier 3 — Dual Tesla V100 (`GV100`) Silicon Verification** (real hardware parity, determinism, and `ABBA` timing)
+3. **Tier 3 — Dual Tesla V100 (`GV100` / `SM70`) & `A100-40GB` (`SM80`) Silicon Verification**
 
 ---
 
@@ -11,14 +11,15 @@
 
 | Suite / Command | Scope | Pass Criterion |
 |---|---|---|
-| `make all prof examples` | Assembles all `47` engine NASM files + `2` bare-metal examples (`-Werror`) and links `build/asm-llm-qwen38` (`2,351,120 B`), `build/asm-llm-qwen38-prof` (`2,356,664 B`), `build/test_hello` (`14,688 B`), `build/test_nvlink` (`14,752 B`) | `0` warnings, `0` link errors |
-| `make verify-static` (`tests/verify_static_elf.sh`) | Inspects all `4` ELFs with `file` and `readelf` | `ELF64 x86-64`, statically linked, stripped, `0` `PT_INTERP`, `0` `PT_DYNAMIC`, `GNU_STACK RW` (never `RWE`), non-empty `.rodata` |
-| `tests/test_toolchain.py` (`16` tests) | 128-bit golden words, labels, FP32 hex bit-patterns, memory offsets, `SM70`/`SM86`/`SM89` arch gates, control round-trip, malformed input rejection, CLI round-trip, XU barrier reuse, CFG merge/back-edge, LSU RAW/WAR, Volta `.64.SYS`/`.128.SYS`/`.128.STRONG.SYS` bundle alignment & `HMMA.884` latency (`test_volta_sm70_wide_lsu_and_hmma_hazards`), tensor latency & bank notes | `15` passed + `1` skipped (`test_nvidia_every_form` when `NVDISASM` unset) |
-| `tests/test_auditors_sm70.py` (`25` tests) | **Synthetic negative & boundary tests** proving `--disasm builtin` genuinely catches every fault in `audit_sass_sm70.py` (illegal opcode, `stall>=12 && yield=0`, `HADD2.F32 <8c`, `IADD3->FP32 <5c`, `IMAD.WIDE->LDG/STG <4c`, straight-line & loop XU barrier reuse, linked `.rodata` mismatch) and `check_raw_sm70.py` (`<4c` ALU, `<6c` INT<->IMAD / IMAD->INT / INT->FP16x2 / MIO addr / ALU->SHFL, `<9c` `HADD2.F32`, `<12c` ISETP & R2P pred->BRA, `<6c` pred->SEL, back-edge RAW, `LDG` hi32 & `LDS` addr WAR, `STG.E.128.SYS` & `STS.64` upper-bundle WAR), `--disasm auto` & mock-`nvdisasm` backend tests, non-executable `NVDISASM` fail-closed tests, unstripped ELF rejection test (`verify_static_elf.sh`), and SM70 example 3-auditor check | `25 / 25` passed (`0` warnings under `python3 -W error`) |
-| `examples/*.sass` CLI round-trips | `sass.py asm` + `dis` + `verify` on `examples/hello.sass` (`SM89`, `8` slots), `examples/nvlink_add1_sm70.sass` (`SM70`, `20` slots), and `examples/hmma_884_sm70.sass` (`SM70`, `20` slots) | `0` errors, `0` warnings, `0` notes |
-| `tests/check_provenance.py` | Validates `toolchain/PROVENANCE.json` against `toolchain/isa.py` (SHA-256 + `158` SM70 / `188` total forms), all `25` kernel `.asm` modules (`181` `global k_*`), and built `build/kernels_all_q38.o` (`141,808` slots, `2,268,928 B` `.rodata`, exact `.rodata` SHA-256) | Exact match across all hashes and counts |
-| `make audit-cpu` | Runs `sass.py verify --arch SM70`, `audit_sass_sm70.py --disasm builtin`, and `check_raw_sm70.py --disasm builtin` over all `181` kernels / `141,808` slots | **`141,808 / 141,808`** bit-exact round-trip, **`0` errors** across all 3 auditors |
-| `make hygiene` (`tests/check_hygiene.py`) | Checks `LICENSE` (both copyright holders), `NOTICE` (`alesha-pro/llm.asm @ cb3d23c`), zero private IPs / local paths / secrets, zero CRLF, zero opaque roadmap labels in prose, and validates every relative doc link | `0` hygiene violations |
+| `make all prof examples` | Assembles all engine NASM files + `2` bare-metal examples (`-Werror`) and links `./voltasm` (`2,720,080 B`), `build/voltasm-prof` (`2,725,648 B`), `build/test_hello` (`14,688 B`), `build/test_nvlink` (`14,752 B`) | `0` warnings, `0` link errors |
+| `make verify-static` (`tests/verify_static_elf.sh`) | Inspects all `4` ELFs with `file` and `readelf` + invokes `./voltasm --help` | `ELF64 x86-64`, statically linked, stripped, `0` `PT_INTERP`, `0` `PT_DYNAMIC`, `GNU_STACK RW`, non-empty `.rodata`, `./voltasm --help` exits `0` |
+| `tests/test_toolchain.py` (`16` tests) | 128-bit golden words, labels, FP32 hex bit-patterns, memory offsets, `SM70`/`SM86` arch gates, Volta FP64 + `F2I.TRUNC.NTZ` + `CS2R` + `STG.E.128.STRONG.SYS` round-trip, control round-trip, malformed input rejection, CLI round-trip, XU barrier reuse, CFG merge/back-edge, LSU RAW/WAR, Volta `.64.SYS`/`.128.SYS` bundle alignment & `HMMA.884` latency, tensor latency & bank notes | `15` passed + `1` skipped (`test_nvidia_every_form` when `NVDISASM` unset) |
+| `tests/test_auditors_sm70.py` (`26` tests) | **Synthetic negative & boundary tests** proving `--disasm builtin` catches every fault in `audit_sass_sm70.py` (illegal opcode, `stall>=12 && yield=0`, `HADD2.F32 <8c`, `IADD3->FP32 <5c`, `IMAD.WIDE->LDG/STG <4c`, straight-line & loop XU barrier reuse, linked `.rodata` mismatch) and `check_raw_sm70.py` (`<4c` ALU, `<6c` cross-pipe/MIO/SHFL, `<9c` `HADD2.F32` & FP64 `DMUL`/`DADD`, `<12c` pred->BRA, `<6c` pred->SEL, back-edge RAW, `LDG`/`LDS`/`STG`/`STS` WAR), `--disasm auto` & mock-`nvdisasm` backend tests, non-executable `NVDISASM` fail-closed tests, unstripped ELF rejection, and SM70 example checks | `26 / 26` passed |
+| `tests/test_engine_runtime.py` (`4` tests) | **PR #111 BPE tokenizer non-truncation test** (assembles & executes real `engine/runtime/tokenizer.asm` on `12,000 B -> 3,000` merged tokens, overflow-clamping with `0xDEADBEEF` canary, zero-len/zero-cap edge cases, `MAX_PROMPT_TOKENS == 262144`), `./voltasm` static-ELF & `-h`/`--help`/no-args CLI test, and full **`216`-kernel (`160,432`-slot) round-trip + 3-auditor `.rodata` integrity test** | `4 / 4` passed |
+| `examples/*.sass` CLI round-trips | `sass.py asm` + `dis` + `verify` on `examples/hello.sass` (`SM86`, `8` slots), `examples/nvlink_add1_sm70.sass` (`SM70`, `20` slots), and `examples/hmma_884_sm70.sass` (`SM70`, `20` slots) | `0` errors, `0` warnings, `0` notes |
+| `tests/check_provenance.py` | Validates `toolchain/PROVENANCE.json` against `toolchain/isa.py` (SHA-256 + `167` SM70 / `197` total forms), all `29` kernel `.asm` modules (`216` `global k_*`), and built `build/kernels_all_q38.o` (`160,432` slots, `2,566,912 B` `.rodata`, exact `.rodata` SHA-256) | Exact match across all hashes and counts |
+| `make audit-cpu` | Runs `sass.py verify --arch SM70`, `audit_sass_sm70.py --disasm builtin`, and `check_raw_sm70.py --disasm builtin` over all `216` kernels / `160,432` slots | **`160,432 / 160,432`** bit-exact round-trip, **`0` errors** across all 3 auditors |
+| `make hygiene` (`tests/check_hygiene.py`) | Checks sole MIT `LICENSE` (`Midhat Nashar`), `THIRD_PARTY_LICENSES.md`, `NOTICE` (`alesha-pro/llm.asm @ cb3d23c`), zero private IPs / local paths / secrets, zero CRLF, zero opaque roadmap labels or banned strings in docs, and validates every relative doc link | `0` hygiene violations |
 
 ---
 
@@ -27,10 +28,10 @@
 When a CUDA `12.x` `nvdisasm` binary (for example CUDA `12.9.2`) is available:
 
 ```bash
-# Exercises test_nvidia_every_form across all 188 forms (SM70, SM86, SM89) -> 16/16 toolchain tests
+# Exercises test_nvidia_every_form across all 197 ISA forms -> 16/16 toolchain tests (46/46 total)
 NVDISASM=/usr/local/cuda-12.9/bin/nvdisasm make test
 
-# Byte-exact nvdisasm -b SM70 -hex differential check + independent nvdisasm audit across all 141,808 slots
+# Byte-exact nvdisasm -b SM70 -hex differential check + independent nvdisasm audit across all 160,432 slots
 NVDISASM=/usr/local/cuda-12.9/bin/nvdisasm make audit
 ```
 
@@ -39,17 +40,21 @@ closed if `NVDISASM` / `nvdisasm` is missing.
 
 ---
 
-## Tier 3 — Dual Tesla V100 (`GV100`) Silicon Verification
+## Tier 3 — Dual Tesla V100 (`SM70`) & `A100-40GB` (`SM80`) Silicon Verification
 
 On a Dual Tesla V100-SXM2-16GB host with proprietary NVIDIA `580.x` drivers:
 
 1. **Bare-metal NVRM & NVLink smoke tests:** `./build/test_hello` (1-GPU DMA + `DEPENDENT_QMD`)
    and `./build/test_nvlink` (Dual-V100 NVLink 2.0 P2P & coherent AllReduce).
-2. **Exact greedy lossless parity:** `9/9` prompts (`B=1 == DFlash2 == unfused baseline`),
-   `14/14` prompt-length boundaries (`B=1..9`), `--decode-raw`, default unified mode
-   (`--decode-compact` OFF), `--turn2 "prompt2"` multi-turn sessions, `--repeat 3`, and ablation build
-   `EXTRA_NASMFLAGS=-DQ23_FUSED_GDN=0`.
-3. **Bitwise state determinism:** `--dump-state` (built with `EXTRA_NASMFLAGS=-DDUMP_GDN_STATE`) produces `0` differing bits across the
-   `156.9 MiB` binary GDN recurrent state between consecutive runs (`Run1 == Run2`).
-4. **Idle-GPU `ABBA` benchmark gate:** 6-sample thermally-balanced `ABBA` timing with `0%`
-   pre-run util, `0 MiB` pre-run VRAM, `0` thermal/power slowdowns, and `0` new Xids.
+2. **Exact greedy lossless text parity:** `128/128` bit-exact parity (`B=1 == DFlash2 == --frspec
+   32k|64k|off == --spec auto`) on both `V100-FP6-Diamond` and `UD-Q5_K_M.gguf`, `256K` needle
+   recall (`63194`), and `0` differing bits across `156.9 MiB` binary GDN state (`--dump-state`).
+3. **Live 4-pillar Pure-SASS Vision verification:** Golden `256×256` (`0` NaN/Inf, `0.0306%` rel L2
+   vs FP32 reference, `0.9999997839` cosine similarity between Diamond native `visual.*` and
+   `mmproj-F16.gguf`), verbatim `576×576` OCR (`81/81` bit-exact `B=1 == DFlash2`), `1080p`
+   (`96/96` bit-exact across `4K`, `--rope-fp64`, `8K`, `DFlash2 8K`, `DFlash2 256K`), `4K`
+   automatic downscale, `0.00 ms` warm `SHA-256` cache hit, and simultaneous `75 KB` prompt needle
+   + visual OCR (`12,765` tokens).
+4. **Cross-generation `A100-SXM4-40GB` (`SM80`) real-weight validation:** Exhaustive `4,096`-pair
+   `0.0` bit-exact E2M3 unpack, `0` spills, `31.83–31.85 dB` SQNR, cold-L2 `B=1` (`1.94×`) and
+   `B=8` Tensor Core (`1.59×`) vs `cuBLAS FP16`.

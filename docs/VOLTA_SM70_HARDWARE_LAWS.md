@@ -47,6 +47,7 @@ before the producer's pipeline floor reads stale register contents without hardw
 | `INT` | `FP16x2` (`HFMA2`/`HMUL2`/`HADD2`/`HSET2`/`HMNMX2`) | `>= 6c` | Cross-pipe INT-to-half2 path |
 | `ALU` / `IMAD` / `FP32` | `MIO` address `[Ra]` (`LDG`/`LDS`/`STG`/`STS`) or `SHFL` source | `>= 6c` | MIO issue queue samples addresses before late ALU writeback |
 | `HADD2.F32` (FP16-to-FP32 unpack) | Any consumer | `>= 8c` / `>= 9c` | `8c` minimum (`audit_sass_sm70.py`), `9c` conservative CFG floor (`check_raw_sm70.py`); vs `6c` on Ampere `SM86` |
+| FP64 (`DMUL` / `DADD` / `DFMA`) | Any consumer | `>= 9c` | 2-register aligned FP64 bundles (`R%2 == 0`); audited by `hazards.py` & `check_raw_sm70.py` |
 | `ISETP` / `FSETP` / `R2P` | `SEL` | `>= 6c` | Predicate-to-select path |
 | `ISETP` / `FSETP` / `R2P` | Predicated instruction (`@P*`) or `@P* BRA` | `>= 12c` | Requires `CTRL_YLD(12)` if placed on a single stall slot |
 
@@ -57,8 +58,8 @@ Enforced by: `toolchain/audit_sass_sm70.py` (`HADD2.F32 <8c`, `IADD3->FP32 <5c`,
 
 ## Law 3 — Variable-Latency XU / SFU Scoreboard Non-Reuse
 
-On Volta `SM70`, conversion and transcendental instructions execute on variable-latency
-**XU** (`I2F` `0x0306`, `F2F.F16.F32` `0x0304`, `F2I.NTZ` `0x0305`, `POPC` `0x0309`) and **SFU**
+On Volta `SM70`, conversion, FP64, and transcendental instructions execute on variable-latency
+**XU** (`I2F` `0x0306`/`0x0312`, `F2F.F16.F32` `0x0304`, `F2F.F32.F64` `0x0310`, `FRND.F64` `0x0313`, `F2I.{NTZ,TRUNC.NTZ}` `0x0305`, `DMUL`/`DADD`/`DFMA`, `POPC` `0x0309`) and **SFU**
 (`MUFU.{COS,SIN,EX2,LG2,RCP,RSQ}` `0x0308`) pipes:
 
 - Every XU/SFU result MUST carry a write scoreboard barrier `wr in 0..5` and be waited on via
@@ -133,6 +134,10 @@ Volta `SM70` predates Turing/Ampere Tensor Core extensions:
   ```
   Pre-permuting compact-planar weights at load time into `w_row_slot(s)` eliminates shared-memory
   weight staging completely during decode (`0 B` W-SMEM).
+- **Non-FTZ `HMUL2` invariant for `V100-FP6 (E2M3)` Distance-8 unpack:**
+  Distance-8 `{s, m0}` bitplane unpacking places sign at bit 15, `(e1, e0, m2, m1)` at `[11:8]`,
+  and `m0` at bit 7, then multiplies by pre-scaled `S_eff = S * 2^14` using **non-FTZ `HMUL2`**
+  so all `14` `e=0` IEEE-754 FP16 subnormals and `+/-0.0` reconstruct with `0.000e+00` error.
 
 ---
 

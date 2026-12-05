@@ -204,6 +204,12 @@ class CheckRawSm70BuiltinTests(unittest.TestCase):
         errs_ok, _ = self._check("IMAD.WIDE.U32 R4, R0, R1, R2 | stall=6\nLDG.E.128.SYS R8, [R4] | wr=0 stall=4\nEXIT | wait=1 stall=5")
         self.assertFalse(errs_ok)
 
+    def test_fp64_under_9c(self):
+        errs, _ = self._check("DMUL R8, R4, R6 | stall=8\nDADD R10, R8, -R4 | stall=9\nEXIT | stall=5")
+        self.assertTrue(errs)
+        errs_ok, _ = self._check("DMUL R8, R4, R6 | stall=9\nDADD R10, R8, -R4 | stall=9\nEXIT | stall=5")
+        self.assertFalse(errs_ok)
+
     def test_hadd2_f32_under_9c(self):
         errs, _ = self._check("HADD2.F32 R8, R4.H0_H0, -RZ.H0_H0 | stall=8\nFADD R10, R8, R2 | stall=4\nEXIT | stall=5")
         self.assertTrue(errs)

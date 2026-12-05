@@ -36,13 +36,18 @@ KERNEL_SRCS := \
 	engine/kernels/kernels_q20_gdn_f16_sm70.asm \
 	engine/kernels/kernels_q21_compact_decode_sm70.asm \
 	engine/kernels/kernels_q22_decode_bw_sm70.asm \
-	engine/kernels/kernels_q23_m6lite_sm70.asm
+	engine/kernels/kernels_q23_m6lite_sm70.asm \
+	engine/kernels/kernels_diamond_vfp6_sm70.asm \
+	engine/kernels/kernels_diamond_fast_sm70.asm \
+	engine/kernels/kernels_top7_sm70.asm \
+	engine/kernels/kernels_vision_sm70.asm
 
 COMMON_OBJS := \
 	$(BUILD)/nvrm.o \
 	$(BUILD)/kernels_all_q38.o \
 	$(BUILD)/gguf_qwen38.o \
 	$(BUILD)/gguf_dflash2.o \
+	$(BUILD)/safetensors_vfp6.o \
 	$(BUILD)/tokenizer_gguf.o \
 	$(BUILD)/syscalls.o \
 	$(BUILD)/tokenizer.o \
@@ -51,9 +56,9 @@ COMMON_OBJS := \
 
 .PHONY: all prof examples verify-static test audit-cpu audit hygiene clean help
 
-all: $(BUILD)/asm-llm-qwen38
+all: voltasm
 
-prof: $(BUILD)/asm-llm-qwen38-prof
+prof: $(BUILD)/voltasm-prof
 
 examples: $(BUILD)/test_hello $(BUILD)/test_nvlink
 
@@ -69,19 +74,22 @@ $(BUILD)/kernels_all_q38.o: $(KERNEL_SRCS) | $(BUILD)
 $(BUILD)/gguf_qwen38.o: engine/qwen38/gguf_qwen38.asm engine/runtime/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/gguf_dflash2.o: engine/qwen38/gguf_dflash2.asm engine/runtime/constants.inc | $(BUILD)
+$(BUILD)/gguf_dflash2.o: engine/qwen38/gguf_dflash2.asm engine/qwen38/df2_safetensors.inc engine/runtime/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/qwen38_engine.o: engine/qwen38/qwen38_engine.asm engine/qwen38/dflash2_runtime.inc engine/driver/async_ce_nvrm.inc engine/driver/nvrm_consts.inc | $(BUILD)
+$(BUILD)/safetensors_vfp6.o: engine/qwen38/safetensors_vfp6.asm engine/runtime/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/qwen38_engine_prof.o: engine/qwen38/qwen38_engine.asm engine/qwen38/dflash2_runtime.inc engine/driver/async_ce_nvrm.inc engine/driver/nvrm_consts.inc | $(BUILD)
+$(BUILD)/qwen38_engine.o: engine/qwen38/qwen38_engine.asm engine/qwen38/top7_runtime.inc engine/qwen38/sam_cpu_x86.inc engine/qwen38/dflash2_runtime.inc engine/qwen38/vision_runtime.inc engine/qwen38/vision_engine.inc engine/driver/async_ce_nvrm.inc engine/driver/nvrm_consts.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/qwen38_engine_prof.o: engine/qwen38/qwen38_engine.asm engine/qwen38/top7_runtime.inc engine/qwen38/sam_cpu_x86.inc engine/qwen38/dflash2_runtime.inc engine/qwen38/vision_runtime.inc engine/qwen38/vision_engine.inc engine/driver/async_ce_nvrm.inc engine/driver/nvrm_consts.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -DPROFILE_QMD -o $@ $<
 
-$(BUILD)/main.o: engine/qwen38/main.asm engine/runtime/constants.inc | $(BUILD)
+$(BUILD)/main.o: engine/qwen38/main.asm engine/qwen38/hf_tokenizer.inc engine/runtime/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/main_prof.o: engine/qwen38/main.asm engine/runtime/constants.inc | $(BUILD)
+$(BUILD)/main_prof.o: engine/qwen38/main.asm engine/qwen38/hf_tokenizer.inc engine/runtime/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -DPROFILE_QMD -o $@ $<
 
 $(BUILD)/tokenizer_gguf.o: engine/runtime/tokenizer_gguf.asm engine/runtime/pretokenizer.inc engine/runtime/unicode_categories.inc engine/runtime/constants.inc | $(BUILD)
@@ -99,11 +107,11 @@ $(BUILD)/pretok.o: engine/runtime/pretok.asm engine/runtime/unicode.inc | $(BUIL
 $(BUILD)/math.o: engine/runtime/math.asm engine/runtime/isa.inc engine/runtime/sse2_compat.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/asm-llm-qwen38: $(COMMON_OBJS) $(BUILD)/qwen38_engine.o $(BUILD)/main.o
+voltasm: $(COMMON_OBJS) $(BUILD)/qwen38_engine.o $(BUILD)/main.o
 	$(LD) $(LDFLAGS) -o $@ $^
 	ls -lh $@
 
-$(BUILD)/asm-llm-qwen38-prof: $(COMMON_OBJS) $(BUILD)/qwen38_engine_prof.o $(BUILD)/main_prof.o
+$(BUILD)/voltasm-prof: $(COMMON_OBJS) $(BUILD)/qwen38_engine_prof.o $(BUILD)/main_prof.o
 	$(LD) $(LDFLAGS) -o $@ $^
 	ls -lh $@
 
@@ -121,14 +129,15 @@ $(BUILD)/test_nvlink: $(BUILD)/nvrm.o $(BUILD)/test_nvlink.o
 	$(LD) $(LDFLAGS) -o $@ $^
 	ls -lh $@
 
-verify-static: $(BUILD)/asm-llm-qwen38 $(BUILD)/asm-llm-qwen38-prof $(BUILD)/test_hello $(BUILD)/test_nvlink
+verify-static: voltasm $(BUILD)/voltasm-prof $(BUILD)/test_hello $(BUILD)/test_nvlink
 	bash tests/verify_static_elf.sh $^
+	./voltasm --help | grep -q '^Usage: voltasm '
 
-test: $(BUILD)/kernels_all_q38.o | $(BUILD)
+test: $(BUILD)/kernels_all_q38.o voltasm | $(BUILD)
 	PYTHONPATH=toolchain $(PYTHON) -B -m unittest discover -s tests -v
-	$(PYTHON) -B toolchain/sass.py asm --arch SM89 examples/hello.sass -o $(BUILD)/hello_sm89.bin
-	$(PYTHON) -B toolchain/sass.py dis --arch SM89 $(BUILD)/hello_sm89.bin > $(BUILD)/hello_sm89.dis.sass
-	$(PYTHON) -B toolchain/sass.py verify --arch SM89 $(BUILD)/hello_sm89.bin
+	$(PYTHON) -B toolchain/sass.py asm --arch SM86 examples/hello.sass -o $(BUILD)/hello_sm86.bin
+	$(PYTHON) -B toolchain/sass.py dis --arch SM86 $(BUILD)/hello_sm86.bin > $(BUILD)/hello_sm86.dis.sass
+	$(PYTHON) -B toolchain/sass.py verify --arch SM86 $(BUILD)/hello_sm86.bin
 	$(PYTHON) -B toolchain/sass.py asm --arch SM70 examples/nvlink_add1_sm70.sass -o $(BUILD)/nvlink_add1_sm70.bin
 	$(PYTHON) -B toolchain/sass.py dis --arch SM70 $(BUILD)/nvlink_add1_sm70.bin > $(BUILD)/nvlink_add1_sm70.dis.sass
 	$(PYTHON) -B toolchain/sass.py verify --arch SM70 $(BUILD)/nvlink_add1_sm70.bin
@@ -137,35 +146,35 @@ test: $(BUILD)/kernels_all_q38.o | $(BUILD)
 	$(PYTHON) -B toolchain/sass.py verify --arch SM70 $(BUILD)/hmma_884_sm70.bin
 	$(PYTHON) -B tests/check_provenance.py $(BUILD)/kernels_all_q38.o
 
-audit-cpu: $(BUILD)/kernels_all_q38.o $(BUILD)/asm-llm-qwen38
+audit-cpu: $(BUILD)/kernels_all_q38.o voltasm
 	$(PYTHON) -B toolchain/sass.py verify --arch SM70 $(BUILD)/kernels_all_q38.o
-	$(PYTHON) -B toolchain/audit_sass_sm70.py --disasm builtin $(BUILD)/kernels_all_q38.o $(BUILD)/asm-llm-qwen38
+	$(PYTHON) -B toolchain/audit_sass_sm70.py --disasm builtin $(BUILD)/kernels_all_q38.o voltasm
 	$(PYTHON) -B toolchain/check_raw_sm70.py --disasm builtin $(BUILD)/kernels_all_q38.o
 
-audit: $(BUILD)/kernels_all_q38.o $(BUILD)/asm-llm-qwen38
+audit: $(BUILD)/kernels_all_q38.o voltasm
 	@NV="$$($(PYTHON) -B -c 'import sys; sys.path.insert(0, "toolchain"); import audit_sass_sm70 as a; print(a.resolve_nvdisasm(sys.argv[1] or None) or "")' "$(NVDISASM)")"; \
 	if [ -z "$$NV" ]; then \
 		echo "audit: FAIL: CUDA 12.x nvdisasm not found (set NVDISASM=/path/to/cuda-12.x/bin/nvdisasm)" >&2; \
 		exit 2; \
 	fi; \
 	$(PYTHON) -B toolchain/sass.py verify --arch SM70 --nvdisasm "$$NV" $(BUILD)/kernels_all_q38.o && \
-	$(PYTHON) -B toolchain/audit_sass_sm70.py --disasm nvdisasm --nvdisasm "$$NV" $(BUILD)/kernels_all_q38.o $(BUILD)/asm-llm-qwen38 && \
+	$(PYTHON) -B toolchain/audit_sass_sm70.py --disasm nvdisasm --nvdisasm "$$NV" $(BUILD)/kernels_all_q38.o voltasm && \
 	$(PYTHON) -B toolchain/check_raw_sm70.py --disasm nvdisasm --nvdisasm "$$NV" $(BUILD)/kernels_all_q38.o
 
 hygiene:
 	$(PYTHON) -B tests/check_hygiene.py
 
 clean:
-	rm -rf $(BUILD)
+	rm -rf $(BUILD) voltasm
 
 help:
 	@echo "voltasm build & verification targets:"
-	@echo "  make all           Build static release ELF (build/asm-llm-qwen38)"
-	@echo "  make prof          Build QMDv02_02 hardware profiler ELF (build/asm-llm-qwen38-prof)"
+	@echo "  make all           Build static release ELF (./voltasm)"
+	@echo "  make prof          Build QMDv02_02 hardware profiler ELF (build/voltasm-prof)"
 	@echo "  make examples      Build bare-metal NVRM/NVLink smoke ELFs (test_hello, test_nvlink)"
-	@echo "  make verify-static Assert 0 INTERP, 0 DYNAMIC, GNU_STACK RW, stripped static ELFs"
-	@echo "  make test          Run unit tests, negative auditor tests, .sass examples, provenance"
-	@echo "  make audit-cpu     Zero-CUDA 141,808-slot SM70 round-trip + all 3 CFG hazard auditors"
+	@echo "  make verify-static Assert 0 INTERP, 0 DYNAMIC, GNU_STACK RW, stripped static ELFs & --help"
+	@echo "  make test          Run unit tests, tokenizer truncation test, auditor tests, .sass examples, provenance"
+	@echo "  make audit-cpu     Zero-CUDA 160,432-slot SM70 round-trip + all 3 CFG hazard auditors"
 	@echo "  make audit         CUDA 12.x nvdisasm independent differential oracle audit (fail-closed)"
 	@echo "  make hygiene       Verify LICENSE/NOTICE, zero leaked paths/IPs, valid doc links"
-	@echo "  make clean         Remove build/ directory"
+	@echo "  make clean         Remove build/ directory and ./voltasm"

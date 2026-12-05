@@ -1,83 +1,136 @@
 # Silicon Benchmarks & Reproduction Methodology
 
 All performance figures below were measured on real **Dual NVIDIA Tesla V100-SXM2-16GB**
-hardware (`GV100` / `SM70`, `TP=2`) running **`Qwen3.8-27B-UD-Q5_K_M.gguf`** (and
-`Qwen3.8-27B-DFlash2-Q8_0.gguf` for lossless speculative decoding).
+(`GV100` / `SM70`, `TP=2`) and **NVIDIA A100-SXM4-40GB** (`SM80`) hardware running
+**[`MidhatN/Qwen3.8-27B-V100-FP6-Diamond`](https://huggingface.co/MidhatN/Qwen3.8-27B-V100-FP6-Diamond)**
+(with its bundled co-quantized `dflash2/` drafter and intact `model.visual.*` vision tower)
+and **`Qwen3.8-27B-UD-Q5_K_M.gguf`** (with `Qwen3.8-27B-DFlash2-Q8_0.gguf` and `mmproj-F16.gguf`).
 
 ---
 
-## Hardware & Measurement Disclosure
+## 1. Hardware & Measurement Disclosure
 
-- **GPUs:** `2× NVIDIA Tesla V100-SXM2-16GB` (`GV100` / `SM70`, 80 SMs each, 6-link NVLink 2.0 `NV6`)
-- **Driver:** Proprietary NVIDIA Linux driver `580.196.07` (offline CUDA `12.9.2` `nvdisasm` used strictly for static verification and `cuBLAS 12.9.2` ceiling measurement — never linked into `voltasm`)
-- **Power & Memory Clocks:** `300 W` VBIOS TDP cap per GPU; ECC disabled; HBM2 clocks `1,147 / 1,174 MHz` (`2,322.2 GB/s` measured read-only aggregate across both GPUs; stock-ECC V100s scale proportionally with HBM2 bandwidth — see [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md))
-- **Dual-V100 `cuBLAS 12.9.2` FP16→FP32 Pure-GEMM `pp512` Ceiling:** **`132.60 ms` (`3,861.3 tok/s`)** (pure projection GEMMs only, excluding attention, GDN recurrence, norms, and NVLink AllReduces)
-- **Methodology:** **6-sample thermally-balanced `ABBA`** interleaved trials after an explicit idle-hardware preflight (`0%` GPU util, `0 MiB` VRAM used, `0` competing compute processes, `0` thermal or power throttle flags, `0` new kernel Xids).
-
----
-
-## Release Progression (`v0.2.0` → `v0.3.0` → `v0.4.0`)
-
-| Workload (`Qwen3.8-27B-UD-Q5_K_M.gguf`) | `v0.2.0` Unified + Compact Base (`#140`) | `v0.3.0` `RD32` + `61/64` Fused FFN (`40f8df0`) | **`v0.4.0` + 1-QMD Fused 48L GDN (`5fd0920`)** | Gain vs `v0.2.0` | Peak VRAM / GPU |
-|---|---:|---:|---:|---:|---:|
-| **`pp512` prefill (default unified)** | `3,484.3 tok/s` (`146.95 ms`) | `3,481.6 tok/s` (`147.06 ms`) | **`3,483.6 tok/s` (`146.98 ms`)** | `-0.02%` (parity; `90.2%` cuBLAS ceil) | `14,753 MiB` |
-| **`pp512` prefill (`--decode-compact`)** | `2,868.2 tok/s` (`178.51 ms`) | `2,874.9 tok/s` (`178.09 ms`) | **`2,885.2 tok/s` (`177.46 ms`)** | **`+0.59%` (`-1.05 ms`)** | `10,866 MiB` |
-| **Pure `B=1` `tg128` (`--decode-compact`, `p0_france_raw`)** | `57.28 tok/s` | `73.48 tok/s` | **`75.47 tok/s`** | **`+31.76%` (`1.32×`)** | `10,866 MiB` |
-| **Pure `B=1` `plen=4061` (`--decode-compact`)** | `54.27 tok/s` | `69.81 tok/s` | **`71.60 tok/s`** | **`+31.93%` (`1.32×`)** | `10,866 MiB` |
-| **Lossless `--dflash2` `tg128` (`p0_france_raw`, `τ=4.88`)** | `224.11 tok/s` | `285.81 tok/s` | **`291.32 tok/s`** | **`+29.99%` (`1.30×`)** | `11,972 MiB` |
-| **Lossless `--dflash2` `tg128` (`p4_code_raw`, `τ=7.53`)** | `~340 tok/s` | `434.80 tok/s` | **`441.14 tok/s`** | **`+29.7%` (`1.30×`)** | `11,972 MiB` |
-| **Lossless `--dflash2` (`plen=3361`, `τ=8.00`)** | — | — | **`421.95 tok/s`** | — | `11,972 MiB` |
-| **Lossless `--dflash2` (`plen=4061`, `τ=7.75`)** | — | — | **`398.38 tok/s`** | — | `11,972 MiB` |
-
-*Note:* Independent thermally-balanced runs on `5fd0920` fall within `±0.5%` variance (for example `291.32–292.32 tok/s` on `p0_france_raw` with `draft = 2.26 ms/step, verify = 14.55 ms/step`, and `441.14–442.57 tok/s` on `p4_code_raw` with `draft = 2.28 ms/step, verify = 14.68 ms/step`).
+- **Dual-V100 (`SM70`) Host:** `2× NVIDIA Tesla V100-SXM2-16GB` (`GV100` / `SM70`, 80 SMs each, 6-link NVLink 2.0 `NV6`), proprietary NVIDIA Linux driver `580.196.07` (offline CUDA `12.9.2` `nvdisasm` used strictly for static verification and `cuBLAS 12.9.2` ceiling measurement — never linked into `./voltasm`).
+- **Dual-V100 Power & Memory Clocks:** `300 W` VBIOS TDP cap per GPU; ECC disabled; HBM2 clocks `1,147 / 1,174 MHz` (`2,322.2 GB/s` measured read-only aggregate across both GPUs; stock-ECC V100s scale proportionally with HBM2 bandwidth — see [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)).
+- **Dual-V100 `cuBLAS 12.9.2` FP16→FP32 Pure-GEMM `pp512` Ceiling:** **`132.60 ms` (`3,861.3 tok/s`)** (pure projection GEMMs only, excluding attention, GDN recurrence, norms, and NVLink AllReduces).
+- **Single-A100 (`SM80`) Host:** `NVIDIA A100-SXM4-40GB` (`CC 8.0`, `108 SMs`, `39.49 GiB` HBM2e, `1,378.91 GB/s` measured STREAM ceiling), Driver `580.82.07`, CUDA `13.0`, cold-L2 (`48 MiB` L2 flush before every iteration), real `Qwen/Qwen3.8-27B` BF16 weights (`model-00001-of-00018.safetensors`).
+- **Methodology:** Idle-hardware preflight (`0%` GPU util, `0 MiB` VRAM used, `0` competing compute processes, `0` thermal/power throttle flags) before every `ABBA` and cold-L2 series.
 
 ---
 
-## Cross-Engine Comparison (Same Dual-V100 Box, Same GGUF)
+## 2. Dual-V100 (`SM70`, `TP=2`) — `V100-FP6-Diamond` Text & `256K` Context (`f538b60`)
 
-| Engine | `pp512` Prefill | Pure `B=1` `tg128` | Lossless Speculative `tg128` | Runtime Dependencies |
+| Workload (`MidhatN/Qwen3.8-27B-V100-FP6-Diamond` + native `dflash2/`) | `./voltasm` | Peak VRAM / GPU | Notes & Parity |
+|---|---:|---:|---|
+| **Direct HF Load + On-the-Fly `RD32` Repack** | **`12.54 s`** (`12.44–12.71 s`) | `11,812 MiB` | `6` LM shards (`22.31 GiB`) + native HF BPE tokenizer |
+| **`pp512` Prefill (zero-scratch fused `HMMA.884` Stream-K)** | **`3,566.18 tok/s`** | `11,812 MiB` | **`92.4%`** Dual-V100 `cuBLAS 12.9.2` FP16 ceiling; `-2.87 GiB/GPU` vs unified GGUF; `0 us` DQ |
+| **Pure `B=1` `tg128` (`p0`, `--kv-q8`)** | **`77.45 tok/s`** | `11,812 MiB` | **`1.84×`** `llama.cpp` (`42.22 tok/s`); `128/128` exact vs `DFlash2` |
+| **Pure `B=1` `tg128` (`plen=4,061`, `--kv-q8 --rope-fp64`)** | **`73.53 tok/s`** | `11,812 MiB` | Multi-chunk prefill + FP64 modular RoPE |
+| **Lossless `DFlash2` (`p0`, `--frspec off`)** | **`296.94 tok/s`** | `12,668 MiB` | **`7.03×`** `llama.cpp`; `128/128` bit-exact |
+| **Lossless `DFlash2` (`p4` code, `--frspec 64k`)** | **`461.24–489.31 tok/s`** | `12,668 MiB` | **up to `11.6×`** `llama.cpp`; `128/128` bit-exact |
+| **Lossless `DFlash2` (`code_edit`, `--frspec 32k --spec auto`)** | **`381.69 tok/s`** | `12,668 MiB` | `M8-SAM` + `Top7LmsCtrl`, `256/256` bit-exact |
+| **Lossless `DFlash2` (`plen=4,061`, `--frspec 64k`)** | **`383.05 tok/s`** | `12,668 MiB` | `128/128` bit-exact |
+| **`256K` Needle Recall (`--max-seq 262144 --embed-host --dflash2 dflash2/`)** | **PASS (`63194`)** | `15,767 MiB` | `plen=4,231..4,277` (`292.05 tok/s`), `617 MiB/GPU` margin |
+
+---
+
+## 3. Dual-V100 (`SM70`, `TP=2`) — Live 4-Pillar Pure-SASS Vision (`0.00 MiB` Explicit ViT VRAM)
+
+Zero bytes of explicit `NV01_MEMORY_LOCAL_USER` VRAM are allocated for ViT weights, activations,
+or embeddings (`898 MiB` weights + `4 MiB` staging live in NUMA Node-0 DDR4; compute reuses
+`G_WF16_VA` `176 MiB` + `G_ACT_VA` `64 MiB`). `nvidia-smi` shows a constant `+2 MiB/GPU` delta
+(`11,812 -> 11,814 MiB`) across `256p`–`4K` from NVRM UVM 4 KiB PTE metadata, and `0 MiB` delta
+on text-only runs.
+
+| Workload | Cold ViT Latency | Warm `SHA-256` Cache | Decode Throughput | Verification & Parity |
 |---|---:|---:|---:|---|
-| **`voltasm` (default unified)** | **`3,483.6 tok/s`** (`90.2%` cuBLAS) | — | — | **Zero** (`2.3 MiB` static ELF) |
-| **`voltasm --decode-compact`** | **`2,885.2 tok/s`** (`74.7%` cuBLAS) | **`75.47 tok/s`** | **`291.32–441.14 tok/s`** (`--dflash2`) | **Zero** (`2.3 MiB` static ELF) |
-| `llama.cpp` (CUDA 12.9) | `1,045 tok/s` | `42.22 tok/s` | — | CUDA runtime + `cuBLAS` + `libc` |
-| `ik_llama.cpp` | `487 tok/s` | `39.7 tok/s` | — | CUDA runtime + `cuBLAS` + `libc` |
-| **`voltasm` Speedup vs `llama.cpp`** | **`3.33×`** *(unified)* / **`2.76×`** *(compact)* | **`1.79×`** | **`6.90× – 10.45×`** | — |
-| **`voltasm` Speedup vs `ik_llama.cpp`** | **`7.15×`** *(unified)* | **`1.90×`** | **`7.34× – 11.11×`** | — |
+| **Golden `256×256` (`256→64` tok, `rope_delta=-56`)** | **`154.88 ms`** | **`0.00 ms`** | `77.44 tok/s` (`B=1`) | `0` NaN/Inf; `l2=472.68` vs FP32 ref `472.54` (`0.0306%`); `first8 cos=0.99999851`; Diamond vs `mmproj-F16` **`cos=0.9999997839`** |
+| **Live OCR `576×576` — Diamond native `visual.*`** | **`157.91 ms`** | **`0.00 ms`** | **`76.80`** (`B=1`) / **`289.07 tok/s`** (`DFlash2`) | Verbatim OCR (`847291`, `def fib(n)`, `1379`), **`81/81` bit-exact** |
+| **Live OCR `576×576` — `UD-Q5_K_M` + `mmproj-F16.gguf`** | **`157.82 ms`** | **`0.00 ms`** | **`75.07`** (`B=1`) / **`311.39 tok/s`** (`DFlash2`) | Verbatim OCR (`847291`, `def fib(n)`, `1379`), **`81/81` bit-exact** |
+| **Full `1080p` (`1920×1080`, `8,160→2,040` tok, 1 pass)** | **`463.62 ms`** | **`0.00 ms`** | `75.13 tok/s` (`B=1`) | `96/96` bit-exact across `4K`, `--rope-fp64`, `8K`, `DFlash2 8K`, `DFlash2 256K (--embed-host)` |
+| **`4K` (`3840×2160` automatic downscale)** | **`452.35 ms`** | **`0.00 ms`** | — | Zero OOM; fits single-pass `176 MiB` scratch arena |
+| **Simultaneous `75 KB` Prompt Needle + Visual OCR** | — | — | PASS | Recalls needle `998877` (byte `69,600`) + visual OCR `847291` in one `12,765`-token prompt (zero truncation) |
 
 ---
 
-## Exact Lossless Correctness & Determinism
+## 4. Dual-V100 (`SM70`) — Unsloth `UD-Q5_K_M.gguf` Zero-Regression & Engine Comparison
 
-- **Exact greedy token-for-token parity:** `9/9` prompts (`B=1 == DFlash2 == unfused baseline`),
-  `14/14` prompt-length boundaries (`B=1..9`), `--decode-raw`, default unified mode
-  (`--decode-compact` OFF), `-DQ23_FUSED_GDN=0` ablation build, and `--turn2` multi-turn runs.
-- **Binary GDN state determinism:** `--dump-state` (enabled with `EXTRA_NASMFLAGS=-DDUMP_GDN_STATE`) produces **`0` differing bits** across the
-  entire **`156.9 MiB`** binary GDN recurrent state between repeated runs (`Run1 == Run2`).
+| Workload (`Qwen3.8-27B-UD-Q5_K_M.gguf`) | `./voltasm` (`f538b60`) | Delta vs Pre-Vision `ABBA` | vs `llama.cpp` / `ik_llama.cpp` | Peak VRAM / GPU |
+|---|---:|---:|---:|---:|
+| **`pp512` prefill (default unified)** | **`3,482.89 tok/s`** | `-0.04%` (parity) | **`3.33×`** `llama.cpp` / **`7.15×`** `ik_llama.cpp` | `14,753 MiB` |
+| **Pure `B=1` `tg128` (`--decode-compact`)** | **`75.33 tok/s`** | `+0.01%` (parity) | **`1.78×`** `llama.cpp` (`42.22`) / **`1.90×`** `ik_llama.cpp` (`39.7`) | `10,866 MiB` |
+| **Lossless `--dflash2 --decode-compact` (`p4` code)** | **`438.61 tok/s`** | `+0.05%` (parity) | **`10.39×`** `llama.cpp` (`128/128` bit-exact) | `11,972 MiB` |
 
 ---
 
-## Reproduction Commands
+## 5. Cross-Generation Proof — `A100-SXM4-40GB` (`SM80`) Real-Weight Cold-L2 Benchmarks
+
+`V100-FP6 (E2M3)` Distance-8 bitplanes rely exclusively on FP16 Tensor Cores and integer bit-ops,
+generalizing across pre-FP8 NVIDIA Tensor Core generations (**`SM70` Volta, `SM75` Turing, `SM80`
+Ampere A100/A30, `SM86` Ampere RTX 3090/A40/A6000/A10/A5000**). Measured on live `A100-SXM4-40GB`
+with real `Qwen/Qwen3.8-27B` BF16 weights (`0.0` bit-exact E2M3 unpack, `0` spills, `31.83–31.85 dB`
+SQNR, `< 2.5e-4` unit-norm parity vs `F.linear(x, W_deq)`):
+
+| Projection | Shape `[N, K]` | Count (64L) | `B=1` FP16 (ms) | `B=1` `V100-FP6` (ms) | `B=1` Speedup | `B=8` FP16 (ms) | `B=8` `V100-FP6` TC (ms) | `B=8` Speedup |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ffn_gate_up` | `[17408, 5120]` | 128 | 0.1649 | 0.0778 | **2.12×** | 0.1649 | 0.1014 | **1.63×** |
+| `ffn_down` | `[5120, 17408]` | 64 | 0.1526 | 0.0809 | **1.89×** | 0.1587 | 0.0963 | **1.65×** |
+| `att_q` | `[12288, 5120]` | 16 | 0.1239 | 0.0625 | **1.98×** | 0.1260 | 0.0789 | **1.60×** |
+| `gdn_in_qkv` | `[10240, 5120]` | 48 | 0.1004 | 0.0543 | **1.85×** | 0.1116 | 0.0645 | **1.73×** |
+| `gdn_in_z` | `[6144, 5120]` | 48 | 0.0707 | 0.0369 | **1.92×** | 0.0707 | 0.0481 | **1.47×** |
+| `gdn_out` / `att_o` | `[5120, 6144]` | 64 | 0.0717 | 0.0369 | **1.94×** | 0.0717 | 0.0440 | **1.63×** |
+| `att_k` / `att_v` | `[1024, 5120]` | 32 | 0.0195 | 0.0143 | **1.36×** | 0.0246 | 0.0225 | **1.09×** |
+| `gdn_in_a` / `in_b` (FP16) | `[48, 5120]` | 96 | 0.0123 | 0.0123 | 1.00× | 0.0143 | 0.0143 | 1.00× |
+| **Full 64-Layer Total** | — | — | **`47.45 ms`** | **`24.51 ms`** | **`1.94×`** | **`48.78 ms`** | **`30.72 ms`** | **`1.59×`** |
+
+- **Memory Fit:** Published `MidhatN/Qwen3.8-27B-V100-FP6-Diamond` checkpoint is **`22.3 GiB`** vs
+  **`51.7 GiB`** BF16 (**`2.32×`** smaller) — fitting a **single `A100-40GB`** (where BF16 OOMs),
+  **single `V100-32GB`**, **single `RTX 3090 24GB`**, or **`2× V100-16GB`**.
+
+---
+
+## 6. Zero-Lie Quality Evaluation (`BF16` Teacher vs `V100-FP6-Diamond`)
+
+Evaluated on Colab `A100-80GB` across **`4,096` strictly disjoint unseen 4-domain tokens** (`8 × 512`:
+GSM8K math, Python code, WikiText-103, UltraChat SFT) using bit-exact SM70 non-FTZ unpacking
+(`0.000e+00` unpack diff, `0` non-finite tokens):
+
+| Metric | `BF16` Teacher | `V100-FP6-Diamond` | Delta / Result |
+|---|---:|---:|---|
+| **Held-Out Perplexity (PPL)** | `4.9444` | **`4.9542`** | **`+0.0098` (`+0.198%`)** |
+| **Median / Mean KLD vs BF16** | `0.000000` | **`0.000686` / `0.011237`** | Top-20% high-entropy KLD = `0.004654` |
+| **Top-1 Argmax Agreement / Top-5 Overlap** | `100.00%` | **`97.44%` / `96.56%`** | `entropy_ratio = 1.0013` |
+| **Greedy Divergence-300 (`@32` Exact Match)** | `100%` | **`100% (2/2)`** | Coding **`186/300`**, Math **`165/300`** (mean `175.5/300`) |
+| **Zero-Shot `Looped-Qwen3.8-27B v3.1` (`T=3`)** | Banach `0.9094` | **Banach `0.8892`** | Tighter fixed-point contraction (`0.8892 < 0.9094`) |
+
+---
+
+## 7. Reproduction Commands
 
 ```bash
-# Build release binary and hardware QMDv02_02 nanosecond profiler
+# Build release binary (./voltasm) and hardware QMDv02_02 nanosecond profiler (build/voltasm-prof)
 make clean && make all prof
 
-# 1. Peak prefill benchmark (default unified mode, 14,753 MiB/GPU)
-./build/asm-llm-qwen38 Qwen3.8-27B-UD-Q5_K_M.gguf --bench-pp 512 --bench-warm 2 --bench-iters 6
+# 1. Diamond prefill & pure B=1 decode (11,812 MiB/GPU)
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --bench-pp 512 --bench-warm 2 --bench-iters 6
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --raw -p "The capital of France is" -n 128
 
-# 2. Compact-planar prefill + pure B=1 decode (-3.80 GiB/GPU -> 10,866 MiB/GPU)
-./build/asm-llm-qwen38 Qwen3.8-27B-UD-Q5_K_M.gguf --decode-compact --bench-pp 512 --bench-warm 2 --bench-iters 6
-./build/asm-llm-qwen38 Qwen3.8-27B-UD-Q5_K_M.gguf --decode-compact --raw -p "The capital of France is" -n 128
+# 2. Diamond + Co-Quantized V100-FP6 DFlash2 + FR-Spec 64K (12,668 MiB/GPU)
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond \
+  --dflash2 Qwen3.8-27B-V100-FP6-Diamond/dflash2 --frspec 64k --raw -p "The capital of France is" -n 128
 
-# 3. Lossless DFlash2 speculative decoding (11,972 MiB/GPU)
-./build/asm-llm-qwen38 Qwen3.8-27B-UD-Q5_K_M.gguf --decode-compact --dflash2 Qwen3.8-27B-DFlash2-Q8_0.gguf --raw -p "The capital of France is" -n 128
+# 3. Native Zero-VRAM Vision + Lossless DFlash2 (11,814 MiB/GPU; 0.00 MiB explicit ViT VRAM)
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond \
+  --dflash2 Qwen3.8-27B-V100-FP6-Diamond/dflash2 \
+  --image ocr_code_576.ppm -p "Read every line of text and code in this image verbatim." -n 128
 
-# 4. Hardware QMDv02_02 per-stage timing breakdown
-./build/asm-llm-qwen38-prof Qwen3.8-27B-UD-Q5_K_M.gguf --decode-compact --raw -p "The capital of France is" -n 128
+# 4. 256K Long-Context Needle Recall (15,767 MiB/GPU)
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond \
+  --max-seq 262144 --kv-q8 --rope-fp64 --embed-host \
+  --dflash2 Qwen3.8-27B-V100-FP6-Diamond/dflash2 --frspec 32k --spec auto -p "..." -n 128
 
-# 5. Deterministic binary GDN state dump (156.9 MiB bit-for-bit verification; requires -DDUMP_GDN_STATE)
-make clean && make all EXTRA_NASMFLAGS=-DDUMP_GDN_STATE
-./build/asm-llm-qwen38 Qwen3.8-27B-UD-Q5_K_M.gguf --decode-compact --dump-state run1.bin -p "The capital of France is" -n 16
-./build/asm-llm-qwen38 Qwen3.8-27B-UD-Q5_K_M.gguf --decode-compact --dump-state run2.bin -p "The capital of France is" -n 16
-cmp run1.bin run2.bin
+# 5. GGUF Zero-Regression & Hardware QMDv02_02 Per-Stage Profiling
+./voltasm Qwen3.8-27B-UD-Q5_K_M.gguf --bench-pp 512 --bench-warm 2 --bench-iters 6
+./voltasm Qwen3.8-27B-UD-Q5_K_M.gguf --decode-compact --dflash2 Qwen3.8-27B-DFlash2-Q8_0.gguf --raw -p "The capital of France is" -n 128
+./build/voltasm-prof -m Qwen3.8-27B-V100-FP6-Diamond --raw -p "The capital of France is" -n 128
 ```

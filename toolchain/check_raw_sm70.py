@@ -102,6 +102,8 @@ def disassemble_chunk(chunk, backend, nv_exe=None, tmp_dir=None, name="kernel"):
 def pipe_of(op):
     if op.startswith("HADD2"):
         return "HADD2"
+    if op.startswith(("DMUL", "DADD", "DFMA")):
+        return "FP64"
     if op.startswith("IMAD"):
         return "IMAD"
     if op.startswith(("IADD", "LOP", "SHF", "MOV", "SEL", "PRMT", "LEA", "ISETP", "FSETP")):
@@ -115,7 +117,7 @@ def pipe_of(op):
 
 def req_reg_lat(prod_op, cons_op, is_mio_addr):
     pp, cp = pipe_of(prod_op), pipe_of(cons_op)
-    if pp == "HADD2":
+    if pp in ("HADD2", "FP64"):
         return 9
     if (pp == "INT" and cp == "IMAD") or (pp == "IMAD" and cp == "INT"):
         return 6
@@ -211,7 +213,7 @@ def parse_rw(txt):
             if m0:
                 rd = int(m0.group(1))
                 w_regs.add(rd)
-                if "WIDE" in op_parts or "64" in op_parts:
+                if "WIDE" in op_parts or "64" in op_parts or op.startswith(("DMUL", "DADD", "DFMA", "I2F.F64", "FRND.F64", "CS2R")):
                     w_regs.add(rd + 1)
                 if "128" in op_parts:
                     w_regs.update([rd + 1, rd + 2, rd + 3])
@@ -219,6 +221,8 @@ def parse_rw(txt):
             for r in re.findall(r"\bR(\d+)\b", o):
                 ri = int(r)
                 r_regs.add(ri)
+                if op.startswith(("DMUL", "DADD", "DFMA", "FRND.F64", "F2F.F32.F64")):
+                    r_regs.add(ri + 1)
                 if op.startswith(("LDG", "LDS")) and f"[R{r}" in o:
                     mio_addr_regs.add(ri)
                     if op.startswith("LDG"):

@@ -17,11 +17,17 @@ extern sys_write_str, sys_print_u64
 extern gpu_set_active, gpu_alloc, gpu_dma_copy
 extern q38_get_act_va, q38_get_stage_va, q38_repack_q8_0_planar
 
-global df2_enabled, df2_mask_tok
+global df2_enabled, df2_mask_tok, df2_mode, df2_fp8_scale_is_f16
 global df2_gguf_load, df2_upload_weights
 global df2_gpu_enc_norm, df2_gpu_out_norm, df2_gpu_fc, df2_gpu_5l_kv, df2_gpu_knorm_5l
 global df2_gpu_sel_hid, df2_gpu_sel_pred, df2_gpu_sel_succ
 global df2_gpu_layers
+global df2_gpu_fc_sc, df2_gpu_5l_kv_sc, df2_gpu_sel_hid_sc, df2_gpu_layers_sc
+
+%define DF2_MODE_Q8_0   0
+%define DF2_MODE_VFP6   1
+%define DF2_MODE_FP8    2
+%define DF2_SYS_MUNMAP  11
 
 %define QT_F32          0
 %define QT_Q8_0         8
@@ -279,9 +285,13 @@ df2_gguf_load:
     push    r14
     push    r15
 
+    mov     r14, rdi                            ; save original path_cstr
     mov     qword [rel df2_alignment], 32
     mov     dword [rel df2_mask_tok], 248070
     mov     dword [rel df2_found_cnt], 0
+    mov     dword [rel df2_mode], DF2_MODE_Q8_0
+    mov     dword [rel df2_fp8_scale_is_f16], 0
+    mov     dword [rel df2_enabled], 0
 
     call    sys_openat_ro
     test    rax, rax
@@ -292,7 +302,20 @@ df2_gguf_load:
     call    sys_fstat
     test    rax, rax
     js      .err_close
+    ; Auto-detect HF safetensors directory (S_IFDIR == 0x4000)
+    mov     eax, [rel df2_stat_buf + 24]
+    and     eax, 0xf000
+    cmp     eax, 0x4000
+    jne     .not_dir
+    mov     rdi, r12
+    call    sys_close
+    mov     rdi, r14
+    call    df2_st_load_dir
+    jmp     .ret
+.not_dir:
     mov     r13, [rel df2_stat_buf + 48]
+    cmp     r13, 16
+    jb      .err_close
     mov     [rel df2_mmap_size], r13
     mov     rdi, r13
     mov     rsi, r12
@@ -305,7 +328,31 @@ df2_gguf_load:
     call    sys_close
 
     cmp     dword [rbx], 0x46554747
-    jne     .err
+    je      .is_gguf
+    ; Non-GGUF file -> auto-detect single .safetensors drafter (including sibling config.json)!
+    mov     rdi, r14
+    call    df2_st_try_config_file
+    test    rax, rax
+    js      .st_cfg_err
+    mov     rdi, rbx
+    mov     rsi, r13
+    call    df2_st_load_mapped
+    test    rax, rax
+    jns     .ret
+    jmp     .st_unmap_err
+.st_cfg_err:
+    lea     rdi, [rel df2_st_msg_err]
+    call    sys_write_str
+.st_unmap_err:
+    mov     rdi, rbx
+    mov     rsi, r13
+    mov     eax, DF2_SYS_MUNMAP
+    syscall
+    mov     qword [rel df2_mmap_base], 0
+    mov     qword [rel df2_mmap_size], 0
+    mov     rax, -1
+    jmp     .ret
+.is_gguf:
     cmp     dword [rbx + 4], 3
     jne     .err
     mov     r14, [rbx + 8]
@@ -806,6 +853,8 @@ df2_upload_q8:
 ; df2_upload_weights() -> rax = 0 ok, -1 err
 ; ============================================================================
 df2_upload_weights:
+    cmp     dword [rel df2_mode], DF2_MODE_Q8_0
+    jne     df2_st_upload_weights
     push    rbx
     push    rbp
     push    r12
@@ -1134,3 +1183,5 @@ df2_upload_weights:
     pop     rbp
     pop     rbx
     ret
+
+%include "df2_safetensors.inc"
