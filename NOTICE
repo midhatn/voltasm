@@ -10,15 +10,15 @@ File-Level Attribution
 ----------------------
 
 1. Originating from alesha-pro/llm.asm (cb3d23c, MIT License):
-   - engine/runtime/constants.inc
+   - engine/runtime/constants.inc (extended to 256K MAX_PROMPT_TOKENS by midhatn)
    - engine/runtime/isa.inc
    - engine/runtime/math.asm
    - engine/runtime/pretok.asm
    - engine/runtime/sse2_compat.inc
    - engine/runtime/syscalls.asm
-   - engine/runtime/tokenizer.asm
+   - engine/runtime/tokenizer.asm (extended with non-truncating BPE scratch by midhatn)
    - engine/runtime/unicode.inc
-   - Initial Linux-static GGUF tokenizer, NVRM driver skeleton, and SM86/SM89
+   - Initial Linux-static GGUF tokenizer, NVRM driver skeleton, and multi-arch
      SASS toolchain architecture:
        engine/runtime/tokenizer_gguf.asm
        engine/runtime/pretokenizer.inc
@@ -28,7 +28,7 @@ File-Level Attribution
        toolchain/codec.py
        toolchain/hazards.py
        toolchain/images.py
-       toolchain/isa.py (90 shared + SM86/SM89 base forms)
+       toolchain/isa.py (shared + SM8x base forms)
        toolchain/sass.py
        tests/test_toolchain.py
        examples/hello.sass
@@ -39,29 +39,38 @@ File-Level Attribution
        engine/driver/nvrm.asm (Volta SM70 & dual-GPU extensions)
        engine/driver/nvrm_consts.inc (Volta 580.x ABI & class constants)
        engine/driver/async_ce_nvrm.inc
-   - Pure-NASM Volta SM70 SASS macro-assembler and all 181 hand-assembled
-     Qwen3.8-27B SM70 SASS kernels across 25 kernel modules:
+   - Pure-NASM Volta SM70 SASS macro-assembler and all 216 hand-assembled
+     Qwen3.8-27B SM70 SASS kernels across 29 kernel modules:
        engine/kernels/sass_sm70.inc
        engine/kernels/hmma_64x64_sm70.inc
        engine/kernels/kernels_all_q38.asm
-       engine/kernels/kernels_*_sm70.asm (25 modules, 181 kernels, 141,808 slots)
-   - Qwen3.8-27B TP=2 QMDv02_02 graph engine, GGUF loaders, lossless DFlash2
-     speculative decoding runtime, and CLI driver:
+       engine/kernels/kernels_*_sm70.asm (29 modules, 216 kernels, 160,432 slots)
+   - Qwen3.8-27B TP=2 QMDv02_02 graph engine, V100-FP6-Diamond safetensors loader,
+     HF BPE tokenizer, GGUF loaders, lossless DFlash2 + FR-Spec + M8-SAM + Top7LmsCtrl
+     runtime, 4-pillar Pure-SASS Vision engine, and ./voltasm CLI driver:
        engine/qwen38/main.asm
        engine/qwen38/qwen38_engine.asm
+       engine/qwen38/safetensors_vfp6.asm
+       engine/qwen38/hf_tokenizer.inc
+       engine/qwen38/df2_safetensors.inc
        engine/qwen38/dflash2_runtime.inc
+       engine/qwen38/top7_runtime.inc
+       engine/qwen38/sam_cpu_x86.inc
+       engine/qwen38/vision_runtime.inc
+       engine/qwen38/vision_engine.inc
        engine/qwen38/gguf_qwen38.asm
        engine/qwen38/gguf_dflash2.asm
-   - Volta SM70 ISA extensions (68 SM70-specific forms in toolchain/isa.py),
-     Volta .64.SYS/.128.SYS register-bundle hazard hardening, and standalone
+   - Volta SM70 ISA extensions (76 SM70-specific forms in toolchain/isa.py),
+     Volta .64.SYS/.128.SYS and FP64 register-bundle hazard hardening, and standalone
      Volta SM70 static CFG/latency auditors:
        toolchain/isa.py (SM70 forms)
-       toolchain/hazards.py (token-split wide-LSU bundle checks)
+       toolchain/hazards.py (token-split wide-LSU & FP64 bundle checks)
        toolchain/audit_sass_sm70.py
        toolchain/check_raw_sm70.py
        toolchain/PROVENANCE.json
    - Standalone verification tests, examples, CI, and documentation:
        tests/test_auditors_sm70.py
+       tests/test_engine_runtime.py
        tests/check_provenance.py
        tests/check_hygiene.py
        tests/verify_static_elf.sh

@@ -22,6 +22,7 @@ global tok_write_stdout
 %ifndef BARE_METAL
 global g_tok_pretok
 extern pretok_next
+extern sys_mmap_anon
 %endif
 
 ; ----------------------------------------------------------------------------
@@ -85,10 +86,46 @@ tok_bpe_piece:
     push    r13
     push    r14
     push    r15
-
+%ifndef BARE_METAL
+    sub     rsp, 40
+    mov     qword [rsp + 16], 0         ; scratch_ptr = NULL (fast zero-alloc path)
+    test    rsi, rsi
+    jz      .ret_zero
+    test    rcx, rcx
+    jz      .ret_zero
+    cmp     rsi, rcx
+    jbe     .len_ok
+    ; rsi > rcx: run full BPE merges on all rsi bytes in temporary mmap scratch
+    ; so raw UTF-8 bytes are never truncated prior to merging!
+    mov     rax, 0x3fffffff
+    cmp     rsi, rax
+    jbe     .cap_ok
+    mov     rsi, rax
+.cap_ok:
+    mov     [rsp + 0], rdx              ; orig_out_toks
+    mov     [rsp + 8], rcx              ; orig_max_toks
+    mov     [rsp + 32], rdi             ; text
+    mov     r12, rsi                    ; full byte len
+    mov     rdi, rsi
+    shl     rdi, 2                      ; scratch_bytes = len * 4
+    mov     [rsp + 24], rdi
+    call    sys_mmap_anon
+    cmp     rax, -4095
+    jae     .mmap_fallback
+    mov     [rsp + 16], rax             ; scratch_ptr
+    mov     rdi, [rsp + 32]             ; restore text
+    mov     rsi, r12                    ; full byte len
+    mov     rdx, rax                    ; run BPE inside scratch buffer
+    jmp     .len_ok
+.mmap_fallback:
+    mov     rdi, [rsp + 32]
+    mov     rdx, [rsp + 0]
+    mov     rsi, [rsp + 8]              ; OOM fallback: clamp to max_toks
+%else
     cmp     rsi, rcx
     jbe     .len_ok
     mov     rsi, rcx
+%endif
 .len_ok:
     test    rsi, rsi
     jz      .ret_zero
@@ -184,8 +221,29 @@ tok_bpe_piece:
     xor     eax, eax
     jmp     .exit
 .done:
+%ifndef BARE_METAL
+    mov     r12, [rsp + 16]
+    test    r12, r12
+    jz      .done_fast
+    mov     rax, [rsp + 8]              ; orig_max_toks
+    cmp     rbx, rax
+    cmova   rbx, rax                    ; n_copy = min(merged_tokens, orig_max_toks)
+    cld
+    mov     rdi, [rsp + 0]              ; orig_out_toks
+    mov     rsi, r12                    ; scratch_ptr
+    mov     rcx, rbx
+    rep     movsd
+    mov     rdi, r12
+    mov     rsi, [rsp + 24]             ; scratch_bytes
+    mov     eax, SYS_munmap
+    syscall
+.done_fast:
+%endif
     mov     rax, rbx
 .exit:
+%ifndef BARE_METAL
+    add     rsp, 40
+%endif
     pop     r15
     pop     r14
     pop     r13

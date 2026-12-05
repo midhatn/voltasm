@@ -1,6 +1,6 @@
 # voltasm
 
-**Pure x86-64 NASM + hand-assembled NVIDIA Volta (`SM70` / `GV100`) SASS inference engine for Qwen3.8-27B (`TP=2`) and fail-closed SM70/SM86/SM89 SASS verifier — zero C/C++, zero `libc`, zero `libcuda.so`, zero `cuBLAS`, zero `NCCL`, zero `nvcc`/`ptxas`.**
+**Pure x86-64 NASM + hand-assembled NVIDIA Volta (`SM70` / `GV100`) SASS multimodal inference engine for Qwen3.8-27B (`TP=2`) and fail-closed `SM70`/`SM86` SASS verifier — zero C/C++, zero `libc`, zero `libcuda.so`, zero `cuBLAS`, zero `NCCL`, zero `nvcc`/`ptxas`.**
 
 **[`Volta SM70 Hardware Laws →`](docs/VOLTA_SM70_HARDWARE_LAWS.md) · [`Encoder & Hazard Guards →`](docs/ENCODER_AND_HAZARD_GUARDS.md) · [`Kernel Architecture →`](docs/KERNEL_ARCHITECTURE.md) · [`Benchmarks →`](docs/BENCHMARKS.md)**
 
@@ -8,40 +8,63 @@
 
 ## What voltasm Does
 
-`voltasm` builds a **`2.3 MiB` (`2,351,120 B`)** statically linked Linux x86-64 ELF64 inference
-engine (`build/asm-llm-qwen38`) directly from pure NASM assembly using **only `nasm` and `ld`**.
+`voltasm` builds a **`2.59 MiB` (`2,720,080 B`)** statically linked Linux x86-64 ELF64 multimodal
+inference engine (`./voltasm`) directly from pure NASM assembly using **only `nasm` and `ld`**.
 It talks directly to `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia1`, and `/dev/nvidia-uvm`
 via raw Linux syscalls, drives Dual Tesla V100 GPUs over NVLink 2.0 + dedicated 5-PCE Async
-Copy Engines (`COPY4` / `NVC3B5`), and dispatches **`181` hand-assembled Volta `SM70` SASS
-kernels** via hardware `QMDv02_02` `DEPENDENT_QMD` graphs — paired with a zero-dependency
-Python 3 stdlib SM70/SM86/SM89 SASS assembler, decoder, and 3-layer static hazard auditor.
+Copy Engines (`COPY4` / `NVC3B5`), and dispatches **`216` hand-assembled Volta `SM70` SASS
+kernels** (`160,432` instruction slots, `2.448 MiB` `.rodata`) via hardware `QMDv02_02`
+`DEPENDENT_QMD` graphs — paired with a zero-dependency Python 3 stdlib SASS assembler, decoder,
+and 3-layer static hazard auditor.
 
-### Proven on Volta Silicon
+### Highlights
 
-- **`141,808 / 141,808` strict 128-bit SM70 round-trip (gated on every push):** Every 128-bit
-  instruction word across all **`181` kernels** (`2,268,928 B` `.rodata`, `25` kernel modules)
+- **Native `V100-FP6-Diamond` (`.safetensors`) & `INT8 g=64` Runtime:** Directly loads multi-shard
+  Hugging Face [`MidhatN/Qwen3.8-27B-V100-FP6-Diamond`](https://huggingface.co/MidhatN/Qwen3.8-27B-V100-FP6-Diamond)
+  checkpoints (Distance-8 `{s, m0}` non-FTZ `FP6-E2M3` bitplanes + `INT8 g=64` sensitive projections
+  + native `vocab.json`/`merges.txt` BPE tokenizer) with zero GGUF conversion — designed for pre-FP8
+  NVIDIA Tensor Core architectures: **Volta (`SM70`), Turing (`SM75`), and Ampere (`SM80` A100/A30,
+  `SM86` RTX 3090/A40/A6000/A10/A5000)**.
+- **4-Pillar Pure-SASS Multimodal Vision Engine (`0.00 MiB` Explicit ViT VRAM):** Loads all `333`
+  lossless FP16/FP32 `model.visual.*` tensors natively from `V100-FP6-Diamond` (or standalone
+  `mmproj-F16.gguf`) pinned in NUMA Node-0 host DDR4 (`+2 MiB/GPU` NVRM UVM PTE metadata), streams
+  each ViT block over dedicated `COPY4` (`NVC3B5`) double-buffered DMA into existing scratch arenas,
+  runs FP32-accumulated `HMMA.884.F32.F32` ViT + 2D axial RoPE + FlashAttention-2 (`<= 1080p` in
+  1 pass, automatic `4K` downscale, `0.00 ms` warm `SHA-256` DDR4 cache hit), and injects zero-branch
+  `lane % 3` 3D `mRoPE` with zero overhead on text-only runs.
+- **`256K` (`262,144`) Context + Full Non-Truncating BPE Tokenizer:** `Q8_0_64` RoPE/NoPE-isolated
+  KV cache + `IDP4A` FlashDecoding + FP64 modular RoPE (`--rope-fp64`) + pinned host embeddings
+  (`--embed-host`), plus temporary `mmap` BPE merge scratch eliminating premature `8,192`-byte
+  UTF-8 truncation (`75 KB` prompt needle + visual OCR verified at `12,765` tokens).
+- **Lossless Speculative Decoding (`DFlash2` + `FR-Spec` + `M8-SAM` + `Top7LmsCtrl`):** Co-quantized
+  `V100-FP6` (`dflash2/`), `FP8-E4M3` (`dflash2_fp8/`), and `Q8_0.gguf` 5-layer `TP=2` parallel
+  block-diffusion drafters with nested `FR-Spec 32K+512 / 64K` draft-head pruning, CPU suffix
+  automaton (`--sam`), and adaptive NLMS + Beta-Binomial controller (`--spec auto`), reaching up to
+  **`489.31 tok/s` (`11.6×` `llama.cpp`)** at **100% bit-exact greedy parity**.
+- **`160,432 / 160,432` Strict 128-Bit SM70 Round-Trip (Gated on Every Push):** Every 128-bit
+  instruction word across all **`216` kernels** (`2,566,912 B` `.rodata`, `29` kernel modules)
   decodes, prints, re-parses, and re-encodes bit-identically on CPU CI (zero CUDA required),
-  matches NVIDIA CUDA `12.9.2` `nvdisasm -b SM70 -hex` 1:1, and passes all three static
-  auditors with **`0` illegal opcodes, `0` stall/yield errors, `0` XU barrier reuses, and `0`
-  CFG RAW/WAR errors**.
-- **Up to `10.45×` `llama.cpp` decode & `90.2%` of Dual-V100 `cuBLAS 12.9.2` FP16→FP32 Pure-GEMM
-  ceiling** on `2× Tesla V100-SXM2-16GB` (`Qwen3.8-27B-UD-Q5_K_M.gguf`, 6-sample thermally-balanced
-  `ABBA`, `100%` lossless greedy parity across `9/9` prompts, `14/14` `B=1..9` boundaries, and
-  `0` differing bits across `156.9 MiB` binary GDN state):
+  matches NVIDIA CUDA `12.9.2` `nvdisasm -b SM70 -hex` 1:1, and passes all three static auditors
+  with **`0` illegal opcodes, `0` stall/yield errors, `0` XU barrier reuses, and `0` CFG RAW/WAR
+  errors**.
 
-| Workload (`2× Tesla V100-SXM2-16GB`, `TP=2`) | `voltasm` | Peak VRAM / GPU | vs `llama.cpp` (CUDA 12.9) | vs `cuBLAS 12.9.2` / `ik_llama.cpp` |
-|---|---:|---:|---:|---:|
-| **`pp512` prefill (default unified)** | **`3,483.6 tok/s`** (`146.98 ms`) | `14,753 MiB` | **`3.33×`** (`1,045 tok/s`) | **`90.2%`** cuBLAS ceil / **`7.15×`** `ik_llama.cpp` |
-| **`pp512` prefill (`--decode-compact`)** | **`2,885.2 tok/s`** (`177.46 ms`) | `10,866 MiB` (`-3.80 GiB`) | **`2.76×`** | **`74.7%`** cuBLAS ceil |
-| **Pure `B=1` `tg128` (`--decode-compact`)** | **`75.47 tok/s`** (`71.60` @ `4061`) | `10,866 MiB` | **`1.79×`** (`42.22 tok/s`) | **`1.90×`** `ik_llama.cpp` (`39.7 tok/s`) |
-| **Lossless `--dflash2 --decode-compact` (`p0`, `τ=4.88`)** | **`291.32 tok/s`** | `11,972 MiB` | **`6.90×`** | `100%` exact greedy parity |
-| **Lossless `--dflash2 --decode-compact` (`p4` code, `τ=7.53`)** | **`441.14 tok/s`** | `11,972 MiB` | **`10.45×`** | `100%` exact greedy parity (`421.95` @ `3361`, `398.38` @ `4061`) |
+### Proven on Volta (`SM70`) & Ampere (`SM80`) Silicon
 
-- **Fail-closed safety:** Three independent static auditors (`toolchain/sass.py`,
-  `toolchain/audit_sass_sm70.py`, `toolchain/check_raw_sm70.py`) hard-fail on illegal Volta
-  stall/yield (`stall>=12 && no_yield==1`), reserved barrier index `6`, misaligned
-  `.64.SYS`/`.128.SYS` register bundles, XU/SFU write-barrier reuse, cross-pipe fixed-latency
-  RAW floors (`4c/5c/6c/8–9c/12c`), and full-CFG MIO address/source WAR clobbers.
+| Workload (`2× Tesla V100-SXM2-16GB`, `TP=2`) | `voltasm` (`V100-FP6-Diamond`) | Peak VRAM / GPU | vs `llama.cpp` (CUDA 12.9) | Quality / Parity |
+|---|---:|---:|---:|---|
+| **`pp512` Prefill (zero-scratch fused `HMMA.884`)** | **`3,566.18 tok/s`** | `11,812 MiB` (`-2.87 GiB` vs GGUF unified) | **`3.41×`** (`1,045 tok/s`) | **`92.4%`** Dual-V100 `cuBLAS 12.9.2` FP16 ceiling |
+| **Pure `B=1` `tg128` (`p0` / `plen=4,061`)** | **`77.45 tok/s`** (`73.53` @ `4,061`) | `11,812 MiB` | **`1.84×`** (`42.22 tok/s`) | `PPL = 4.9542` vs `BF16 4.9444` (`+0.198%`) |
+| **Lossless `DFlash2` (`p0`, `--frspec off`)** | **`296.94 tok/s`** | `12,668 MiB` | **`7.03×`** | `128/128` bit-exact vs `B=1` |
+| **Lossless `DFlash2` (`p4` code, `--frspec 64k`)** | **`461.24–489.31 tok/s`** | `12,668 MiB` | **up to `11.6×`** | `128/128` bit-exact vs `B=1` |
+| **`256K` Context (`--max-seq 262144 --embed-host`)** | **`292.05 tok/s`** (`plen=4,277`) | `15,767 MiB` (`617 MiB` margin) | — | Exact needle recall (`63194`) |
+| **Live Vision OCR `576×576` (`B=1` / `DFlash2`)** | **`157.91 ms` ViT · `76.80` / `289.07 tok/s`** | `11,814 MiB` (`0.00 MiB` explicit ViT) | — | `81/81` bit-exact, `0.9999998` cos vs `mmproj-F16` |
+| **Live Vision `1080p` (`8,160→2,040`, 1 pass) / `4K`** | **`463.62 ms`** / **`452.35 ms`** (`0.00 ms` cached) | `11,814 MiB` (`+2 MiB` UVM PTE) | — | `96/96` bit-exact across `4K`/`8K`/`256K` |
+
+*Cross-generation `A100-SXM4-40GB` (`SM80`) real-weight validation:* `0.0` bit-exact E2M3 unpack,
+`0` spills, `31.85 dB` SQNR, **`1.94×` `B=1`** (`24.51` vs `47.45 ms`, up to `2.12×` on `ffn_gate_up`)
+and **`1.59×` `B=8` Tensor Core** (`30.72` vs `48.78 ms`) vs `cuBLAS FP16`, fitting Qwen3.8-27B on
+a single `A100-40GB` (`22.3 GiB` vs `51.7 GiB` BF16 OOM). See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
+for full tables including Unsloth `UD-Q5_K_M.gguf` zero-regression `ABBA` results.
 
 ---
 
@@ -51,13 +74,13 @@ Requirements for CPU build and full static verification: **`nasm`**, **GNU `ld` 
 **`file`**, **`make`**, and **`python3`** (zero C compiler, zero `pip`, zero CUDA toolkit).
 
 ```bash
-# 1. Build static release ELF, QMDv02_02 profiler, and bare-metal NVRM/NVLink examples (-Werror)
+# 1. Build static release ELF (./voltasm), QMDv02_02 profiler, and bare-metal examples (-Werror)
 make all prof examples
 
-# 2. Verify pure static ELF invariants (0 INTERP, 0 DYNAMIC, GNU_STACK RW, stripped)
+# 2. Verify pure static ELF invariants (0 INTERP, 0 DYNAMIC, GNU_STACK RW, stripped) & ./voltasm --help
 make verify-static
 
-# 3. Run unit tests (41 tests), .sass example round-trips, provenance pins, and 141,808-slot SM70 audit
+# 3. Run unit tests (46 tests incl. PR #111 tokenizer test), .sass examples, provenance & 160,432-slot audit
 make test audit-cpu hygiene
 
 # 4. (Optional) Independent CUDA 12.x NVIDIA differential oracle (fails closed if absent)
@@ -72,14 +95,27 @@ python3 toolchain/sass.py verify --arch SM70 build/nvlink.bin
 ### Dual Tesla V100 (`TP=2`) Inference
 
 ```bash
-# Peak prefill (default unified mode, 14,753 MiB/GPU)
-./build/asm-llm-qwen38 Qwen3.8-27B-UD-Q5_K_M.gguf -p "The capital of France is" -n 128
+# 1. Native Hugging Face V100-FP6-Diamond (auto-enables --kv-q8 & native HF BPE tokenizer, 11,812 MiB/GPU)
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond -p "The capital of France is" -n 128
 
-# Register-Direct Planar (RD32) + 61/64 Fused FFN + 1-QMD Fused 48L GDN (-3.80 GiB/GPU -> 10,866 MiB/GPU)
-./build/asm-llm-qwen38 Qwen3.8-27B-UD-Q5_K_M.gguf --decode-compact -p "The capital of France is" -n 128
+# 2. Diamond + Co-Quantized V100-FP6 DFlash2 Drafter + FR-Spec 64K (peak lossless decode, 12,668 MiB/GPU)
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond \
+  --dflash2 Qwen3.8-27B-V100-FP6-Diamond/dflash2 --frspec 64k -p "The capital of France is" -n 128
 
-# Lossless DFlash2 parallel block-diffusion speculative decoding (11,972 MiB/GPU)
-./build/asm-llm-qwen38 Qwen3.8-27B-UD-Q5_K_M.gguf --decode-compact --dflash2 Qwen3.8-27B-DFlash2-Q8_0.gguf -p "The capital of France is" -n 128
+# 3. Native Zero-VRAM Vision (333 intact FP16/FP32 visual.* tensors + Lossless DFlash2)
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond \
+  --dflash2 Qwen3.8-27B-V100-FP6-Diamond/dflash2 \
+  --image image.ppm -p "Read every line of text and code in this image verbatim." -n 256
+
+# 4. 256K Long Context on Dual V100-16GB (15,767 MiB/GPU peak, 617 MiB/GPU margin)
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond \
+  --max-seq 262144 --kv-q8 --rope-fp64 --embed-host \
+  --dflash2 Qwen3.8-27B-V100-FP6-Diamond/dflash2 --frspec 32k --spec auto -p "Summarize:" -n 128
+
+# 5. GGUF Unified / RD32 Compact-Planar + DFlash2 + Standalone mmproj-F16.gguf Vision
+./voltasm Qwen3.8-27B-UD-Q5_K_M.gguf --decode-compact \
+  --dflash2 Qwen3.8-27B-DFlash2-Q8_0.gguf --mmproj mmproj-F16.gguf \
+  --image image.ppm -p "Describe this image." -n 128
 ```
 
 ---
@@ -90,40 +126,42 @@ python3 toolchain/sass.py verify --arch SM70 build/nvlink.bin
 
 | Target | Action |
 |---|---|
-| `make all` | Builds stripped static ELF `build/asm-llm-qwen38` (`-Werror`, `-static -nostdlib --gc-sections -s -z noexecstack`) |
-| `make prof` | Builds hardware QMDv02_02 nanosecond profiler ELF `build/asm-llm-qwen38-prof` (`-DPROFILE_QMD`) |
+| `make all` | Builds stripped static ELF `./voltasm` (`-Werror`, `-static -nostdlib --gc-sections -s -z noexecstack`) |
+| `make prof` | Builds hardware QMDv02_02 nanosecond profiler ELF `build/voltasm-prof` (`-DPROFILE_QMD`) |
 | `make examples` | Builds bare-metal static NVRM/NVLink smoke ELFs `build/test_hello` & `build/test_nvlink` |
-| `make verify-static` | Asserts `0 INTERP`, `0 DYNAMIC`, `GNU_STACK RW`, non-empty `.rodata`, stripped x86-64 ELF |
-| `make test` | Runs `41` unit/negative auditor tests, `examples/*.sass` round-trips, and `tests/check_provenance.py` |
-| `make audit-cpu` | Zero-CUDA `141,808`-slot SM70 round-trip + all 3 CFG hazard auditors (`--disasm builtin`) |
+| `make verify-static` | Asserts `0 INTERP`, `0 DYNAMIC`, `GNU_STACK RW`, non-empty `.rodata`, stripped ELF & `./voltasm --help` |
+| `make test` | Runs `46` unit/tokenizer/auditor/216-kernel tests, `examples/*.sass` round-trips, and `tests/check_provenance.py` |
+| `make audit-cpu` | Zero-CUDA `160,432`-slot SM70 round-trip + all 3 CFG hazard auditors (`--disasm builtin`) |
 | `make audit` | Independent CUDA `12.x` `nvdisasm` differential oracle across all 3 auditors (`--disasm nvdisasm`) |
 | `make hygiene` | Verifies `LICENSE`/`NOTICE`, zero leaked paths/IPs/secrets, zero CRLF, valid relative doc links |
-| `make clean` / `help` | Removes `build/` or prints target summary |
+| `make clean` / `help` | Removes `build/` and `./voltasm`, or prints target summary |
 
 ### `toolchain/sass.py` Subcommands
 
 | Command | Description |
 |---|---|
-| `sass.py asm --arch SM70\|SM86\|SM89 <in.sass> -o <out.bin>` | Assemble `.sass` source into raw 128-bit little-endian machine words |
-| `sass.py dis --arch SM70\|SM86\|SM89 <in.bin\|in.o> [-o out.sass]` | Losslessly disassemble raw binaries or NASM ELF `.o` `.rodata` into re-assemblable text |
-| `sass.py verify --arch SM70\|SM86\|SM89 <inputs...> [--nvdisasm EXEC] [--json]` | Run strict 128-bit round-trip, optional CUDA `12.x` differential check, and CFG hazard audit |
+| `sass.py asm --arch SM70\|SM86 <in.sass> -o <out.bin>` | Assemble `.sass` source into raw 128-bit little-endian machine words |
+| `sass.py dis --arch SM70\|SM86 <in.bin\|in.o> [-o out.sass]` | Losslessly disassemble raw binaries or NASM ELF `.o` `.rodata` into re-assemblable text |
+| `sass.py verify --arch SM70\|SM86 <inputs...> [--nvdisasm EXEC] [--json]` | Run strict 128-bit round-trip, optional CUDA `12.x` differential check, and CFG hazard audit |
 
-### `asm-llm-qwen38` Runtime Flags & Compile-Time Defines
+### `./voltasm` Runtime Flags & Compile-Time Defines
 
 | Flag / Define | Purpose |
 |---|---|
-| `-p "prompt"` / `-n N` | Prompt string and max generated tokens |
-| `--raw` / `--tokens` | Skip chat template wrapping / print raw token IDs |
-| `--decode-compact` | Enable Register-Direct Planar (`RD32`) decode & `61/64` fused SwiGLU FFN (`-3.80 GiB/GPU` VRAM) |
-| `--decode-raw` | Force unfused reference decode path for parity validation |
-| `--dflash2 <df2.gguf>` | Enable lossless 5-layer `TP=2` `DFlash2` block-diffusion speculative decoding (8 tokens/step) |
-| `--df2-flush-at N` | Flush speculative draft context at token `N` and continue seamlessly in pure `B=1` |
+| `[-m] <model.gguf\|diamond_dir>` | Auto-detects multi-shard `V100-FP6-Diamond` directory, single `.safetensors`, or GGUF model |
+| `-p "prompt"` / `-n N` / `-h` / `--help` | Prompt string, max generated tokens, or print CLI usage and exit `0` |
+| `--raw` / `--tokens` / `--prompt-ids <csv>` | Skip chat template wrapping / print raw token IDs / feed comma-separated token IDs |
+| `--image <path.ppm>` | Binary PPM (`P6`) input image (repeatable up to 64; replaces `<image>` tags or auto-prepends) |
+| `--mmproj <path.gguf>` / `--dump-vision-emb <path>` | Standalone `mmproj-F16.gguf` projector for GGUF / diagnostic dump of `[N_merged, 5120]` FP16 embeddings |
+| `--kv-q8` / `--kv-fp16` / `--max-seq N` | `Q8_0_64` RoPE/NoPE-isolated KV + `IDP4A` FlashDecoding (default ON for Diamond), FP16 KV, or context limit (`512..262144`) |
+| `--rope-fp64` / `--embed-host` | GPU FP64 modular RoPE (`< 3.1e-7 rad` @ `256K`) / NUMA Node-0 pinned host embeddings (`-1.25 GiB/GPU`) |
+| `--dflash2 <df2>` / `--frspec 32k\|64k\|off` | Lossless `DFlash2` (`dflash2/` V100-FP6, `dflash2_fp8/` FP8-E4M3, or `Q8_0.gguf`) + nested FR-Spec cutoff |
+| `--sam` / `--sam-min-len N` / `--spec auto\|sam` | `M8-SAM` CPU suffix automaton and `Top7LmsCtrl` adaptive NLMS + Beta-Binomial speculative controller |
+| `--decode-compact` / `--decode-raw` | GGUF Register-Direct Planar (`RD32`) decode (`-3.80 GiB/GPU`) or unfused reference decode path |
+| `--df2-flush-at N` / `--repeat N` / `--turn2 "..."` | Flush speculative draft context at token `N` / multi-run determinism / multi-turn cache validation |
 | `--bench-pp B` `--bench-warm W` `--bench-iters N` | Pure prefill benchmark harness printing per-iteration nanosecond timing and next token |
-| `--repeat N` / `--turn2 "prompt2"` | Multi-run determinism loop / second-turn prompt for multi-turn cache-flush validation |
-| `--dump-state <path>` *(requires `-DDUMP_GDN_STATE`)* | Dump full `156.9 MiB` binary GDN state for bit-exact diffs (`EXTRA_NASMFLAGS=-DDUMP_GDN_STATE`) |
-| `--dump-taps <path>` *(requires `-DDUMP_DF2_TAPS`)* | Dump intermediate layer taps for `DFlash2` parity (`EXTRA_NASMFLAGS=-DDUMP_DF2_TAPS`) |
-| `EXTRA_NASMFLAGS=-DQ23_FUSED_GDN=0` | Compile-time ablation disabling the 1-QMD fused 48-layer GDN micro-megakernel (`1` by default) |
-| `-DPROFILE_QMD` (`make prof`) | Compile-time flag enabling QMDv02_02 4W nanosecond stage profiling |
+| `--dump-state <path>` / `--dump-taps <path>` | Binary GDN state (`-DDUMP_GDN_STATE`) or `DFlash2` tap (`-DDUMP_DF2_TAPS`) parity dumps |
+| `EXTRA_NASMFLAGS=-DQ23_FUSED_GDN=0` / `-DPROFILE_QMD` | Disable 1-QMD fused 48L GDN ablation (`1` by default) / enable QMDv02_02 profiler (`make prof`) |
 
 ---
 
@@ -132,20 +170,20 @@ python3 toolchain/sass.py verify --arch SM70 build/nvlink.bin
 Distilled from [`docs/VOLTA_SM70_HARDWARE_LAWS.md`](docs/VOLTA_SM70_HARDWARE_LAWS.md):
 
 1. **Stall/Yield Control Word:** `stall in [12..15]` with `no_yield == 1` (`hi[45] == 1`) is illegal on Volta; stalls `12..15` must clear bit 45 (`CTRL_YLD` / `yield=1`). Barrier index `6` is reserved.
-2. **Fixed-Latency Pipeline Floors:** `>= 4c` same-pipe ALU/FP32 & `IMAD.WIDE -> LDG/STG` hi32; `>= 5c` `IADD3 -> FP32`; `>= 6c` `INT <-> IMAD`, `INT -> FP16x2`, `ALU/IMAD/FP32 -> MIO addr`/`SHFL`, `pred -> SEL`; `>= 8c/9c` `HADD2.F32` (vs `6c` on `SM86`); `>= 12c` `ISETP/FSETP/R2P -> @P*/BRA`.
-3. **XU/SFU Barrier Non-Reuse:** `I2F`, `F2F.F16.F32`, `F2I.NTZ`, `POPC`, and `MUFU.*` run on variable-latency pipes; reassigning a live write barrier before waiting corrupts results across any CFG path.
+2. **Fixed-Latency Pipeline Floors:** `>= 4c` same-pipe ALU/FP32 & `IMAD.WIDE -> LDG/STG` hi32; `>= 5c` `IADD3 -> FP32`; `>= 6c` `INT <-> IMAD`, `INT -> FP16x2`, `ALU/IMAD/FP32 -> MIO addr`/`SHFL`, `pred -> SEL`; `>= 8c/9c` `HADD2.F32` & FP64 (`DMUL`/`DADD`/`DFMA`); `>= 12c` `ISETP/FSETP/R2P -> @P*/BRA`.
+3. **XU/SFU/FP64 Barrier Non-Reuse:** `I2F`, `F2F`, `F2I`, `FRND.F64`, `DMUL`/`DADD`/`DFMA`, `POPC`, and `MUFU.*` run on variable-latency pipes; reassigning a live write barrier before waiting corrupts results across any CFG path.
 4. **MIO Address & Source WAR:** Clobbering `LDG`/`LDS` address pairs or `STG`/`STS` address+data bundles (`.64.SYS`/`.128.SYS`) before waiting their scoreboard corrupts in-flight memory operations.
 5. **12 KiB L0I$ Cliff (`768` Slots):** Hot loops stay strictly under `12.00 KiB` (`256×128` `F32.F32`: `9.05–10.39 KiB`; `h884`: `5.05–6.39 KiB`; 1-QMD fused 48L GDN: `736/752` slots).
-6. **`HMMA.884` & `h884` TDP Lift:** No `IMMA`/`LDSM`/`URZ` on Volta. `HMMA.884.F16.F16` (`h884`) halves accumulators (`128 -> 64` regs), lifting sustained GPC clock **`+105 MHz`** under `300 W` TDP; warp-lane bijection `w_row(l)` enables zero-W-SMEM `RD32` decode.
+6. **`HMMA.884` & Non-FTZ `FP6-E2M3` Invariant:** No `IMMA`/`LDSM`/`URZ` on Volta. `HMMA.884.F16.F16` (`h884`) halves accumulators (`128 -> 64` regs, `+105 MHz` under `300 W` TDP); Distance-8 `FP6-E2M3` unpack uses non-FTZ `HMUL2` (`2^14` scale) to preserve all 14 `e=0` subnormals bit-exact.
 7. **Unified `0x11` Carveout & Grid Co-Residency:** Uniform `64/64 KiB` SMEM/L1 carveout avoids QMD repartition stalls; `64` regs + `11 KiB` SMEM yields `320` resident CTAs (`>> 96` launched), guaranteeing deadlock-free grid-wide sync.
-8. **Dedicated 5-PCE Async CE (`COPY4`):** Omitting `FERMI_CONTEXT_SHARE_A`, binding `GPU_HVASPACE` on TSG, and issuing `NON_PIPELINED` `NVC3B5` DMAs delivers **`138.9 GB/s/dir` bidirectional NVLink at `0%` SM slowdown**.
+8. **Dedicated 5-PCE Async CE (`COPY4`):** Omitting `FERMI_CONTEXT_SHARE_A`, binding `GPU_HVASPACE` on TSG, and issuing `NON_PIPELINED` `NVC3B5` DMAs delivers **`138.9 GB/s/dir` bidirectional NVLink at `0%` SM slowdown** — powering both `SP-TP` AllReduces and zero-VRAM double-buffered ViT DDR4 streaming.
 
 ---
 
 ## Testing & CI
 
 Every push and pull request runs `.github/workflows/ci.yml` on standard GitHub-hosted
-**`ubuntu-24.04`** CPU runners (`< 45 s`, zero CUDA toolkit, zero GPU):
+**`ubuntu-24.04`** CPU runners (`< 60 s`, zero CUDA toolkit, zero GPU):
 
 ```bash
 make all prof examples verify-static test audit-cpu hygiene
@@ -158,8 +196,8 @@ For independent differential verification against NVIDIA's binary decoder, suppl
 NVDISASM=/usr/local/cuda-12.9/bin/nvdisasm make test audit
 ```
 
-See [`docs/TESTS.md`](docs/TESTS.md) for the complete CPU, CUDA `12.x` oracle, and Dual-V100
-silicon verification matrix.
+See [`docs/TESTS.md`](docs/TESTS.md) for the complete CPU, CUDA `12.x` oracle, Dual-V100 (`SM70`),
+and `A100-40GB` (`SM80`) verification matrix.
 
 ---
 
@@ -167,27 +205,27 @@ silicon verification matrix.
 
 ```text
 voltasm/
-├── .github/workflows/ci.yml   # Zero-CUDA ubuntu-24.04 build, static ELF, test & 141,808-slot audit
-├── Makefile                   # all, prof, examples, verify-static, test, audit-cpu, audit, hygiene
+├── .github/workflows/ci.yml   # Zero-CUDA ubuntu-24.04 build, static ELF, test & 160,432-slot audit
+├── Makefile                   # all (./voltasm), prof, examples, verify-static, test, audit-cpu, audit, hygiene
 ├── engine/
 │   ├── driver/                # Direct Volta GV100 NVRM/UVM 580.x + 5-PCE Async CE (COPY4 / NVC3B5)
-│   ├── runtime/               # Minimal zero-libc x86-64 host runtime + GGUF/BPE tokenizer
-│   ├── qwen38/                # Qwen3.8-27B TP=2 QMDv02_02 graph engine, GGUF loaders, DFlash2, CLI
-│   └── kernels/               # sass_sm70.inc + 25 kernel modules (181 SM70 kernels, 141,808 slots)
-├── toolchain/                 # Standalone Python 3 stdlib SM70/SM86/SM89 assembler, decoder & 3 auditors
-├── tests/                     # Toolchain tests, negative SM70 auditor tests, provenance, ELF & hygiene gates
+│   ├── runtime/               # Minimal zero-libc x86-64 host runtime + 256K non-truncating BPE tokenizer
+│   ├── qwen38/                # Qwen3.8-27B TP=2 QMDv02_02 engine, Diamond safetensors, GGUF, DFlash2, Vision, CLI
+│   └── kernels/               # sass_sm70.inc + 29 kernel modules (216 SM70 kernels, 160,432 slots)
+├── toolchain/                 # Standalone Python 3 stdlib SM70/SM86 assembler, decoder & 3 static auditors
+├── tests/                     # Toolchain, PR #111 tokenizer, negative SM70 auditor, 216-kernel, ELF & hygiene gates
 ├── examples/                  # Standalone .sass kernels + bare-metal Dual-V100 NVRM/NVLink smoke binaries
 └── docs/                      # Deep engineering references (7 focused documents)
 ```
 
 ### Documentation Index
 
-- [`docs/VOLTA_SM70_HARDWARE_LAWS.md`](docs/VOLTA_SM70_HARDWARE_LAWS.md) — All 9 silicon-measured GV100 microarchitecture, NVLink 2.0, and Async CE laws
+- [`docs/VOLTA_SM70_HARDWARE_LAWS.md`](docs/VOLTA_SM70_HARDWARE_LAWS.md) — Silicon-measured GV100 microarchitecture, non-FTZ FP6-E2M3, FP64, NVLink 2.0, and Async CE laws
 - [`docs/ENCODER_AND_HAZARD_GUARDS.md`](docs/ENCODER_AND_HAZARD_GUARDS.md) — Complete fail-closed error/warning specification for all 3 static auditors
 - [`docs/SM70_CONTROL_WORD.md`](docs/SM70_CONTROL_WORD.md) — 128-bit instruction layout, 23-bit scheduling control word, and NASM/`sass.py` polarity map
-- [`docs/KERNEL_ARCHITECTURE.md`](docs/KERNEL_ARCHITECTURE.md) — Prefill `h884`, `RD32` decode, `61/64` fused FFN, 1-QMD fused 48L GDN, `DFlash2`, and 25-module inventory
-- [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — Hardware disclosure, 6-sample `ABBA` methodology, release progression, and `llama.cpp`/`cuBLAS` tables
-- [`docs/KNOWN_ISSUES.md`](docs/KNOWN_ISSUES.md) — Driver ABI scope, CUDA 13 `SM70` note, ECC-off disclosure, open diagnostics, and rejected negative results
+- [`docs/KERNEL_ARCHITECTURE.md`](docs/KERNEL_ARCHITECTURE.md) — Diamond fused `V100-FP6`/`INT8 g=64` prefill & decode, 4-pillar Pure-SASS Vision, `256K` KV/RoPE, `DFlash2`, and 29-module inventory
+- [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — Dual-V100 (`SM70`) Text + Vision + `256K` benchmarks, `A100-40GB` (`SM80`) real-weight proof, Zero-Lie Quality Eval, and reproduction commands
+- [`docs/KNOWN_ISSUES.md`](docs/KNOWN_ISSUES.md) — Driver ABI scope, CUDA 13 `SM70` note, ECC-off disclosure, Vision UVM PTE metadata, and rejected negative results
 - [`docs/TESTS.md`](docs/TESTS.md) — CPU CI, CUDA `12.x` oracle, and Dual-V100 silicon verification suites
 - [`toolchain/README.md`](toolchain/README.md) · [`examples/README.md`](examples/README.md) · [`CHANGELOG.md`](CHANGELOG.md)
 
@@ -197,7 +235,7 @@ voltasm/
 
 `voltasm` is released under the [MIT License](LICENSE) (`Copyright (c) 2026 Midhat Nashar`).
 
-Portions of the zero-libc x86-64 host runtime, initial NVRM skeleton, and `SM86`/`SM89`
+Portions of the zero-libc x86-64 host runtime, initial NVRM skeleton, and multi-architecture
 SASS toolchain originate from [`alesha-pro/llm.asm`](https://github.com/alesha-pro/llm.asm)
 (base commit `cb3d23c`, MIT License). See [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)
 for the preserved upstream MIT license text and [`NOTICE`](NOTICE) for exact file-by-file provenance.

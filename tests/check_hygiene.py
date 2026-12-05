@@ -18,18 +18,24 @@ FORBIDDEN_PATTERNS = [
     ("local-home-path", re.compile(r"/home/[A-Za-z0-9_.-]+")),
     ("local-mnt-path", re.compile(r"/mnt/[A-Za-z0-9_.-]+")),
     ("windows-user-path", re.compile(r"[A-Za-z]:[/\\]Users[/\\]")),
-    ("secret-token", re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,})\b")),
+    ("secret-token", re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,})\b")),
 ]
 
 # Files that define or test these checks themselves are excluded from pattern self-match.
 SELF_EXEMPT = {"tests/check_hygiene.py"}
 
-# Prose markdown files checked for opaque roadmap labels (Q21/Q22/Q23) outside code spans
+# Prose markdown files checked for opaque roadmap labels, banned arch names, old binary names, and broken links
 PROSE_DOCS = [
     "README.md",
     "CHANGELOG.md",
     "toolchain/README.md",
     "examples/README.md",
+]
+
+DOC_BANNED_PATTERNS = [
+    ("banned-post-ampere-arch", re.compile(r"\b(?:SM89|SM90|Hopper|Ada\s+Lovelace)\b", re.I)),
+    ("unverified-xid-claim", re.compile(r"0`?\s+new\s+(?:kernel\s+)?Xids", re.I)),
+    ("old-binary-name", re.compile(r"\basm-llm-qwen38(?:-prof)?\b")),
 ]
 
 
@@ -77,6 +83,8 @@ def check_patterns_and_crlf(errors):
         if any(part in SKIP_DIRS for part in rel_parts):
             continue
         rel = "/".join(rel_parts)
+        if rel == "voltasm":
+            continue
         if path.suffix not in TEXT_EXTS and path.name not in ("Makefile", "LICENSE", "NOTICE", ".gitignore"):
             continue
         raw = path.read_bytes()
@@ -99,7 +107,7 @@ def check_docs_links_and_roadmap_labels(errors):
     if docs_dir.is_dir():
         doc_files.extend(sorted(docs_dir.glob("*.md")))
 
-    roadmap_rx = re.compile(r"\b(?:Q19|Q20|Q2[123]|M6[- ]?Lite)\b", re.I)
+    roadmap_rx = re.compile(r"\b(?:Q19|Q2[0-8]|M6[- ]?Lite)\b", re.I)
     link_rx = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
     links_checked = 0
 
@@ -107,6 +115,9 @@ def check_docs_links_and_roadmap_labels(errors):
         rel = "/".join(doc.relative_to(REPO_ROOT).parts)
         in_fence = False
         for lineno, line in enumerate(doc.read_text(encoding="utf-8").splitlines(), 1):
+            for tag, rx in DOC_BANNED_PATTERNS:
+                if rx.search(line):
+                    errors.append(f"[{tag}] {rel}:{lineno}: {line.strip()[:120]}")
             if line.strip().startswith("```"):
                 in_fence = not in_fence
                 continue

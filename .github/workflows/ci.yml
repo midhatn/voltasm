@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-and-audit-cpu:
-    name: Zero-CUDA Build, Static ELF, Unit Tests & 141,808-Slot SM70 Audit
+    name: Zero-CUDA Build, Static ELF, Unit Tests & 160,432-Slot SM70 Audit
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -24,16 +24,16 @@ jobs:
           ld --version | head -n 1
           python3 --version
 
-      - name: Build release engine, QMD profiler, and bare-metal hardware examples (-Werror)
+      - name: Build release engine (./voltasm), QMD profiler, and bare-metal hardware examples (-Werror)
         run: make all prof examples
 
-      - name: Verify pure static ELF invariants (0 INTERP, 0 DYNAMIC, GNU_STACK RW)
+      - name: Verify pure static ELF invariants (0 INTERP, 0 DYNAMIC, GNU_STACK RW) & ./voltasm --help
         run: make verify-static
 
-      - name: Run unit tests, synthetic negative auditor tests, .sass examples & provenance gate
+      - name: Run unit tests, PR #111 tokenizer truncation test, auditor tests, .sass examples & provenance gate
         run: make test
 
-      - name: Run full 141,808-slot SM70 round-trip & 3-layer CFG hazard audit (CPU-only)
+      - name: Run full 160,432-slot SM70 round-trip & 3-layer CFG hazard audit (CPU-only)
         run: make audit-cpu
 
       - name: Run repository hygiene, attribution, and documentation link check

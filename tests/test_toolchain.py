@@ -123,6 +123,15 @@ class CodecTests(unittest.TestCase):
             "ERRBAR | stall=6",
             "CCTL.IVALL | stall=6",
             "F2F.F16.F32 R28, R28 | wr=0 stall=1",
+            "F2I.TRUNC.NTZ R19, R30 | wr=0 stall=1",
+            "CS2R R20, SR_GLOBALTIMERLO | wr=0 stall=1",
+            "STG.E.128.STRONG.SYS [R2], R8 | rd=1 stall=6",
+            "I2F.F64.U32 R4, R0 | wr=0 stall=4",
+            "DMUL R6, R4, R8 | wr=1 stall=9",
+            "FRND.F64 R10, R6 | wr=2 wait=2 stall=4",
+            "DADD R12, R6, -R10 | wr=3 wait=4 stall=9",
+            "DFMA R14, R12, R8, R4 | wr=4 wait=8 stall=9",
+            "F2F.F32.F64 R16, R14 | wr=5 wait=16 stall=4",
         ])
         code = assemble(src, arch="SM70")
         text = "\n".join(i.text("SM70") for i in instructions(code, arch="SM70"))

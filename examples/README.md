@@ -9,7 +9,7 @@
 
 | File | Arch | What It Demonstrates | Slots |
 |---|---|---|---:|
-| [`hello.sass`](hello.sass) | `SM86` / `SM89` | Baseline Ampere/Ada thread-indexed `3 * tid.x + addend` store using `S2R`, `IMAD`, and 64-bit `STG.E` | 8 |
+| [`hello.sass`](hello.sass) | `SM86` | Baseline Ampere thread-indexed `3 * tid.x + addend` store using `S2R`, `IMAD`, and 64-bit `STG.E` | 8 |
 | [`nvlink_add1_sm70.sass`](nvlink_add1_sm70.sass) | `SM70` | Volta `LDG.E.128.SYS` + 4-lane FP32 `+1.0` + `STG.E.128.SYS` + CTA-wide `MEMBAR.ALL.SYS; BAR.SYNC` + thread-0 NVLink release (`ERRBAR; STG.E.STRONG.SYS`) | 20 |
 | [`hmma_884_sm70.sass`](hmma_884_sm70.sass) | `SM70` | Volta aligned 64-bit `CS2R R(2k), SRZ` zeroing, `LDS.64` fragment loads, 4-step `HMMA.884.F32.F32` and 2-step `HMMA.884.F16.F16`, and non-overlapping per-lane `STS.64` writeback | 20 |
 

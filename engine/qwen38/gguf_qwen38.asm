@@ -27,7 +27,7 @@ extern sys_write_str, sys_print_u64, sys_print_hex64
 extern gg_tokenizer_init
 extern gpu_set_active, gpu_alloc, gpu_dma_copy
 extern q38_get_act_va, q38_predeq_tensor, q38_repack_tensor, q38_repack_lmhead_planar
-extern g_decode_raw, g_decode_compact
+extern g_decode_raw, g_decode_compact, g_embed_host
 
 ; Exports required by ../dense/tokenizer_gguf.asm and qwen38_engine.asm
 global g_ctx
@@ -1740,7 +1740,10 @@ q38_upload_weights:
         js      .u_fail
     %endmacro
 
+    cmp     dword [rel g_embed_host], 0
+    jne     .ps_skip_embd
     PS_GLOB h_embd,     SH_FULL
+.ps_skip_embd:
     PS_GLOB h_out_norm, SH_FULL
     PS_GLOB h_lmhead,   (SH_ROW_HALF | SH_TAB_DP)
 
@@ -1800,6 +1803,61 @@ q38_upload_weights:
 .ps_no_tail:
     mov     [rel g_slab_count], rbx
 
+    ; Experiment G4 (--embed-host): allocate token_embd ONCE on Socket-0 NUMA Node 0 pinned host memory
+    ; mapped into BOTH GPUs via NVRM_SYSMEM (0x3E) -> frees ~684 MiB/GPU VRAM (+2.6 us @ T=8)!
+    cmp     dword [rel g_embed_host], 0
+    je      .no_host_embd
+    xor     edi, edi
+    call    gpu_set_active
+    lea     rsi, [rel h_embd]
+    mov     eax, [rsi + HDESC_NROWS]
+    mov     ecx, [rsi + HDESC_ROWB]
+    imul    rax, rcx                            ; rax = total_bytes
+    mov     r14, rax
+    sub     rsp, 16
+    mov     qword [rsp], 1                      ; nodemask = Node 0 (Socket 0, GPU 0/1 NUMA home)
+    mov     eax, 238                            ; SYS_set_mempolicy
+    mov     edi, 2                              ; MPOL_BIND
+    mov     rsi, rsp
+    mov     edx, 64
+    syscall
+    mov     rdi, r14
+    mov     rsi, (GPU_ALLOC_SYSMEM | GPU_ALLOC_CPU | GPU_ALLOC_CACHED)
+    call    gpu_alloc
+    mov     r15, rax                            ; shared Dual-GPU cached pinned host VA
+    mov     eax, 238                            ; SYS_set_mempolicy
+    xor     edi, edi                            ; MPOL_DEFAULT
+    xor     esi, esi
+    xor     edx, edx
+    syscall
+    add     rsp, 16
+    test    r15, r15
+    jz      .u_fail
+    cld
+    mov     rdi, r15
+    lea     rsi, [rel h_embd]
+    mov     rsi, [rsi + HDESC_DATA]
+    mov     rcx, r14
+    shr     rcx, 3
+    rep     movsq
+    mov     rcx, r14
+    and     rcx, 7
+    rep     movsb
+    sfence
+    lea     rsi, [rel h_embd]
+    mov     ecx, [rsi + HDESC_QTYPE]
+    mov     eax, [rsi + HDESC_NE0]
+    shr     eax, 8
+    imul    eax, dword [rsi + HDESC_NROWS]      ; total_sb
+    lea     rdx, [rel q38_gpu_embd]
+    mov     [rdx + GSLOT_VA], r15
+    mov     [rdx + GSLOT_QTYPE], ecx
+    mov     [rdx + GSLOT_SB], eax
+    mov     [rdx + GSLOT_SIZE + GSLOT_VA], r15
+    mov     [rdx + GSLOT_SIZE + GSLOT_QTYPE], ecx
+    mov     [rdx + GSLOT_SIZE + GSLOT_SB], eax
+.no_host_embd:
+
     ; Loop rank r12 = 0, 1
     xor     r12d, r12d
 .rank_lp:
@@ -1831,6 +1889,8 @@ q38_upload_weights:
     mov     rax, r12
     shl     rax, 4                              ; * GSLOT_SIZE (16)
 
+    cmp     dword [rel g_embed_host], 0
+    jne     .up_skip_embd
     mov     edi, r12d
     lea     rsi, [rel h_embd]
     lea     rdx, [rel q38_gpu_embd]
@@ -1840,6 +1900,7 @@ q38_upload_weights:
     call    upload_tensor
     test    rax, rax
     js      .u_fail
+.up_skip_embd:
 
     mov     rax, r12
     shl     rax, 4

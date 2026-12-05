@@ -35,7 +35,7 @@ def operands(ins):
     tensor = name.startswith(("HMMA.", "IMMA.", "QMMA."))
     load = name.startswith(("LDG.", "LDS"))
     store = name.startswith(("STG.", "STS"))
-    xu = name.startswith(("F2I.", "F2F.", "I2FP.", "I2IP.", "F2FP.", "POPC"))
+    xu = name.startswith(("F2I.", "F2F.", "I2F.", "I2FP.", "I2IP.", "F2FP.", "FRND.", "DMUL", "DADD", "DFMA", "POPC"))
     widths = {}
     if tensor:
         if name.startswith("HMMA.884."):
@@ -52,6 +52,20 @@ def operands(ins):
         if name.startswith("LDSM."):
             width = int(parts[-1])
         widths["B" if store else "D"] = width
+    if name == "CS2R":
+        widths["D"] = 2
+    if name == "I2F.F64.U32":
+        widths["D"] = 2
+    if name == "FRND.F64":
+        widths.update(D=2, B=2)
+    if name == "F2F.F32.F64":
+        widths["B"] = 2
+    if name == "DMUL":
+        widths.update(D=2, A=2, B=2)
+    if name == "DADD":
+        widths.update(D=2, A=2, C=2)
+    if name == "DFMA":
+        widths.update(D=2, A=2, B=2, C=2)
     reads = writes = 0
     sources = []
     malformed = []

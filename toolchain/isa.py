@@ -162,7 +162,7 @@ for cmp, cond in enumerate(("LT", "EQ", "LE", "GT", "NE", "GE"), 1):
     form(f"FSETP.{cond}.AND", 0x020b, 0x3f00000 | cmp << 12, "{P}, PT, {A}, {B}, PT")
 
 form("I2FP.F32.S32", 0x245, 0x201400, "{D}, {B}", arches=SM8X)
-for name, opcode, hi in [("F2I.NTZ",0x305,0x203100), ("POPC",0x309,0)]:
+for name, opcode, hi in [("F2I.NTZ",0x305,0x203100), ("F2I.TRUNC.NTZ",0x305,0x20f100), ("POPC",0x309,0)]:
     form(name, opcode, hi, "{D}, {B}")
 for code, name in enumerate(("COS", "SIN", "EX2", "LG2", "RCP", "RSQ")):
     form("MUFU." + name, 0x308, code << 10, "{D}, {B}")
@@ -265,3 +265,13 @@ form("SHFL.IDX", 0x1f0000000589, 0xe0000, "PT, {D}, {A}, {B}, 0x1f", arches=("SM
 form("PRMT", 0x0216, 0, "{D}, {A}, {B}, {C}", arches=("SM70",))
 form("IADD3", 0x0810, 0x7ffe800, "{D}, {A}, {I}, -{C}", arches=("SM70",))
 form("ISETP.LT.U32.AND", 0x020c, 0x0701070, "{P}, PT, {A}, {B}, {Q}", arches=("SM70",))
+
+# Top-7 Volta SM70 verified extensions (1:1 vs CUDA ptxas/nvdisasm -b SM70 -hex)
+form("CS2R", 0x0805, 0x00015200, "{D}, SR_GLOBALTIMERLO", arches=("SM70",))
+form("STG.E.128.STRONG.SYS", 0x0386, 0x00116d00, "[{A}+{O}], {B}", arches=("SM70",))
+form("I2F.F64.U32", 0x0312, 0x00201800, "{D}, {B}", arches=("SM70",))
+form("DMUL", 0x0228, 0x00000000, "{D}, {A}, {B}", arches=("SM70",))
+form("FRND.F64", 0x0313, 0x00301800, "{D}, {B}", arches=("SM70",))
+form("DADD", 0x0229, 0x00000800, "{D}, {A}, -{C}", arches=("SM70",))
+form("DFMA", 0x022b, 0x00000000, "{D}, {A}, {B}, {C}", arches=("SM70",))
+form("F2F.F32.F64", 0x0310, 0x00301000, "{D}, {B}", arches=("SM70",))
