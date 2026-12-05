@@ -1,0 +1,72 @@
+voltasm — Attribution & Upstream Provenance Notice
+==================================================
+
+This repository is derived under the MIT License from:
+  alesha-pro/llm.asm (https://github.com/alesha-pro/llm.asm)
+  Upstream base commit: cb3d23c
+  Copyright (c) 2026 Alexey Fateev (alesha-pro)
+
+File-Level Attribution
+----------------------
+
+1. Originating from alesha-pro/llm.asm (cb3d23c, MIT License):
+   - engine/runtime/constants.inc
+   - engine/runtime/isa.inc
+   - engine/runtime/math.asm
+   - engine/runtime/pretok.asm
+   - engine/runtime/sse2_compat.inc
+   - engine/runtime/syscalls.asm
+   - engine/runtime/tokenizer.asm
+   - engine/runtime/unicode.inc
+   - Initial Linux-static GGUF tokenizer, NVRM driver skeleton, and SM86/SM89
+     SASS toolchain architecture:
+       engine/runtime/tokenizer_gguf.asm
+       engine/runtime/pretokenizer.inc
+       engine/runtime/unicode_categories.inc
+       engine/driver/nvrm.asm
+       engine/driver/nvrm_consts.inc
+       toolchain/codec.py
+       toolchain/hazards.py
+       toolchain/images.py
+       toolchain/isa.py (90 shared + SM86/SM89 base forms)
+       toolchain/sass.py
+       tests/test_toolchain.py
+       examples/hello.sass
+
+2. Authored by Midhat Nashar (midhatn, MIT License):
+   - Volta SM70 / GV100 NVRM/UVM 580.x extensions, NVLink 2.0 P2P fabric,
+     and dedicated 5-PCE Async Copy Engine (COPY4 / NVC3B5) driver:
+       engine/driver/nvrm.asm (Volta SM70 & dual-GPU extensions)
+       engine/driver/nvrm_consts.inc (Volta 580.x ABI & class constants)
+       engine/driver/async_ce_nvrm.inc
+   - Pure-NASM Volta SM70 SASS macro-assembler and all 181 hand-assembled
+     Qwen3.8-27B SM70 SASS kernels across 25 kernel modules:
+       engine/kernels/sass_sm70.inc
+       engine/kernels/hmma_64x64_sm70.inc
+       engine/kernels/kernels_all_q38.asm
+       engine/kernels/kernels_*_sm70.asm (25 modules, 181 kernels, 141,808 slots)
+   - Qwen3.8-27B TP=2 QMDv02_02 graph engine, GGUF loaders, lossless DFlash2
+     speculative decoding runtime, and CLI driver:
+       engine/qwen38/main.asm
+       engine/qwen38/qwen38_engine.asm
+       engine/qwen38/dflash2_runtime.inc
+       engine/qwen38/gguf_qwen38.asm
+       engine/qwen38/gguf_dflash2.asm
+   - Volta SM70 ISA extensions (68 SM70-specific forms in toolchain/isa.py),
+     Volta .64.SYS/.128.SYS register-bundle hazard hardening, and standalone
+     Volta SM70 static CFG/latency auditors:
+       toolchain/isa.py (SM70 forms)
+       toolchain/hazards.py (token-split wide-LSU bundle checks)
+       toolchain/audit_sass_sm70.py
+       toolchain/check_raw_sm70.py
+       toolchain/PROVENANCE.json
+   - Standalone verification tests, examples, CI, and documentation:
+       tests/test_auditors_sm70.py
+       tests/check_provenance.py
+       tests/check_hygiene.py
+       tests/verify_static_elf.sh
+       examples/nvlink_add1_sm70.sass
+       examples/hmma_884_sm70.sass
+       examples/test_hello.asm
+       examples/test_nvlink.asm
+       docs/*.md, README.md, CHANGELOG.md, Makefile, .github/workflows/ci.yml

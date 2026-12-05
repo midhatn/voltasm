@@ -1,0 +1,28 @@
+// Volta SM70 (GV100) standalone example:
+// Vectorized 128-bit global load (LDG.E.128.SYS), FP32 +1.0 across 4 lanes,
+// vectorized store (STG.E.128.SYS), CTA-wide system memory fence + barrier,
+// and thread-0 NVLink release flag store.
+//
+// Constant bank 0 ABI:
+//   c[0x0][0x160..0x167] : 64-bit pointer to float4 buffer (in/out)
+//   c[0x0][0x168..0x16f] : 64-bit pointer to uint32 release flag
+S2R R0, SR_TID.X                        | wr=0 stall=4
+IMAD.MOV.U32 R2, RZ, RZ, c[0x0][0x160]  | stall=2
+IMAD.MOV.U32 R3, RZ, RZ, c[0x0][0x164]  | stall=2
+IMAD.MOV.U32 R12, RZ, RZ, c[0x0][0x168] | stall=2
+IMAD.MOV.U32 R13, RZ, RZ, c[0x0][0x16c] | stall=4
+IMAD.WIDE.U32 R4, R0, 0x10, R2          | wait=1 stall=6
+LDG.E.128.SYS R8, [R4]                  | wr=1 rd=2 stall=4
+FADD R8, R8, 1.0                        | wait=2 stall=4
+FADD R9, R9, 1.0                        | wait=4 stall=4
+FADD R10, R10, 1.0                      | stall=4
+FADD R11, R11, 1.0                      | stall=6
+STG.E.128.SYS [R4], R8                  | rd=3 stall=4
+MEMBAR.ALL.SYS                          | wait=8 stall=6
+BAR.SYNC 0x0                            | stall=6
+ISETP.EQ.U32.AND P0, PT, R0, RZ, PT     | stall=12 yield=1
+@!P0 BRA done                           | stall=5
+IMAD.MOV.U32 R14, RZ, RZ, 0x1           | stall=6
+ERRBAR                                  | stall=6
+STG.E.STRONG.SYS [R12], R14             | rd=4 stall=4
+done: EXIT                              | wait=0x10 stall=5

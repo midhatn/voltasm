@@ -1,0 +1,25 @@
+// Volta SM70 (GV100) standalone Tensor Core example:
+// Demonstrates aligned 64-bit CS2R R(2k), SRZ accumulator zeroing, 64-bit
+// shared-memory fragment loads, 4-step HMMA.884.F32.F32 (FP32 accumulation),
+// 2-step HMMA.884.F16.F16 (native FP16 accumulation), and non-overlapping
+// per-lane barrier-safe shared-memory writeback across all 32 warp lanes.
+S2R R0, SR_LANEID                       | wr=0 stall=4
+IMAD.U32 R2, R0, 0x8, RZ                | wait=1 stall=6
+LDS.64 R4, [R2]                         | wr=1 rd=2 stall=2
+LDS.64 R6, [R2+0x100]                   | wr=1 rd=2 stall=2
+CS2R R16, SRZ                           | stall=2
+CS2R R18, SRZ                           | stall=2
+CS2R R20, SRZ                           | stall=2
+CS2R R22, SRZ                           | stall=2
+CS2R R24, SRZ                           | stall=2
+CS2R R26, SRZ                           | stall=6
+HMMA.884.F32.F32.STEP0 R16, R4.ROW, R6.COL, R16 | wait=6 stall=2
+HMMA.884.F32.F32.STEP1 R18, R4.ROW, R6.COL, R18 | stall=2
+HMMA.884.F32.F32.STEP2 R20, R4.ROW, R6.COL, R20 | stall=2
+HMMA.884.F32.F32.STEP3 R22, R4.ROW, R6.COL, R22 | stall=2
+HMMA.884.F16.F16.STEP0 R24, R4.ROW, R6.COL, R24 | stall=2
+HMMA.884.F16.F16.STEP1 R26, R4.ROW, R6.COL, R26 | stall=12 yield=1
+NOP                                     | stall=12 yield=1
+STS.64 [R2+0x200], R16                  | rd=3 stall=2
+STS.64 [R2+0x300], R24                  | rd=3 stall=4
+EXIT                                    | wait=8 stall=5

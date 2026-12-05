@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-audit-cpu:
+    name: Zero-CUDA Build, Static ELF, Unit Tests & 141,808-Slot SM70 Audit
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install NASM, GNU binutils, file, and Python 3 (zero CUDA, zero C compiler)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils file python3 make
+          nasm -v
+          ld --version | head -n 1
+          python3 --version
+
+      - name: Build release engine, QMD profiler, and bare-metal hardware examples (-Werror)
+        run: make all prof examples
+
+      - name: Verify pure static ELF invariants (0 INTERP, 0 DYNAMIC, GNU_STACK RW)
+        run: make verify-static
+
+      - name: Run unit tests, synthetic negative auditor tests, .sass examples & provenance gate
+        run: make test
+
+      - name: Run full 141,808-slot SM70 round-trip & 3-layer CFG hazard audit (CPU-only)
+        run: make audit-cpu
+
+      - name: Run repository hygiene, attribution, and documentation link check
+        run: make hygiene

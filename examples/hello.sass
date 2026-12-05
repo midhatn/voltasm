@@ -1,0 +1,10 @@
+// For each thread, store 3 * tid.x + addend to out[tid.x].
+// c[0][0x160] holds a 64-bit device address, c[0][0x168] the addend.
+S2R R0, SR_TID.X                  | stall=1 wr=0
+MOV R2, c[0x0][0x160]             | stall=2
+MOV R3, c[0x0][0x164]             | stall=2
+MOV R4, c[0x0][0x168]             | stall=4
+IMAD.WIDE.U32 R6, R0, 0x4, R2     | stall=6 wait=1
+IMAD.U32 R5, R0, 0x3, R4          | stall=6
+STG.E [R6.64], R5                 | stall=6
+EXIT                              | stall=5

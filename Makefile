@@ -1,0 +1,171 @@
+# voltasm - Pure x86-64 NASM + Hand-Assembled NVIDIA Volta (SM70 / GV100) SASS Engine
+# Zero C/C++. Zero libc. Zero libcuda.so. Zero cuBLAS. Zero NCCL. Built ONLY with nasm + ld.
+
+NASM      := nasm
+LD        := ld
+PYTHON    := python3
+BUILD     := build
+NASMFLAGS := -Werror -f elf64 -Iengine/driver -Iengine/runtime -Iengine/kernels -Iengine/qwen38 $(EXTRA_NASMFLAGS)
+LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
+
+KERNEL_SRCS := \
+	engine/kernels/kernels_all_q38.asm \
+	engine/kernels/sass_sm70.inc \
+	engine/kernels/hmma_64x64_sm70.inc \
+	engine/kernels/kernels_dequant_sm70.asm \
+	engine/kernels/kernels_gemm_f16_sm70.asm \
+	engine/kernels/kernels_gemm_f16_128x128_sm70.asm \
+	engine/kernels/kernels_gemm_f16_128x128_4w_sm70.asm \
+	engine/kernels/kernels_qwen38_sm70.asm \
+	engine/kernels/kernels_nvlink_q38_sm70.asm \
+	engine/kernels/kernels_q3_conv_ab_sm70.asm \
+	engine/kernels/kernels_q4_gdn_wy_sm70.asm \
+	engine/kernels/kernels_q6_streamk_sm70.asm \
+	engine/kernels/kernels_q8_fa2_256_sm70.asm \
+	engine/kernels/kernels_q9a_ab_hmma_sm70.asm \
+	engine/kernels/kernels_trackb_128x256_sm70.asm \
+	engine/kernels/kernels_trackc_gdn_nvlink_sm70.asm \
+	engine/kernels/kernels_tracka_fused_dq_sm70.asm \
+	engine/kernels/kernels_trackab_fused_128x256_sm70.asm \
+	engine/kernels/kernels_trackd_dflash2_sm70.asm \
+	engine/kernels/kernels_p3_nongemm_sm70.asm \
+	engine/kernels/kernels_p2_nvlink_sm70.asm \
+	engine/kernels/kernels_p1_256x128_sm70.asm \
+	engine/kernels/kernels_q19_decode_rocket_sm70.asm \
+	engine/kernels/kernels_q20_h884_sm70.asm \
+	engine/kernels/kernels_q20_gdn_f16_sm70.asm \
+	engine/kernels/kernels_q21_compact_decode_sm70.asm \
+	engine/kernels/kernels_q22_decode_bw_sm70.asm \
+	engine/kernels/kernels_q23_m6lite_sm70.asm
+
+COMMON_OBJS := \
+	$(BUILD)/nvrm.o \
+	$(BUILD)/kernels_all_q38.o \
+	$(BUILD)/gguf_qwen38.o \
+	$(BUILD)/gguf_dflash2.o \
+	$(BUILD)/tokenizer_gguf.o \
+	$(BUILD)/syscalls.o \
+	$(BUILD)/tokenizer.o \
+	$(BUILD)/pretok.o \
+	$(BUILD)/math.o
+
+.PHONY: all prof examples verify-static test audit-cpu audit hygiene clean help
+
+all: $(BUILD)/asm-llm-qwen38
+
+prof: $(BUILD)/asm-llm-qwen38-prof
+
+examples: $(BUILD)/test_hello $(BUILD)/test_nvlink
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(BUILD)/nvrm.o: engine/driver/nvrm.asm engine/driver/nvrm_consts.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/kernels_all_q38.o: $(KERNEL_SRCS) | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/gguf_qwen38.o: engine/qwen38/gguf_qwen38.asm engine/runtime/constants.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/gguf_dflash2.o: engine/qwen38/gguf_dflash2.asm engine/runtime/constants.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/qwen38_engine.o: engine/qwen38/qwen38_engine.asm engine/qwen38/dflash2_runtime.inc engine/driver/async_ce_nvrm.inc engine/driver/nvrm_consts.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/qwen38_engine_prof.o: engine/qwen38/qwen38_engine.asm engine/qwen38/dflash2_runtime.inc engine/driver/async_ce_nvrm.inc engine/driver/nvrm_consts.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -DPROFILE_QMD -o $@ $<
+
+$(BUILD)/main.o: engine/qwen38/main.asm engine/runtime/constants.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/main_prof.o: engine/qwen38/main.asm engine/runtime/constants.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -DPROFILE_QMD -o $@ $<
+
+$(BUILD)/tokenizer_gguf.o: engine/runtime/tokenizer_gguf.asm engine/runtime/pretokenizer.inc engine/runtime/unicode_categories.inc engine/runtime/constants.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/syscalls.o: engine/runtime/syscalls.asm engine/runtime/constants.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/tokenizer.o: engine/runtime/tokenizer.asm engine/runtime/constants.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/pretok.o: engine/runtime/pretok.asm engine/runtime/unicode.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/math.o: engine/runtime/math.asm engine/runtime/isa.inc engine/runtime/sse2_compat.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/asm-llm-qwen38: $(COMMON_OBJS) $(BUILD)/qwen38_engine.o $(BUILD)/main.o
+	$(LD) $(LDFLAGS) -o $@ $^
+	ls -lh $@
+
+$(BUILD)/asm-llm-qwen38-prof: $(COMMON_OBJS) $(BUILD)/qwen38_engine_prof.o $(BUILD)/main_prof.o
+	$(LD) $(LDFLAGS) -o $@ $^
+	ls -lh $@
+
+$(BUILD)/test_hello.o: examples/test_hello.asm engine/driver/nvrm_consts.inc engine/kernels/sass_sm70.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/test_hello: $(BUILD)/nvrm.o $(BUILD)/test_hello.o
+	$(LD) $(LDFLAGS) -o $@ $^
+	ls -lh $@
+
+$(BUILD)/test_nvlink.o: examples/test_nvlink.asm engine/driver/nvrm_consts.inc engine/kernels/sass_sm70.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/test_nvlink: $(BUILD)/nvrm.o $(BUILD)/test_nvlink.o
+	$(LD) $(LDFLAGS) -o $@ $^
+	ls -lh $@
+
+verify-static: $(BUILD)/asm-llm-qwen38 $(BUILD)/asm-llm-qwen38-prof $(BUILD)/test_hello $(BUILD)/test_nvlink
+	bash tests/verify_static_elf.sh $^
+
+test: $(BUILD)/kernels_all_q38.o | $(BUILD)
+	PYTHONPATH=toolchain $(PYTHON) -B -m unittest discover -s tests -v
+	$(PYTHON) -B toolchain/sass.py asm --arch SM89 examples/hello.sass -o $(BUILD)/hello_sm89.bin
+	$(PYTHON) -B toolchain/sass.py dis --arch SM89 $(BUILD)/hello_sm89.bin > $(BUILD)/hello_sm89.dis.sass
+	$(PYTHON) -B toolchain/sass.py verify --arch SM89 $(BUILD)/hello_sm89.bin
+	$(PYTHON) -B toolchain/sass.py asm --arch SM70 examples/nvlink_add1_sm70.sass -o $(BUILD)/nvlink_add1_sm70.bin
+	$(PYTHON) -B toolchain/sass.py dis --arch SM70 $(BUILD)/nvlink_add1_sm70.bin > $(BUILD)/nvlink_add1_sm70.dis.sass
+	$(PYTHON) -B toolchain/sass.py verify --arch SM70 $(BUILD)/nvlink_add1_sm70.bin
+	$(PYTHON) -B toolchain/sass.py asm --arch SM70 examples/hmma_884_sm70.sass -o $(BUILD)/hmma_884_sm70.bin
+	$(PYTHON) -B toolchain/sass.py dis --arch SM70 $(BUILD)/hmma_884_sm70.bin > $(BUILD)/hmma_884_sm70.dis.sass
+	$(PYTHON) -B toolchain/sass.py verify --arch SM70 $(BUILD)/hmma_884_sm70.bin
+	$(PYTHON) -B tests/check_provenance.py $(BUILD)/kernels_all_q38.o
+
+audit-cpu: $(BUILD)/kernels_all_q38.o $(BUILD)/asm-llm-qwen38
+	$(PYTHON) -B toolchain/sass.py verify --arch SM70 $(BUILD)/kernels_all_q38.o
+	$(PYTHON) -B toolchain/audit_sass_sm70.py --disasm builtin $(BUILD)/kernels_all_q38.o $(BUILD)/asm-llm-qwen38
+	$(PYTHON) -B toolchain/check_raw_sm70.py --disasm builtin $(BUILD)/kernels_all_q38.o
+
+audit: $(BUILD)/kernels_all_q38.o $(BUILD)/asm-llm-qwen38
+	@NV="$$($(PYTHON) -B -c 'import sys; sys.path.insert(0, "toolchain"); import audit_sass_sm70 as a; print(a.resolve_nvdisasm(sys.argv[1] or None) or "")' "$(NVDISASM)")"; \
+	if [ -z "$$NV" ]; then \
+		echo "audit: FAIL: CUDA 12.x nvdisasm not found (set NVDISASM=/path/to/cuda-12.x/bin/nvdisasm)" >&2; \
+		exit 2; \
+	fi; \
+	$(PYTHON) -B toolchain/sass.py verify --arch SM70 --nvdisasm "$$NV" $(BUILD)/kernels_all_q38.o && \
+	$(PYTHON) -B toolchain/audit_sass_sm70.py --disasm nvdisasm --nvdisasm "$$NV" $(BUILD)/kernels_all_q38.o $(BUILD)/asm-llm-qwen38 && \
+	$(PYTHON) -B toolchain/check_raw_sm70.py --disasm nvdisasm --nvdisasm "$$NV" $(BUILD)/kernels_all_q38.o
+
+hygiene:
+	$(PYTHON) -B tests/check_hygiene.py
+
+clean:
+	rm -rf $(BUILD)
+
+help:
+	@echo "voltasm build & verification targets:"
+	@echo "  make all           Build static release ELF (build/asm-llm-qwen38)"
+	@echo "  make prof          Build QMDv02_02 hardware profiler ELF (build/asm-llm-qwen38-prof)"
+	@echo "  make examples      Build bare-metal NVRM/NVLink smoke ELFs (test_hello, test_nvlink)"
+	@echo "  make verify-static Assert 0 INTERP, 0 DYNAMIC, GNU_STACK RW, stripped static ELFs"
+	@echo "  make test          Run unit tests, negative auditor tests, .sass examples, provenance"
+	@echo "  make audit-cpu     Zero-CUDA 141,808-slot SM70 round-trip + all 3 CFG hazard auditors"
+	@echo "  make audit         CUDA 12.x nvdisasm independent differential oracle audit (fail-closed)"
+	@echo "  make hygiene       Verify LICENSE/NOTICE, zero leaked paths/IPs, valid doc links"
+	@echo "  make clean         Remove build/ directory"

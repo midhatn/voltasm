@@ -1,0 +1,61 @@
+{
+  "repository": "midhatn/voltasm",
+  "target_architecture": "SM70",
+  "target_gpu": "NVIDIA Volta GV100 (Tesla V100-SXM2-16GB)",
+  "upstream_lineage": {
+    "repository": "alesha-pro/llm.asm",
+    "license": "MIT",
+    "base_commit": "cb3d23c",
+    "source_commit": "5fd092046a5ca56f3a552d4405297649c2dd0562",
+    "cherry_picked_hazard_fix": "1674b40"
+  },
+  "isa": {
+    "file": "toolchain/isa.py",
+    "sha256": "56acd4cade6b1881d437dea6e48c576e6c09b6bd58967531a6972181b5bea9e3",
+    "total_forms": 188,
+    "sm70_forms": 158,
+    "sm70_shared_forms": 90,
+    "sm70_only_forms": 68,
+    "sm86_forms": 116,
+    "sm89_forms": 120
+  },
+  "kernels": {
+    "object": "build/kernels_all_q38.o",
+    "kernel_modules": 25,
+    "kernel_count": 181,
+    "instruction_slots": 141808,
+    "rodata_bytes": 2268928,
+    "rodata_sha256": "b00d70db4779e9d666f8a3ecd870d1a727ba09e4473ba2d169a5af112fe7a0ec",
+    "per_module_counts": {
+      "kernels_dequant_sm70.asm": 6,
+      "kernels_gemm_f16_sm70.asm": 1,
+      "kernels_gemm_f16_128x128_sm70.asm": 1,
+      "kernels_gemm_f16_128x128_4w_sm70.asm": 1,
+      "kernels_qwen38_sm70.asm": 14,
+      "kernels_nvlink_q38_sm70.asm": 4,
+      "kernels_q3_conv_ab_sm70.asm": 3,
+      "kernels_q4_gdn_wy_sm70.asm": 2,
+      "kernels_q6_streamk_sm70.asm": 2,
+      "kernels_q8_fa2_256_sm70.asm": 1,
+      "kernels_q9a_ab_hmma_sm70.asm": 2,
+      "kernels_trackb_128x256_sm70.asm": 5,
+      "kernels_trackc_gdn_nvlink_sm70.asm": 6,
+      "kernels_tracka_fused_dq_sm70.asm": 9,
+      "kernels_trackab_fused_128x256_sm70.asm": 7,
+      "kernels_trackd_dflash2_sm70.asm": 28,
+      "kernels_p3_nongemm_sm70.asm": 10,
+      "kernels_p2_nvlink_sm70.asm": 5,
+      "kernels_p1_256x128_sm70.asm": 18,
+      "kernels_q19_decode_rocket_sm70.asm": 14,
+      "kernels_q20_h884_sm70.asm": 5,
+      "kernels_q20_gdn_f16_sm70.asm": 5,
+      "kernels_q21_compact_decode_sm70.asm": 9,
+      "kernels_q22_decode_bw_sm70.asm": 22,
+      "kernels_q23_m6lite_sm70.asm": 1
+    }
+  },
+  "oracle": {
+    "independent_disassembler": "NVIDIA CUDA 12.9.2 nvdisasm -b SM70 -hex",
+    "cuda13_note": "CUDA 13.x removed SM70 from nvdisasm; CPU CI validates 100% round-trip and CFG hazards via toolchain/codec.py."
+  }
+}
