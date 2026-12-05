@@ -7,7 +7,7 @@
 ## alesha-pro/llm.asm
 
 - **Source:** https://github.com/alesha-pro/llm.asm (base commit `cb3d23c`)
-- **Files:** `engine/runtime/{constants.inc,isa.inc,math.asm,pretok.asm,sse2_compat.inc,syscalls.asm,tokenizer.asm,unicode.inc}` and the initial Linux-static GGUF tokenizer, NVRM driver skeleton, and `SM86`/`SM89` SASS toolchain scaffolding listed in [`NOTICE`](NOTICE).
+- **Files:** `engine/runtime/{constants.inc,isa.inc,math.asm,pretok.asm,sse2_compat.inc,syscalls.asm,tokenizer.asm,unicode.inc}` and the initial Linux-static GGUF tokenizer, NVRM driver skeleton, and multi-arch SASS toolchain scaffolding listed in [`NOTICE`](NOTICE).
 
 ```text
 MIT License

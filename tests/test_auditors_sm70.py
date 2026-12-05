@@ -170,6 +170,22 @@ class AuditSassSm70BuiltinTests(unittest.TestCase):
         ok = "MUFU.EX2 R8, R4 | wr=1 stall=4\nMUFU.RCP R10, R6 | wr=1 wait=2 stall=4\nEXIT | wait=2 stall=5"
         self._audit(ok)
 
+    def test_rejects_xu_fp64_and_popc_barrier_reuse(self):
+        cases = [
+            ("FRND.F64", "FRND.F64 R8, R4 | wr=0 stall=4"),
+            ("DMUL", "DMUL R8, R4, R6 | wr=0 stall=4"),
+            ("DADD", "DADD R8, R4, -R6 | wr=0 stall=4"),
+            ("DFMA", "DFMA R8, R4, R6, R2 | wr=0 stall=4"),
+            ("POPC", "POPC R8, R4 | wr=0 stall=4"),
+        ]
+        for label, first in cases:
+            with self.subTest(op=label):
+                bad = f"{first}\nIADD3 R10, R2, R3, RZ | wr=0 stall=4\nEXIT | wait=1 stall=5"
+                with self.assertRaisesRegex(ValueError, "XU write-barrier reuses"):
+                    self._audit(bad)
+                ok = f"{first}\nIADD3 R10, R2, R3, RZ | wr=0 wait=1 stall=4\nEXIT | wait=1 stall=5"
+                self._audit(ok)
+
 
 class CheckRawSm70BuiltinTests(unittest.TestCase):
     """Direct negative/positive tests for toolchain/check_raw_sm70.py."""
@@ -209,6 +225,24 @@ class CheckRawSm70BuiltinTests(unittest.TestCase):
         self.assertTrue(errs)
         errs_ok, _ = self._check("DMUL R8, R4, R6 | stall=9\nDADD R10, R8, -R4 | stall=9\nEXIT | stall=5")
         self.assertFalse(errs_ok)
+        # Also verify upper register (R9) of 2-register FP64 output is tracked at <9c
+        errs_hi, _ = self._check("DMUL R8, R4, R6 | stall=8\nIADD3 R12, R9, R2, RZ | stall=4\nEXIT | stall=5")
+        self.assertTrue(errs_hi)
+        errs_hi_ok, _ = self._check("DMUL R8, R4, R6 | stall=9\nIADD3 R12, R9, R2, RZ | stall=4\nEXIT | stall=5")
+        self.assertFalse(errs_hi_ok)
+
+    def test_mio_stg_128_strong_sys_war(self):
+        bad_data = "STG.E.128.STRONG.SYS [R4], R8 | rd=1 stall=6\nIADD3 R11, R11, 0x1, RZ | stall=4\nEXIT | wait=2 stall=5"
+        errs, wars = self._check(bad_data)
+        self.assertFalse(errs)
+        self.assertTrue(wars)
+        bad_addr = "STG.E.128.STRONG.SYS [R4], R8 | rd=1 stall=6\nIADD3 R5, R5, 0x1, RZ | stall=4\nEXIT | wait=2 stall=5"
+        errs_a, wars_a = self._check(bad_addr)
+        self.assertFalse(errs_a)
+        self.assertTrue(wars_a)
+        ok = bad_data.replace("IADD3 R11, R11, 0x1, RZ | stall=4", "IADD3 R11, R11, 0x1, RZ | wait=2 stall=4")
+        _, wars_ok = self._check(ok)
+        self.assertFalse(wars_ok)
 
     def test_hadd2_f32_under_9c(self):
         errs, _ = self._check("HADD2.F32 R8, R4.H0_H0, -RZ.H0_H0 | stall=8\nFADD R10, R8, R2 | stall=4\nEXIT | stall=5")

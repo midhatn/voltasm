@@ -122,7 +122,7 @@ def check_scoreboards(instructions, raw, start, end):
             bit = 1 << write
             if live & bit:
                 collisions.add((pc, write))
-            if re.search(r"\b(?:F2I|I2FP?|F2FP?|MUFU)\.", op):
+            if re.search(r"\b(?:(?:F2I|I2FP?|F2FP?|FRND|MUFU)\.|(?:POPC|DMUL|DADD|DFMA)\b)", op):
                 live |= bit
         branch = re.search(r"\bBRA\s+(0x[\da-f]+)", op)
         successors = [int(branch[1], 16)] if branch else []

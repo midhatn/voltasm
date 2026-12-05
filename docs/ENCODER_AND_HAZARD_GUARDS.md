@@ -32,7 +32,7 @@ clobber can pass CI silently.
 | `barrier-index` | `hazards.py` | `wr == 6` or `rd == 6` | Reserved Volta scoreboard barrier slot |
 | `register-bundle` | `hazards.py` | Unaligned or out-of-range multi-register operand (e.g. odd `R` on `.64`/`.64.SYS`, `HMMA.884`, `IMAD.WIDE`, `CS2R`, or FP64 `DMUL`/`DADD`/`DFMA`/`I2F.F64`/`FRND.F64`/`F2F.F32.F64`; `R%4 != 0` on `.128`/`.128.SYS`/`.128.STRONG.SYS`; `R + width > 255`) | Misaligned vector/tensor register-file access |
 | `branch-target` | `hazards.py` | `BRA` target misaligned (`% 16 != 0`) or outside kernel bounds | Control-flow escape into adjacent kernel `.rodata` |
-| `xu-barrier-reuse` | `hazards.py`, `audit_sass_sm70.py` | Reassigning a write barrier `B0..B5` before draining a live `F2I`/`I2F`/`F2F`/`POPC`/`MUFU` operation across any CFG path | Clobbered XU/SFU completion tracking & silent data corruption |
+| `xu-barrier-reuse` | `hazards.py`, `audit_sass_sm70.py` | Reassigning a write barrier `B0..B5` before draining a live `F2I`/`I2F`/`F2F`/`FRND.F64`/`DMUL`/`DADD`/`DFMA`/`POPC`/`MUFU` operation across any CFG path | Clobbered XU/SFU/FP64 completion tracking & silent data corruption |
 | `HADD2.F32 <8c` | `audit_sass_sm70.py` | Reading `HADD2.F32` destination with `< 8` cumulative stall cycles | Volta `HADD2.F32` 8c fixed-latency read hazard |
 | `IADD3->FP32 <5c` | `audit_sass_sm70.py` | Reading `IADD3` destination in `FADD`/`FMUL`/`FFMA`/`FSEL`/`FMNMX`/`FSETP` with `< 5` stall cycles | GV100 `IADD3 -> FP32` 4-cycle writeback bubble |
 | `IMAD.WIDE->LDG/STG <4c` | `audit_sass_sm70.py` | Using `IMAD.WIDE.{U,S}32` output as `[Ra]` in `LDG`/`STG` with `< 4` stall cycles | Stale hi32 address register in 64-bit global access |

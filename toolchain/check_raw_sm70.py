@@ -6,7 +6,7 @@ Volta SM70 static SASS hazard auditor:
      - <6c cross-pipe INT (IADD3/LOP3/SHF/MOV/SEL/PRMT/LEA) <-> IMAD (including IMAD.MOV)
      - <6c cross-pipe INT -> FP16x2 (HFMA2/HMUL2/HADD2/HSET2/HMNMX2)
      - <6c ALU / IMAD / FP32 -> MIO address register ([Ra] in LDG/LDS/STG/STS) or SHFL source
-     - <9c HADD2.F32
+     - <9c HADD2.F32 / FP64 (DMUL/DADD/DFMA)
      - <12c ISETP/FSETP/R2P -> predicated/branch consumer (6c for SEL)
   2. Full CFG dataflow Volta MIO address/source WAR hazard check
      (catches LDG/LDS/STG/STS address or data registers clobbered before their
@@ -436,7 +436,7 @@ def audit_object(obj, disasm_mode="auto", nvdisasm_override=None):
 
     print(
         f"check_raw_sm70: {len(syms)} kernels checked, {hard_errs} CFG RAW errors "
-        f"(<4c ALU / <6c cross-pipe/IMAD.MOV/INT->FP16x2/MIO-addr/SHFL / <9c HADD2 / <12c pred), "
+        f"(<4c ALU / <6c cross-pipe/IMAD.MOV/INT->FP16x2/MIO-addr/SHFL / <9c HADD2/FP64 / <12c pred), "
         f"{mio_war_errs} CFG MIO-addr/src WAR errors."
     )
     return len(syms), hard_errs, mio_war_errs
