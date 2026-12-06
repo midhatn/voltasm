@@ -102,6 +102,7 @@ m_pfx_init2:    db " MiB DDR4 URC (slots=", 0
 m_pfx_init3:    db ", kv_blks=", 0
 m_pfx_init4:    db ", kv_mode=", 0
 m_pfx_q8:       db "Q8_0_64", 0
+m_pfx_fp4:      db "FP4-NoPE", 0
 m_pfx_f16:      db "FP16", 0
 m_pfx_init5:    db ", NVC3B5_overlapped=1, flags=", 0
 m_pfx_end:      db ")", 10, 0
@@ -401,6 +402,8 @@ pr4_pfx_ce_submit_kv_blk:
     mov     r14, [rsp + 8]                  ; stage_cur
     xor     r15d, r15d                      ; fa = 0..15
 
+    cmp     dword [rel g_kv_fp4_nope], 0
+    jne     .pkb_fp4_lp
     cmp     dword [rel g_kv_q8], 0
     je      .pkb_fp16_lp
 
@@ -567,6 +570,122 @@ pr4_pfx_ce_submit_kv_blk:
     inc     r15d
     jmp     .pkb_q8e_lp
 
+    ; --- FP4-NoPE KV: 16 layers x 6 sub-planes (40,960 B/blk/layer, 96 DMAs = 3488 B <= 12 KiB PB!) ---
+.pkb_fp4_lp:
+    cmp     r15d, 16
+    jae     .pkb_emit_rel
+    mov     eax, [rsp + 0]
+    lea     r8, [rel g_kv_fp4_va]
+    mov     r8, [r8 + rax*8]
+    mov     rax, r15
+    imul    rax, [rel g_kv_fp4_layer_bytes]
+    add     r8, rax                         ; layer base
+    mov     r11d, [rsp + 16]                ; blk_idx
+    lea     r9, [rel g_kv_fp4_sub_off]
+
+    ; 1. K_rope_q8: 64 * 128 = 8192 B
+    mov     rax, r11
+    shl     rax, 13
+    mov     rdx, r8
+    add     rdx, [r9 + 0]
+    add     rdx, rax
+    mov     rsi, r14
+    cmp     dword [rsp + 24], 0
+    jne     .pkb_fp4_0
+    xchg    rsi, rdx
+.pkb_fp4_0:
+    mov     rdi, rbp
+    mov     ecx, 8192
+    call    ace_pb_emit_dma_1d_bare
+    mov     rbp, rax
+    add     r14, 8192
+
+    ; 2. K_rope_sc: 64 * 8 = 512 B
+    mov     rax, r11
+    shl     rax, 9
+    mov     rdx, r8
+    add     rdx, [r9 + 8]
+    add     rdx, rax
+    mov     rsi, r14
+    cmp     dword [rsp + 24], 0
+    jne     .pkb_fp4_1
+    xchg    rsi, rdx
+.pkb_fp4_1:
+    mov     rdi, rbp
+    mov     ecx, 512
+    call    ace_pb_emit_dma_1d_bare
+    mov     rbp, rax
+    add     r14, 512
+
+    ; 3. K_nope_fp4: 64 * 192 = 12288 B
+    imul    rax, r11, 12288
+    mov     rdx, r8
+    add     rdx, [r9 + 16]
+    add     rdx, rax
+    mov     rsi, r14
+    cmp     dword [rsp + 24], 0
+    jne     .pkb_fp4_2
+    xchg    rsi, rdx
+.pkb_fp4_2:
+    mov     rdi, rbp
+    mov     ecx, 12288
+    call    ace_pb_emit_dma_1d_bare
+    mov     rbp, rax
+    add     r14, 12288
+
+    ; 4. K_nope_sc: 64 * 24 = 1536 B
+    imul    rax, r11, 1536
+    mov     rdx, r8
+    add     rdx, [r9 + 24]
+    add     rdx, rax
+    mov     rsi, r14
+    cmp     dword [rsp + 24], 0
+    jne     .pkb_fp4_3
+    xchg    rsi, rdx
+.pkb_fp4_3:
+    mov     rdi, rbp
+    mov     ecx, 1536
+    call    ace_pb_emit_dma_1d_bare
+    mov     rbp, rax
+    add     r14, 1536
+
+    ; 5. V_fp4: 64 * 256 = 16384 B
+    mov     rax, r11
+    shl     rax, 14
+    mov     rdx, r8
+    add     rdx, [r9 + 32]
+    add     rdx, rax
+    mov     rsi, r14
+    cmp     dword [rsp + 24], 0
+    jne     .pkb_fp4_4
+    xchg    rsi, rdx
+.pkb_fp4_4:
+    mov     rdi, rbp
+    mov     ecx, 16384
+    call    ace_pb_emit_dma_1d_bare
+    mov     rbp, rax
+    add     r14, 16384
+
+    ; 6. V_sc: 64 * 32 = 2048 B
+    mov     rax, r11
+    shl     rax, 11
+    mov     rdx, r8
+    add     rdx, [r9 + 40]
+    add     rdx, rax
+    mov     rsi, r14
+    cmp     dword [rsp + 24], 0
+    jne     .pkb_fp4_5
+    xchg    rsi, rdx
+.pkb_fp4_5:
+    mov     rdi, rbp
+    mov     ecx, 2048
+    call    ace_pb_emit_dma_1d_bare
+    mov     rbp, rax
+    add     r14, 2048
+
+    inc     r15d
+    jmp     .pkb_fp4_lp
+
     ; --- FP16 KV: 16 layers x 2 sub-tensors (K 64 KiB + V 64 KiB = 128 KiB/layer) ---
 .pkb_fp16_lp:
     cmp     r15d, 16
@@ -727,6 +846,9 @@ q38_pfx_init_engine:
     add     rax, DF2_URC_TOTAL_BYTES
 .pie_df2_ok:
     mov     [rsp + PFX_CFG_GDN_BYTES], rax
+    mov     eax, 40960
+    cmp     dword [rel g_kv_fp4_nope], 0
+    jne     .pie_kv_ok
     mov     eax, 69632
     cmp     dword [rel g_kv_q8], 0
     jne     .pie_kv_ok
@@ -869,6 +991,9 @@ q38_pfx_init_engine:
     call    sys_print_u64
     lea     rdi, [rel m_pfx_init4]
     call    sys_write_str
+    lea     rdi, [rel m_pfx_fp4]
+    cmp     dword [rel g_kv_fp4_nope], 0
+    jne     .pie_pm
     lea     rdi, [rel m_pfx_q8]
     cmp     dword [rel g_kv_q8], 0
     jne     .pie_pm
@@ -1377,9 +1502,12 @@ q38_pfx_lookup_and_restore:
     mov     dword [rel g_conv_parity], 0
     mov     eax, [rsp + 4]                  ; restored_len
     mov     ecx, eax
+    cmp     dword [rel g_kv_fp4_nope], 0
+    jne     .plr_kvv_zero
     cmp     dword [rel g_kv_q8], 0
     je      .plr_kvv_ok
-    xor     ecx, ecx                        ; under --kv-q8, force Q8_0_64 KV path (never stale FP16!)
+.plr_kvv_zero:
+    xor     ecx, ecx                        ; under --kv-q8/--kv-fp4-nope, never read stale FP16 KV!
 .plr_kvv_ok:
     mov     [rel g_kv_fp16_valid_end], ecx
     mov     [rel g_pfx_last_cached_toks], eax

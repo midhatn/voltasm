@@ -254,6 +254,7 @@ class _LandlockRulesetAttr(ctypes.Structure):
 
 class _LandlockPathBeneathAttr(ctypes.Structure):
     _pack_ = 1
+    _layout_ = "ms"
     _fields_ = [
         ("allowed_access", ctypes.c_uint64),
         ("parent_fd", ctypes.c_int32),

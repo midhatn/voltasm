@@ -3,7 +3,7 @@
 `voltasm` executes **Qwen3.8-27B** (`64` transformer layers: `48` Gated DeltaNet linear-attention
 layers + `16` full gated attention layers, `D = 5120`, `F = 17408`, `V = 248,320`, plus the
 `27`-block Vision Transformer) across **Dual NVIDIA Tesla V100-SXM2-16GB (`TP=2`)** using
-**`238` hand-assembled Volta `SM70` kernels** (`170,864` instruction slots = `2,733,824` bytes of
+**`238` hand-assembled Volta `SM70` kernels** (`170,928` instruction slots = `2,734,848` bytes of
 kernel `.rodata` across `32` kernel modules) orchestrated by a pure x86-64 NASM `QMDv02_02` graph
 runtime (`engine/qwen38/qwen38_engine.asm`).
 
@@ -113,7 +113,7 @@ Implemented in `engine/kernels/kernels_vision_sm70.asm` (`9` kernels),
   (`0.015–0.06 ms` last-token-to-`[DONE]` tail).
 - **Real Stochastic Sampling & Lossless Probabilistic `DFlash2` Rejection (`sampler_x86.inc`, `k_pr7_top20_merge_sm70`):**
   Supports `temperature`, `top_p`, `top_k`, `presence_penalty` (`[-2.0, +2.0]`, 256K bitset), and
-  deterministic `seed` (`SplitMix64` -> `xoshiro256**`) in both `--serve` and CLI. When
+  deterministic `seed` (`SplitMix64` -> `xorshift128+`) in both `--serve` and CLI. When
   `temperature == 0.0` and `presence_penalty == 0.0`, the bit-exact greedy fast path runs untouched.
   When sampling is active, GPU 0 merges both TP shards via `k_pr7_top20_merge_sm70` (`regs=56`,
   `5120+5120 -> K=20` with lowest-ID tie-break and NaN guard) and runs exact speculative rejection
@@ -199,4 +199,4 @@ Implemented in `engine/kernels/kernels_vision_sm70.asm` (`9` kernels),
 | `kernels_gemm_f16_128x128_4w_sm70.asm` | 1 | `128×128` 4-warp FP16 Tensor Core GEMM |
 | `kernels_q8_fa2_256_sm70.asm` | 1 | `256`-wide FlashAttention-2 kernel |
 | `kernels_q23_m6lite_sm70.asm` | 1 | 1-QMD fused 48-layer Gated DeltaNet decode micro-megakernel (`k_gdn_decode_fused_b8_sm70`) |
-| **Total** | **238** | **`170,864` 128-bit SM70 slots (`2,733,824 B` `.rodata`)** |
+| **Total** | **238** | **`170,928` 128-bit SM70 slots (`2,734,848 B` `.rodata`)** |

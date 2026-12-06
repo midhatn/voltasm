@@ -50,6 +50,8 @@ sass_kernels_start:
 %define PR7_F32_128             0x43000000  ; +128.0f
 %define PR7_F32_INV_127         0x3c010204  ; 1.0f / 127.0f
 %define PR7_F32_INV_SQRT256     0x3d800000  ; 0.0625f = 1.0 / sqrt(256)
+%define PR7_F32_INV_256         0x3b800000  ; 1.0f / 256.0f
+%define PR7_F32_EPS_1E6         0x358637bd  ; 1.0e-6f (RMSNorm eps)
 %define PR7_F32_6               0x40c00000  ; +6.0f (FP4-E2M1 max)
 %define PR7_F32_INV_6           0x3e2aaaab  ; 1.0f / 6.0f
 %define PR7_F32_0P25            0x3e800000  ; 0.25f
@@ -1229,7 +1231,7 @@ k_pr7_flash_decode_fp16q_q8kv_sm70:
 ;     - V all  dims [0..255]:   FP4-E2M1 g=32 (128B packed + 16B FP16 scales = 144 B)
 ;     Total = 320 B/tok/KV-head vs 544 B Q8_0_64 (-41.18% KV footprint!)
 ;   grid = (2, B, 1) [ctaid.x = kh, ctaid.y = t], block = 256 (8 warps = 8 x g32),
-;   regs = 48, smem = 0x100
+;   regs = 48, smem = 0x100 (raw K) or 0x400 (fused K-RMSNorm + RoPE64)
 ;   cbuf0 ABI:
 ;     0x160 u64 k_in_f32_va      ([B, 2, 256] f32)
 ;     0x168 u64 v_in_f32_va      ([B, 2, 256] f32)
@@ -1242,6 +1244,9 @@ k_pr7_flash_decode_fp16q_q8kv_sm70:
 ;     0x1a0 u64 state_va         ([+0]=start_pos, [+16]=B; 0 -> imm)
 ;     0x1a8 u32 start_pos_imm
 ;     0x1ac u32 B_imm
+;     0x1b0 u64 k_norm_va        ([256] f32; 0 -> raw pre-normalized K)
+;     0x1b8 u64 rope_cos_va      ([MAX_SEQ, 32] f32; 0 -> skip RoPE64)
+;     0x1c0 u64 rope_sin_va      ([MAX_SEQ, 32] f32)
 ; ============================================================================
 align 256
 k_pr7_kv_pack_fp4_nope_sm70:
@@ -1276,6 +1281,79 @@ k_pr7_kv_pack_fp4_nope_sm70:
     S_LDG_E             R16, R12, 0, CTRL_WR(0, 1)          ; K (bar 0)
     S_LDG_E             R17, R14, 0, CTRL_WR(1, 2)          ; V (bar 1)
 
+    ; Optional fused K-RMSNorm(256, eps=1e-6) + split-half RoPE64(dims 0..63)
+    ; gated on uniform c0[0x1b0] k_norm_va != 0 (0 -> raw pre-normalized K!)
+    S_MOV_C0            R22, 0x1b0, CTRL_ALU(1)             ; k_norm_va lo
+    S_MOV_C0            R23, 0x1b4, CTRL_ALU(6)             ; k_norm_va hi
+    S_LOP3_R            R18, R22, R23, LOP3_OR, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_EQ, P0, R18, 0, CTRL_YLD(13)
+    S_BRA               .pr7_kvp_raw_k, PRED_P0, CTRL_ALU(5)
+
+    ; 1. Load k_norm[d] (R29, bar 2) using dedicated addr pair R22:R23
+    S_IMAD_WIDE_U32_I   R22, R0, 4, R22, CTRL_ALU(6)
+    S_LDG_E             R29, R22, 0, CTRL_WR(2, 1)          ; k_norm[d] (bar 2)
+
+    ; 2. RMSNorm(256, eps=1e-6) via disjoint SMEM[0x0080..0x009C]
+    S_FMUL_R            R18, R16, R16, CTRL_WAIT(1, 6)      ; K[d]^2 (waits bar 0)
+    PR7_WARP_SUM_F32    R18, R19
+    S_ISETP_U32_I       CMP_EQ, P1, R3, 0, CTRL_ALU(1)
+    S_SHL_I             R24, R8, 2, CTRL_YLD(12)
+    S_STS               R24, 0x0080, R18, CTRL_RD(5, 2), PRED_P1
+    S_BAR_SYNC          CTRL_WAIT(32, 6)
+    S_LDS               R18, RZ, 0x0080, CTRL_WR(0, 1)
+    S_LDS               R19, RZ, 0x0084, CTRL_WR(0, 1)
+    S_LDS               R20, RZ, 0x0088, CTRL_WR(0, 1)
+    S_LDS               R21, RZ, 0x008c, CTRL_WR(0, 1)
+    S_LDS               R24, RZ, 0x0090, CTRL_WR(0, 1)
+    S_LDS               R25, RZ, 0x0094, CTRL_WR(0, 1)
+    S_LDS               R26, RZ, 0x0098, CTRL_WR(0, 1)
+    S_LDS               R27, RZ, 0x009c, CTRL_WR(0, 2)
+    S_FADD_R            R18, R18, R19, CTRL_WAIT(1, 1)
+    S_FADD_R            R21, R20, R21, CTRL_ALU(1)
+    S_FADD_R            R24, R24, R25, CTRL_ALU(1)
+    S_FADD_R            R27, R26, R27, CTRL_ALU(6)
+    S_FADD_R            R18, R18, R24, CTRL_ALU(1)
+    S_FADD_R            R21, R21, R27, CTRL_ALU(6)
+    S_FADD_R            R18, R18, R21, CTRL_ALU(6)
+    S_FMUL_I            R18, R18, PR7_F32_INV_256, CTRL_ALU(6)
+    S_FADD_I            R18, R18, PR7_F32_EPS_1E6, CTRL_ALU(6)
+    S_MUFU              MUFU_RSQ, R18, R18, CTRL_WR(0, 4)
+    S_FMUL_R            R16, R16, R18, CTRL_WAIT(5, 6)      ; wait rsq(0) + k_norm(2)
+    S_FMUL_R            R16, R16, R29, CTRL_ALU(6)          ; K = K * inv_rms * k_norm
+
+    ; 3. Optional split-half RoPE64 on dims 0..63 via disjoint SMEM[0x0100..0x01FF]
+    S_MOV_C0            R20, 0x1b8, CTRL_ALU(1)             ; rope_cos_va lo
+    S_MOV_C0            R21, 0x1bc, CTRL_ALU(1)             ; rope_cos_va hi
+    S_MOV_C0            R22, 0x1c0, CTRL_ALU(1)             ; rope_sin_va lo
+    S_MOV_C0            R23, 0x1c4, CTRL_ALU(6)             ; rope_sin_va hi
+    S_LOP3_R            R18, R20, R21, LOP3_OR, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_EQ, P0, R18, 0, CTRL_YLD(13)
+    S_BRA               .pr7_kvp_raw_k, PRED_P0, CTRL_ALU(5)
+
+    S_ISETP_U32_I       CMP_LT, P1, R8, 2, CTRL_ALU(1)      ; P1 = (tid < 64)
+    S_SHL_I             R24, R0, 2, CTRL_YLD(12)
+    S_STS               R24, 0x0100, R16, CTRL_RD(5, 2), PRED_P1
+    S_BAR_SYNC          CTRL_WAIT(32, 6)
+    S_BRA               .pr7_kvp_rope_done, PRED_NP1, CTRL_ALU(5)
+
+    S_IMAD_I            R25, R9, 32, R3, CTRL_ALU(6)        ; pos*32 + lane
+    S_IMAD_WIDE_U32_I   R20, R25, 4, R20, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R22, R25, 4, R22, CTRL_ALU(6)
+    S_SHL_I             R24, R3, 2, CTRL_ALU(4)
+    S_LDG_E             R28, R20, 0, CTRL_WR(0, 1)          ; cos (bar 0)
+    S_LDG_E             R29, R22, 0, CTRL_WR(2, 1)          ; sin (bar 2)
+    S_LDS               R30, R24, 0x0100, CTRL_WR(3, 1)     ; x0 = K[lane]
+    S_LDS               R31, R24, 0x0180, CTRL_WR(3, 2)     ; x1 = K[lane+32]
+    S_ISETP_U32_I       CMP_EQ, P2, R8, 0, CTRL_WAIT(13, 1) ; wait bars 0,2,3
+    S_FMUL_R            R26, R30, R28, CTRL_ALU(1)          ; x0 * cos
+    S_FMUL_R            R25, R30, R29, CTRL_ALU(6)          ; x0 * sin
+    S_FFMA_NEGA_R       R24, R31, R29, R26, CTRL_ALU(1)     ; x0*cos - x1*sin
+    S_FFMA_R            R25, R31, R28, R25, CTRL_ALU(6)     ; x1*cos + x0*sin
+    S_SEL_R             R16, R24, R25, P2, CTRL_ALU(6)
+
+.pr7_kvp_rope_done:
+    S_WARPSYNC_ALL      CTRL_ALU(6)
+.pr7_kvp_raw_k:
     S_FMAX_ABS_R        R18, RZ, R16, CTRL_WAIT(1, 6)
     PR7_WARP_MAX_F32    R18, R19
 

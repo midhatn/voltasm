@@ -317,11 +317,11 @@ class VoltasmBinaryAnd231KernelTests(unittest.TestCase):
             ro = Path(td) / "ro.bin"
             subprocess.check_call(["objcopy", "-O", "binary", "-j", ".rodata", str(obj), str(ro)])
             raw = ro.read_bytes()
-        self.assertEqual(len(raw), 2733824)
-        self.assertEqual(len(raw) // 16, 170864)
+        self.assertEqual(len(raw), 2734848)
+        self.assertEqual(len(raw) // 16, 170928)
 
         n_k, n_s, n_b, backend = audit_sass_sm70.audit_blob(raw, entries, disasm_mode="builtin")
-        self.assertEqual((n_k, n_s, n_b, backend), (238, 170864, 2733824, "builtin"))
+        self.assertEqual((n_k, n_s, n_b, backend), (238, 170928, 2734848, "builtin"))
 
         # Confirm ./voltasm contains exact audited .rodata once
         audit_sass_sm70.audit(obj, exe, disasm_mode="builtin")
@@ -342,7 +342,7 @@ class VoltasmBinaryAnd231KernelTests(unittest.TestCase):
             self.assertEqual(codec.assemble(text, arch="SM70", base=off), chunk)
             errs = [f for f in hazards.audit(insns) if f.severity == "error"]
             self.assertEqual(errs, [])
-        self.assertEqual(total_slots, 170864)
+        self.assertEqual(total_slots, 170928)
 
 
 if __name__ == "__main__":
