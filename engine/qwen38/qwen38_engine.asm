@@ -33,8 +33,10 @@ extern df2_gpu_fc_sc, df2_gpu_5l_kv_sc, df2_gpu_sel_hid_sc, df2_gpu_layers_sc
 extern q38_upload_weights
 extern q38_gpu_layers, q38_gpu_embd, q38_gpu_out_norm, q38_gpu_lmhead
 extern st_vfp6_upload_tp2, st_gpu_embd, st_gpu_out_norm, st_gpu_lmhead, st_gpu_perm_lut, st_gpu_layers, st_perm_host_ptr
-extern k_gemv_bn8_hmma_vfp6_sm70, k_dq_vfp6_f16_sm70
-extern k_gemv_bn8_hmma_i8g64_sm70, k_dq_i8g64_f16_sm70
+extern k_dq_vfp6_f16_sm70
+
+extern k_dq_i8g64_f16_sm70
+
 extern k_gemm_vfp6_rd32_h884_sm70
 extern k_gemm_i8g64_rd32_h884_sm70
 extern k_gemm_vfp6_rd32_swiglu_h884_sm70
@@ -59,50 +61,56 @@ extern k_gemv_bn8_hmma_fp8e4m3_sm70, k_rope64_mod_fp64_sm70
 extern sass_kernels_start, sass_kernels_end
 extern k_dq_q5_k_f16, k_dq_q4_k_f16, k_dq_q6_k_f16
 extern k_dq_q8_0_f16, k_dq_iq4_xs_f16, k_dq_iq4_nl_f16
-extern k_gemm_f16_64x64_sm70, k_gemm_f16_128x128_sm70, k_gemm_f16_128x128_4w_sm70
+extern k_gemm_f16_64x64_sm70, k_gemm_f16_128x128_4w_sm70
+
 extern k_embed_q4_k_batch_q38
 extern k_rmsnorm_batch_f16_q38, k_rmsnorm_last_f32_q38
 extern k_swiglu_batch_f16_q38
-extern k_conv4_silu_batch_q38, k_l2_norm_qk_batch_q38
-extern k_delta_gates_batch_q38, k_delta128_prefill_sm70
+extern k_delta128_prefill_sm70
+
 extern k_rmsnorm_swiglu_heads_f16_q38
-extern k_qk_norm_rope_kv_256_batch_q38, k_attn_gate_256_batch_f16_q38, k_attn_gate_256_hmma_sm70
-extern k_gemv_q6_k_lmhead_f32_q38
-extern k_argmax_p1_q38, k_argmax_p2_q38
-extern k_nvlink_barrier_only, k_nvlink_allreduce_batch_add, k_nvlink_ar_res_rmsnorm_f16_q38, k_nvlink_ar_f16_res_rmsnorm_f16_q38
-extern k_conv4_silu_par_q38, k_conv4_save_state_q38, k_alpha_beta_fused_q38, k_dq_q8_0_pair_f16, k_alpha_beta_hmma_sm70
-extern k_gdn_wy_prep_32_sm70, k_gdn_wy_recur_32_sm70
+extern k_qk_norm_rope_kv_256_batch_q38, k_attn_gate_256_hmma_sm70
+
+extern k_argmax_p2_q38
+
+extern k_nvlink_barrier_only
+
+extern k_alpha_beta_hmma_sm70
+
+extern k_gdn_wy_prep_32_sm70
+
 extern k_gemm_f16_128x128_4w_streamk_sm70, k_streamk_fixup_sm70
-extern k_gemm_f16_128x256_8w_sm70, k_gemm_f16_128x256_8w_hsk_sm70, k_streamk_fixup_128x256_sm70
-extern k_dual_gemm_f16_128x128_8w_hsk_swiglu_sm70, k_dual_streamk_fixup_swiglu_sm70
+extern k_gemm_f16_128x256_8w_hsk_sm70, k_streamk_fixup_128x256_sm70
+
 extern k_gdn_wy_recur_32_v2_sm70, k_conv4_silu_l2_fused_q38
-extern k_nvlink_ar_f16_res_rmsnorm_f16_v2, k_nvlink_ar_f16_res_rmsnorm_f16_v2_640, k_nvlink_allreduce_batch_add_v2
+extern k_nvlink_ar_f16_res_rmsnorm_f16_v2_640, k_nvlink_allreduce_batch_add_v2
+
 extern k_rmsnorm_swiglu_heads_4w_f16_q38
 extern k_repack_q5k_4k_f32_sm70, k_repack_q5k_q6fmt_4k_f32_sm70, k_repack_q6k_4k_f32_sm70
-extern k_gemm_q5k_4k_f32_128x128_4w_sm70, k_gemm_q5k_4k_f32_streamk_sm70
-extern k_gemm_q6k_4k_f32_128x128_4w_sm70, k_gemm_q6k_4k_f32_streamk_sm70
-extern k_gemm_q5k_128x256_8w_sm70, k_gemm_q6k_128x256_8w_sm70
+extern k_gemm_q5k_4k_f32_streamk_sm70
+
+extern k_gemm_q6k_4k_f32_streamk_sm70
+
 extern k_gemm_q5k_128x256_8w_hsk_sm70, k_gemm_q6k_128x256_8w_hsk_sm70
-extern k_dual_gemm_q5k_q5k_128x128_8w_hsk_swiglu_sm70, k_dual_gemm_q6k_q6k_128x128_8w_hsk_swiglu_sm70
-extern k_dual_gemm_mixed_128x128_8w_hsk_swiglu_sm70
 extern k_nvlink_ar_f16_res_rmsnorm_b8_sm70
 extern k_gemv_bn8_hmma_q5k_4k_f32_sm70, k_gemv_bn8_hmma_q6k_4k_f32_sm70
 extern k_gemv_bn8_hmma_q5k_q6fmt_4k_f32_sm70, k_gemv_bn8_hmma_f16_sm70
-extern k_gemv_bn8_hmma_q5k_raw_sm70, k_gemv_bn8_hmma_q6k_raw_sm70
 extern k_bn8_splitk_reduce_sm70
-extern k_alpha_beta_b8_sm70
-extern k_rmsnorm_lmhead_argmax_b8_sm70, k_argmax_b8_reduce_sm70
-extern k_rmsnorm_batch_f32_b8_sm70, k_attn_gate_256_splitk_b8_sm70, k_attn_gate_256_splitk_red_sm70
+extern k_argmax_b8_reduce_sm70
+
+extern k_attn_gate_256_splitk_b8_sm70, k_attn_gate_256_splitk_red_sm70
+
 extern k_conv4_silu_spec_q38, k_l2_norm_qk_spec_q38
 extern k_delta128_commit_and_verify_sm70, k_delta128_flush_tail_sm70
 extern k_repack_q8_0_planar_sm70, k_df2_gemm_q8_0_q8_1_b8_sm70
 extern k_df2_ar_conv_res_norm_f32_sm70, k_df2_conv_prepare_q8_sm70
-extern k_df2_qk_norm_rope_ring_sm70, k_df2_swa_attn_b8_sm70
+extern k_df2_qk_norm_rope_ring_sm70
+
 extern k_df2_swiglu_q8_1_sm70, k_df2_quant_f32_to_q8_1_sm70
-extern k_df2_top16_extract_sm70, k_df2_selector_walk_sm70
 extern k_gdn_ab_f16_sk10_sm70, k_ab_gates_sk10_reduce_sm70, k_alpha_beta_b8_f16_sm70
 extern k_kv_norm_rope_256_sm70, k_attn_gate_256_fa2_v2_32_sm70
-extern k_nvlink_ar_last_tok_f32_sm70, k_nvlink_rs_f16_res_rmsnorm_f16_sp256_sm70, k_nvlink_rs_f16_res_rmsnorm_f16_sp256_b1_sm70, k_df2_l33_sp_tap_copy_sm70
+extern k_nvlink_ar_last_tok_f32_sm70, k_nvlink_rs_f16_res_rmsnorm_f16_sp256_b1_sm70, k_df2_l33_sp_tap_copy_sm70
+
 extern k_repack_q5k_soa16_sm70, k_repack_q6k_soa16_sm70, k_repack_q5k_q6fmt_soa16_sm70
 extern k_gemm_f16_256x128_8w_dp_sm70, k_gemm_q5k_soa16_256x128_8w_dp_sm70, k_gemm_q6k_soa16_256x128_8w_dp_sm70
 extern k_gemm_mixed_soa16_256x128_8w_hsk_sm70
@@ -120,10 +128,6 @@ extern k_gemv_bn8_hmma_q5k_raw_v2_sm70, k_gemv_bn8_hmma_q6k_raw_v2_sm70
 extern k_gemv_bn8_hmma_q4k_raw_sm70, k_gemv_bn8_hmma_q8_0_raw_sm70
 extern k_gemv_bn8_hmma_iq4_xs_raw_sm70, k_gemv_bn8_hmma_iq4_nl_raw_sm70
 extern g_decode_compact
-; Q21 --decode-compact Compact-Planar kernels (repack, 8-warp BN=8 HMMA GEMV, prefill DQ)
-extern k_repack_q5k_cp_sm70, k_repack_q6k_cp_sm70, k_repack_q4k_cp_sm70
-extern k_gemv_bn8_hmma_q5k_cp_sm70, k_gemv_bn8_hmma_q6k_cp_sm70, k_gemv_bn8_hmma_q4k_cp_sm70
-extern k_dq_q5k_cp_f16_sm70, k_dq_q6k_cp_f16_sm70, k_dq_q4k_cp_f16_sm70
 extern k_repack_iq4_xs_rd32_sm70, k_repack_iq4_nl_rd32_sm70
 extern k_gemv_bn8_hmma_iq4_rd32_sm70, k_dq_iq4_rd32_f16_sm70
 extern k_repack_q5k_rd32_sm70, k_repack_q6k_rd32_sm70, k_repack_q4k_rd32_sm70
@@ -3515,7 +3519,7 @@ q38_engine_init:
     call    sys_write_str
     jmp     .init_fail
 .prog_sz_ok:
-    ; SASS program buffer (1 MiB VRAM CPU WC)
+    ; SASS program buffer (3 MiB VRAM CPU WC)
     mov     rdi, PROG_ARENA_BYTES
     mov     rsi, (GPU_ALLOC_CPU | GPU_ALLOC_WC)
     call    gpu_alloc

@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-and-audit-cpu:
-    name: Zero-CUDA Build, Static ELF, Unit Tests & 170,928-Slot SM70 Audit
+    name: Zero-CUDA Build, Static ELF, Unit Tests & 129,280-Slot SM70 Audit
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -36,7 +36,7 @@ jobs:
       - name: Run zero-GPU SM70 SASS emulator oracle, Ampere QMD v3.0, sandbox guard, sampler & upgrade suite (82 tests, -W error)
         run: make emu-ci
 
-      - name: Run full 170,928-slot SM70 round-trip & 3-layer CFG hazard audit (CPU-only)
+      - name: Run full 129,280-slot SM70 round-trip & 3-layer CFG hazard audit (CPU-only)
         run: make audit-cpu
 
       - name: Run repository hygiene, attribution, and documentation link check

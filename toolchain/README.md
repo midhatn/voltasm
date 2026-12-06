@@ -5,7 +5,7 @@ and three-layer static hazard auditor targeting NVIDIA Volta (`SM70` / `GV100`) 
 Ampere (`SM86`).
 
 - **Zero external packages:** pure Python 3 stdlib (`nasm` and GNU `binutils` only when auditing `.o` ELF images).
-- **Zero CUDA required for CI:** `toolchain/sass.py`, `toolchain/audit_sass_sm70.py --disasm builtin`, and `toolchain/check_raw_sm70.py --disasm builtin` verify all **`238` kernels / `170,928` instruction slots / `2,734,848` bytes** directly on CPU.
+- **Zero CUDA required for CI:** `toolchain/sass.py`, `toolchain/audit_sass_sm70.py --disasm builtin`, and `toolchain/check_raw_sm70.py --disasm builtin` verify all **`183` kernels / `129,280` instruction slots / `2,068,480` bytes** directly on CPU.
 - **Optional independent NVIDIA oracle:** pass `--nvdisasm /path/to/cuda-12.x/bin/nvdisasm` (or `--disasm nvdisasm`) to require byte-exact agreement against NVIDIA's CUDA `12.x` `nvdisasm -b SM70 -hex` (note: CUDA `13.x` dropped `SM70` support from `nvdisasm`).
 
 ## ISA Coverage (Pinned in [`PROVENANCE.json`](PROVENANCE.json))
@@ -29,7 +29,7 @@ Ampere (`SM86`).
 | [`check_raw_sm70.py`](check_raw_sm70.py) | Volta full-CFG fixed-latency RAW auditor (`4c/6c/9c/12c` incl. FP64 `DMUL`/`DADD`/`DFMA`) and full-CFG fixpoint MIO `LDG`/`LDS`/`STG`/`STS` address & source WAR auditor (`--disasm {auto,nvdisasm,builtin}`) |
 | [`emu_sm70.py`](emu_sm70.py) | Zero-GPU 32-lane Volta `SM70` functional SASS warp emulator, independent decoder & ELF64 `.rodata` loader |
 | [`qmd_ampere.py`](qmd_ampere.py) | Bit-exact Ampere `NVC7C0_QMDV03_00` (`SM80`/`SM86`/`SM87`) & Volta `NVC3C0_QMDV02_02` builder, PTIMER ring, `warp_esr` enum & NVK pushbuffer helpers |
-| [`PROVENANCE.json`](PROVENANCE.json) | Machine-verified counts and SHA-256 hashes for `isa.py` and the 238-kernel `.rodata` image |
+| [`PROVENANCE.json`](PROVENANCE.json) | Machine-verified counts and SHA-256 hashes for `isa.py` and the 183-kernel `.rodata` image |
 
 ## CLI Usage
 

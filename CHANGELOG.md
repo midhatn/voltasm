@@ -4,7 +4,15 @@ All notable milestones in `voltasm` are documented here. Every release builds as
 zero-libc, zero-CUDA static ELF64 executable (`nasm` + `ld` only) and passes strict
 128-bit SM70 instruction round-trip and static CFG hazard verification.
 
-## Unreleased — Maintainer-Review Parity, Docs/Hygiene Hardening & Dead-Tool Removal
+## Unreleased — Dead SM70 Kernel Pruning, Maintainer-Review Parity, Docs/Hygiene Hardening & Dead-Tool Removal
+
+### Removed / Refactored (Dead SM70 Kernel Pruning)
+- **Pruned `55` unconditionally dead `k_*` Volta `SM70` kernels (`-41,648` instruction slots = `-666,368 B` / `-650.75 KiB`, `24.37%` of kernel `.rodata`):**
+  - Removed `3` fully unused kernel modules (`kernels_gemm_f16_128x128_sm70.asm` [`1`], `kernels_q3_conv_ab_sm70.asm` [`3`], `kernels_q21_compact_decode_sm70.asm` [`9`]) after hoisting the `9` reused `Q21_*` helper constants/macros (`Q21_F32_{8,16,32,64}`, `Q21_F16X2_{ONE,NEG_1P5}`, `Q21_HMMA_RC4`, `Q21_BN8_8W_KRED_EPILOGUE`, `Q21_REPACK_Q45K_HDR_TO_R24`) verbatim into `engine/kernels/kernels_q22_decode_bw_sm70.asm`.
+  - Pruned `42` additional unconditionally dead `k_*` kernels (and their strictly dead local helper macros) across `13` mixed modules plus all `46` orphaned `extern` declarations in `engine/qwen38/qwen38_engine.asm` (and corrected its stale `1 MiB` program-buffer comment to `3 MiB`).
+  - Reclaimed `650.75 KiB` inside `PROG_ARENA_BYTES` (`3,145,728 B` = `3.00 MiB`), reducing arena occupancy from **`86.94%` (`410,880 B` free)** to **`65.76%` (`1,077,248 B` / `1.027 MiB` free)** across **`29` modules / `183` kernels / `129,280` slots / `2,068,480 B` `.rodata`** (`rodata_sha256`: `f907e5ca72d6558fb36116ec6753516db3d0893143bff03f2d6c71abbc691ad8`).
+  - Shrunk stripped static ELFs: `./voltasm` **`3,039,704 B -> 2,372,056 B` (`-667,648 B` / `-652.00 KiB`)**, `build/voltasm-prof` **`3,043,800 B -> 2,376,792 B` (`-667,008 B`)**.
+  - **Zero functional change & full fallback preservation:** Proved **`183 / 183`** surviving `k_*` kernels **100% full-span SHA-256 bit-identical** against `cf537d9` (`171` default active + `12` compile-time `-D`-gated fallbacks under `-DQ20_H884=0`, `-DQ20_GDN_F16=0`, `-DQ23_FUSED_GDN=0`, `-DB8_ATTN_HMMA=1`, `-DB8_AB_HMMA=1`, `-DB8_NORM_4W=1`, all link-verified). Re-pinned `toolchain/PROVENANCE.json` (`toolchain/isa.py` untouched) and reduced `sass.py` advisory diagnostics (`0` errors, warnings `97 -> 53`, register-bank notes `1,453 -> 1,113`).
 
 ### Added / Hardened (Maintainer-Review Parity — `da5bd4c`)
 - **NVLink P2P Verification & GPU-Timeout Poison Fail-Closed (`engine/driver/nvrm.asm`, `async_ce_nvrm.inc`, `http_openai.inc`, `serve_runtime.inc`, `pr4_scale_runtime.inc`, `main.asm`):**
