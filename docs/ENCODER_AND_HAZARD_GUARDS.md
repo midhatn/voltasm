@@ -49,7 +49,7 @@ clobber can pass CI silently.
 | `warning` | `tensor-latency` | Conservative 24-cycle issue-window check on non-accumulator reads of `HMMA`/`IMMA`/`QMMA` outputs |
 | `note` | `register-bank` | Three distinct scalar ALU sources sharing the same register parity (potential 2-read-port bank conflict) |
 
-Across all `216` kernels (`160,432` slots) in `build/kernels_all_q38.o`:
+Across all `238` kernels (`170,928` slots) in `build/kernels_all_q38.o`:
 - **Errors:** **`0`** across all three layers (`sass.py`, `audit_sass_sm70.py`, `check_raw_sm70.py`).
 - **Advisory diagnostics (`sass.py`):** `97` warnings, `1,453` register-bank notes (see [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)).
 

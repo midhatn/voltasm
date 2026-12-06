@@ -3505,7 +3505,7 @@ q38_engine_init:
     lea     r12, [rel g_dev]
     add     r12, rax
 
-    ; Startup bounds check on SASS program image size (<= PROG_ARENA_BYTES = 2 MiB)
+    ; Startup bounds check on SASS program image size (<= PROG_ARENA_BYTES = 3 MiB)
     lea     rsi, [rel sass_kernels_start]
     lea     rcx, [rel sass_kernels_end]
     sub     rcx, rsi

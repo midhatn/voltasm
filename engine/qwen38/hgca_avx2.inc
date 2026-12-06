@@ -4,7 +4,7 @@
 ;   HGCA-Exact Host-RAM Overflow Attention Kernel (Q8_0_64 KV, D = 256, B = 1..8)
 ;
 ;   Zero libc. Zero libm. Zero heap allocation. Pure AVX2 + FMA3 + System V ABI.
-;   Matches the Round 14 dual-socket DDR4 roofline (50.8 GB/s B=1 / 20.5 GB/s B=8)
+;   Targets the measured dual-socket DDR4 roofline (50.8 GB/s B=1 / 20.5 GB/s B=8)
 ;   with exact online FP32 softmax using true IEEE-754 `svscale / u` (`vdivps`/
 ;   `vdivss`) division (100% immune to approximate reciprocal `inv_u` drift).
 ;

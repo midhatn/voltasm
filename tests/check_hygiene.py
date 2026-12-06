@@ -14,11 +14,16 @@ TEXT_EXTS = {
 
 FORBIDDEN_PATTERNS = [
     ("private-ip", re.compile(r"\b(?:192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)\b")),
-    ("hostname-ws1", re.compile(r"\bws1\b", re.I)),
+    ("hostname-ws1", re.compile(r"(?<![A-Za-z0-9])ws1(?![A-Za-z0-9])", re.I)),
     ("local-home-path", re.compile(r"/home/[A-Za-z0-9_.-]+")),
     ("local-mnt-path", re.compile(r"/mnt/[A-Za-z0-9_.-]+")),
     ("windows-user-path", re.compile(r"[A-Za-z]:[/\\]Users[/\\]")),
     ("secret-token", re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,})\b")),
+    ("legacy-gold-tier", re.compile(r"\b(?:(?:V100-)?FP6-Gold|PTQ-Gold)\b", re.I)),
+    ("old-binary-name", re.compile(r"\basm-llm-qwen38(?:-prof)?\b|AsmLlm", re.I)),
+    ("internal-round-tag", re.compile(r"\bRound\s+\d+\b")),
+    ("agentic-note", re.compile(r"\b(?:subagent|DeepCoder|plan_dag)\b|scratch/", re.I)),
+    ("unverified-xid-claim", re.compile(r"0`?\s+new\s+(?:kernel\s+)?Xids", re.I)),
 ]
 
 # Files that define or test these checks themselves are excluded from pattern self-match.
@@ -35,9 +40,18 @@ PROSE_DOCS = [
 ]
 
 DOC_BANNED_PATTERNS = [
-    ("banned-post-ampere-arch", re.compile(r"\b(?:SM89|SM90|Hopper|Ada(?:\s+Lovelace)?|AD10\d|H100|H200)\b", re.I)),
+    (
+        "banned-post-ampere-arch",
+        re.compile(
+            r"\b(?:SM89|SM90|SM100|SM120|Hopper|Ada(?:\s+Lovelace)?|AD10\d"
+            r"|H100|H200|B100|B200|GB200|Blackwell|RTX\s*(?:40[89]0|5090)|L40S)\b"
+            r"|\bNVIDIA\s+L40\b",
+            re.I,
+        ),
+    ),
+    ("legacy-gold-tier", re.compile(r"\b(?:(?:V100-)?FP6-Gold|PTQ-Gold)\b", re.I)),
     ("unverified-xid-claim", re.compile(r"0`?\s+new\s+(?:kernel\s+)?Xids", re.I)),
-    ("old-binary-name", re.compile(r"\basm-llm-qwen38(?:-prof)?\b")),
+    ("old-binary-name", re.compile(r"\basm-llm-qwen38(?:-prof)?\b|AsmLlm", re.I)),
 ]
 
 
@@ -109,7 +123,12 @@ def check_docs_links_and_roadmap_labels(errors):
     if docs_dir.is_dir():
         doc_files.extend(sorted(docs_dir.glob("*.md")))
 
-    roadmap_rx = re.compile(r"\b(?:Q19|Q2[0-8]|M6[- ]?Lite)\b", re.I)
+    roadmap_rx = re.compile(
+        r"\b(?:Experiment\s+Q\d+[a-d]?|Q(?:7[ab]|9a|10c|14[a-d]|15b|1[89][a-d]?|2\d[a-d]?|3[0-79][a-d]?|[4-9]\d[a-d]?)"
+        r"|M6[- ]?Lite|Track\s+[A-D]{1,2}|P[0-5]-\d{1,2}|Wave\s+[1-9]\d*)\b(?!_(?:K|0|1)\b)",
+        re.I,
+    )
+    non_changelog_internal_rx = re.compile(r"\bFIX[1-9]\b")
     link_rx = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
     links_checked = 0
 
@@ -129,6 +148,10 @@ def check_docs_links_and_roadmap_labels(errors):
             if roadmap_rx.search(prose):
                 errors.append(
                     f"[opaque-roadmap-label] {rel}:{lineno}: {line.strip()[:120]}"
+                )
+            if rel != "CHANGELOG.md" and non_changelog_internal_rx.search(prose):
+                errors.append(
+                    f"[internal-fix-tag] {rel}:{lineno}: {line.strip()[:120]}"
                 )
             for m in link_rx.finditer(line):
                 target = m.group(1).strip()

@@ -95,7 +95,6 @@ bit used by NASM macros and the human-oriented `yield=` keyword in `toolchain/sa
 | `1..11` | Legal *(default for ALU / pipe pacing)* | Legal *(hints warp switch)* |
 | `12..15` | **FORBIDDEN** (`stall-yield` error in `hazards.py` & `audit_sass_sm70.py`) | **Legal** (`CTRL_YLD(12)` required for 12c predicate stalls) |
 
-*Contrast with Blackwell (`SM120`) OPEX tables:* whereas Blackwell couples stall and yield
-through a dedicated OPEX lookup table with multi-mode wait encodings, Volta `SM70` uses a direct
-orthogonal bit-field layout in `hi[63:41]` with the single forbidden region
-`(stall >= 12 && hi[45] == 1)` and reserved barrier index `6`.
+Across pre-FP8 NVIDIA Tensor Core architectures (`SM70` Volta through `SM80`/`SM86` Ampere),
+Volta `SM70` encodes scheduling directly as an orthogonal bit-field layout in `hi[63:41]`
+with the single forbidden region `(stall >= 12 && hi[45] == 1)` and reserved barrier index `6`.

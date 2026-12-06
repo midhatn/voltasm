@@ -164,52 +164,6 @@ class TestACEGEPARunner(unittest.TestCase):
                 self.assertNotIn("999888777", p, "Ground-truth expected answer leaked into retry prompt!")
             self.assertNotIn("999888777", out.error)
 
-    def test_math_retry_never_leaks_expected_answer(self):
-        seen_prompts = []
-
-        class MockMathClient:
-            def chat(self, messages, *, max_tokens=512, temperature=0.0, loop_t=None):
-                seen_prompts.append(" ".join(m["content"] for m in messages))
-                return "", r"Final answer: \boxed{111}", {"completion_tokens": 8}, 2.0
-
-        with ParallelTreeVerifier(max_workers=2, default_timeout_s=1.5) as ver:
-            runner = ACEGEPARunner(MockMathClient(), verifier=ver)  # type: ignore[arg-type]
-            task = EvalTask(
-                task_id="m_noleak",
-                kind="math",
-                prompt="Compute 99 + 900.",
-                expected="999888777",
-            )
-            out = runner.solve_task(task, loop_t=2, use_playbook=True, max_attempts=3)
-            self.assertFalse(out.passed)
-            self.assertEqual(len(seen_prompts), 3)
-            for p in seen_prompts:
-                self.assertNotIn("999888777", p, "Ground-truth expected answer leaked into retry prompt!")
-            self.assertNotIn("999888777", out.error)
-
-    def test_math_retry_never_leaks_expected_answer(self):
-        seen_prompts = []
-
-        class MockMathClient:
-            def chat(self, messages, *, max_tokens=512, temperature=0.0, loop_t=None):
-                seen_prompts.append(" ".join(m["content"] for m in messages))
-                return "", r"Final answer: \boxed{111}", {"completion_tokens": 8}, 2.0
-
-        with ParallelTreeVerifier(max_workers=2, default_timeout_s=1.5) as ver:
-            runner = ACEGEPARunner(MockMathClient(), verifier=ver)  # type: ignore[arg-type]
-            task = EvalTask(
-                task_id="m_noleak",
-                kind="math",
-                prompt="Compute 99 + 900.",
-                expected="999888777",
-            )
-            out = runner.solve_task(task, loop_t=2, use_playbook=True, max_attempts=3)
-            self.assertFalse(out.passed)
-            self.assertEqual(len(seen_prompts), 3)
-            for p in seen_prompts:
-                self.assertNotIn("999888777", p, "Ground-truth expected answer leaked into retry prompt!")
-            self.assertNotIn("999888777", out.error)
-
 
 class TestOPSDGSPORecipe(unittest.TestCase):
     def test_config_validation_and_plan(self):
@@ -221,26 +175,6 @@ class TestOPSDGSPORecipe(unittest.TestCase):
         self.assertEqual(len(plan["stages"]), 3)
         with self.assertRaises(ValueError):
             OPSDGSPORecipeConfig(t_max=9).validate()
-
-    def test_dual_package_and_standalone_imports(self):
-        import importlib
-        if str(REPO_ROOT) not in sys.path:
-            sys.path.insert(0, str(REPO_ROOT))
-        mod_pkg = importlib.import_module("tools.diamond_loop.opsd_gspo_colab")
-        self.assertTrue(hasattr(mod_pkg, "export_checkpoint_to_dloop_v3"))
-        if HAS_TORCH:
-            mod_fp = importlib.import_module("tools.diamond_loop.fp_solve_vfp6")
-            self.assertTrue(hasattr(mod_fp, "compute_loop_dynamics_metrics"))
-
-    def test_dual_package_and_standalone_imports(self):
-        import importlib
-        if str(REPO_ROOT) not in sys.path:
-            sys.path.insert(0, str(REPO_ROOT))
-        mod_pkg = importlib.import_module("tools.diamond_loop.opsd_gspo_colab")
-        self.assertTrue(hasattr(mod_pkg, "export_checkpoint_to_dloop_v3"))
-        if HAS_TORCH:
-            mod_fp = importlib.import_module("tools.diamond_loop.fp_solve_vfp6")
-            self.assertTrue(hasattr(mod_fp, "compute_loop_dynamics_metrics"))
 
     def test_dual_package_and_standalone_imports(self):
         import importlib

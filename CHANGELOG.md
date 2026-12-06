@@ -4,9 +4,25 @@ All notable milestones in `voltasm` are documented here. Every release builds as
 zero-libc, zero-CUDA static ELF64 executable (`nasm` + `ld` only) and passes strict
 128-bit SM70 instruction round-trip and static CFG hazard verification.
 
-## v0.8.1 — Adversarial Silicon Hardening (`--kv-fp4-nope` `B=1..8` + URC Isolation, Looped `T>0` Sampling, `diamond-vfp6-v2` Guard & Python 3.14 `-W error`)
+## Unreleased — Maintainer-Review Parity, Docs/Hygiene Hardening & Dead-Tool Removal
 
-Hardens `v0.8.0` across **`238` SM70 kernels** (`32` modules, `170,928` instruction slots [`+64`], `2,734,848 B` [`2.608 MiB <= 3.000 MiB`] kernel `.rodata`, `3,032,872 B` stripped static ELF, **`0` errors / `97` warnings (`+0`) / `1,453` notes (`+0`)** across all 3 CUDA `12.9.2` `nvdisasm` auditors) after live Dual-V100 adversarial review:
+### Added / Hardened (Maintainer-Review Parity — `da5bd4c`)
+- **NVLink P2P Verification & GPU-Timeout Poison Fail-Closed (`engine/driver/nvrm.asm`, `async_ce_nvrm.inc`, `http_openai.inc`, `serve_runtime.inc`, `pr4_scale_runtime.inc`, `main.asm`):**
+  - Propagated GPU wait timeouts across init and dual-GPU rank waits, verified NVLink P2P peer mappings (`0 MiB` leaked over `1,000 MiB` churn probe; `test_nvlink` `76,196 MB/s` 1 GiB P2P DMA), and added a sticky GPU-timeout poison flag failing closed with HTTP `503` in `--serve` (`.text = 16,308 B` / `15.93 KiB < 16 KiB`) and non-zero CLI exit.
+- **Vision Metadata, Shape, Per-Slot Completeness & Chunked DMA Guards (`engine/qwen38/vision_runtime.inc`, `vision_engine.inc`):**
+  - Validated `clip.vision.*` GGUF metadata and exact tensor shapes/byte lengths across both GGUF (`334` tensors) and safetensors (`333` tensors), tracked completeness per tensor slot (rejecting duplicates), and checked every chunked `gpu_dma_copy` return value so failed readbacks never poison the DDR4 embedding cache.
+- **Toolchain & Test Coverage (`toolchain/codec.py`, `toolchain/images.py`, `tests/test_toolchain.py`, `tests/test_pr4_runtime.py`):**
+  - Added targeted arch-mismatch error message in `codec.py`, documented aliased `k_*` symbol deduplication in `images.py`, and expanded CPU CI coverage to **`155` unit tests** (`152` passed + `3` optional skipped in zero-CUDA stdlib CI; `82/82` strict `-W error` `emu-ci`; `./voltasm` = `3,039,704 B`, `build/voltasm-prof` = `3,043,800 B`, byte-identical `2,734,848 B` kernel `.rodata`).
+
+### Changed / Removed (Docs, Hygiene & Dead-Tool Cleanup)
+- **Removed superseded `tools/diamond_loop/tree_search_verifier.py` (`-1,936` lines):** Replaced by the hardened, CI-tested `tools/diamond_loop/tree_verifier.py`; dropped its export from `tools/diamond_loop/__init__.py`.
+- **Documentation, `NOTICE` & Hygiene Alignment:** Synced post-`da5bd4c` ELF sizes, test counts, kernel/slot counts (`32` modules, `238` kernels, `170,928` slots, `2,734,848 B` `.rodata`), `xorshift128+` PRNG name, `272.0 MiB` (`285.2 MB`) HGCA KV size, `1.83×` / `+0.199%` rounding, `v0.8.1` fail-closed guards, and `11` missing `NOTICE` entries; removed a post-Ampere contrast note from `docs/SM70_CONTROL_WORD.md`; tightened `tests/check_hygiene.py`; deduplicated 4 silently shadowed `def test_*` methods in `tests/test_diamond_loop.py` (`-66` lines, same `8` unique tests); renamed stale `231`-kernel test identifier in `tests/test_engine_runtime.py`; fixed 2 stale comments in `engine/` (`hgca_avx2.inc`, `qwen38_engine.asm`) and dropped unused `constants.inc` prerequisite on `safetensors_vfp6.o` in `Makefile`.
+
+---
+
+## v0.8.1 — Silicon Hardening (`--kv-fp4-nope` `B=1..8` + URC Isolation, Looped `T>0` Sampling, `diamond-vfp6-v2` Guard & Python 3.14 `-W error`)
+
+Hardens `v0.8.0` across **`238` SM70 kernels** (`32` modules, `170,928` instruction slots [`+64`], `2,734,848 B` [`2.608 MiB <= 3.000 MiB`] kernel `.rodata`, `3,032,872 B` stripped static ELF, **`0` errors / `97` warnings (`+0`) / `1,453` notes (`+0`)** across all 3 CUDA `12.9.2` `nvdisasm` auditors) after live Dual-V100 post-release review:
 
 ### Fixed
 - **Full `B=1..8` `--kv-fp4-nope` + Fused K-RMSNorm/RoPE64 (`engine/kernels/kernels_pr7_v100_sm70.asm`, `qwen38_engine.asm`, `main.asm`, `serve_runtime.inc`):**
@@ -24,6 +40,8 @@ Hardens `v0.8.0` across **`238` SM70 kernels** (`32` modules, `170,928` instruct
   - Added `_layout_ = "ms"` alongside `_pack_ = 1` on `_LandlockPathBeneathAttr` so `make emu-ci` passes with `0` warnings under Python 3.14 as well as Python 3.12.
 - **PRNG Documentation Accuracy (`CHANGELOG.md`, `docs/KERNEL_ARCHITECTURE.md`):**
   - Corrected PRNG reference from `xoshiro256**` to `xorshift128+` matching `engine/qwen38/sampler_x86.inc`.
+
+---
 
 ## v0.8.0 — Warm-URC `DFlash2`, Async Wire-TTFT, Lossless Probabilistic Sampling, SM70 Microarch Kernels & Silicon-Ops QA Gate
 
@@ -44,11 +62,13 @@ symmetric `ABBA` suites bit-exact within `<= 0.20%` noise band).
 - **`FMNMX` `[-65504, 65504]` Residual Tap Guard & `FR-Spec` Qwen3.8 Special-Token Pinning (`k_pr7_tap_f32_to_f16_clamped_sm70`, `engine/qwen38/frspec_special_pin.inc`, `top7_runtime.inc`):**
   - Prevents FP16 `±Inf`/NaN corruption in `DFlash2` residual taps (`regs=40`, Volta `+2` reserve verified) and pins all `33` Qwen3.8 special tokens (`248044..248076`) into the `FR-Spec` supplement (`43/43` bit-exact crossing `<think>`, `</think>`, `<|im_end|>` at `382.45 tok/s`, `tau=6.14`).
 - **7 Audited Volta `SM70` Microarchitecture Kernels & Opt-In Modes (`engine/kernels/kernels_pr7_v100_sm70.asm`, `fast_divmod_x86.inc`, `safetensors_vfp6.asm`, `tools/pr7_v2_codec.py`, `--bench-pr7`):**
-  - **`--kv-fp16q` (`k_pr7_flash_decode_fp16q_q8kv_sm70`):** `HMMA.884` FP16-Q + `V`-byte register prefetch FlashDecode cutting Layer-63 `Q8_0_64` `max_abs_err` **`42.7×`** (`0.125774 -> 0.002944`, eliminating `K9`), matching `--kv-fp16` `128/128` bit-exact, and beating `--kv-q8` on `L=4015` `DFlash2` (`+3.7%`) and `L=16012` prefill (`+1.4%`), while keeping `--kv-q8` (`IDP4A`) default for zero `B=1` long-context regression.
+  - **`--kv-fp16q` (`k_pr7_flash_decode_fp16q_q8kv_sm70`):** `HMMA.884` FP16-Q + `V`-byte register prefetch FlashDecode cutting Layer-63 `Q8_0_64` `max_abs_err` **`42.7×`** (`0.125774 -> 0.002944`, resolving the `K9` `Q8_0_64` `Q`-quantization gap), matching `--kv-fp16` `128/128` bit-exact, and beating `--kv-q8` on `L=4015` `DFlash2` (`+3.7%`) and `L=16012` prefill (`+1.4%`), while keeping `--kv-q8` (`IDP4A`) default for zero `B=1` long-context regression.
   - **`--kv-fp4-nope` (`k_pr7_kv_pack_fp4_nope_sm70` + `k_pr7_flash_decode_q8rope_fp4nope_sm70`):** Asymmetric `Q8-RoPE + FP4-NoPE` KV (`-41.18%` KV VRAM, `640 B/tok/layer`) unlocking native **`512K` (`--max-seq 524288 --embed-host --rope-fp64`)** on `2× V100-16GB` (`75.87 tok/s` live).
   - **`k_pr7_fast_divmod_u32_sm70`**, opt-in `diamond-vfp6-v2` `0x4800` scale-shifted codec (`tools/pr7_v2_codec.py`, `k_pr7_i8g64_v2_unpack_test_sm70`), and live `--bench-pr7` 6-suite Dual-V100 self-test (`6/6` PASS).
 - **Silicon-Ops QA Gate & 29 Pure-NASM/Python CI Tests (`tools/v100_ops_qa_gate.py`, `tests/test_pr7_sampler.py`, `tests/test_pr7_v100_upgrades.py`):**
   - Adds hardware preflight, forced-decode KLD self-consistency, live SSE wire-TTFT/gap probe, and HF release audit tooling plus `29` strict `-W error` zero-`gcc` tests wired into `make test`, `make emu-ci`, and GitHub Actions CI.
+
+---
 
 ## v0.7.2 — Zero-GPU Volta `SM70` Functional SASS Emulator, Ampere `SM80`/`SM86` QMD v3.00 & Linux Sandbox Guard
 
@@ -74,10 +94,12 @@ cross-decoded across all fields against `toolchain/codec.py` with `0` diffs), pr
   - Added `make emu-ci` (running all `53` new tests under `python3 -B -W error` in zero-CUDA GitHub Actions CI) and extended `make test` `PYTHONPATH` to `toolchain:tools` (`121` discovered tests).
   - Documented clean-room architectural provenance (`MisaZhu/ewokos`, `NVIDIA/open-gpu-doc`, `OE4T/linux-nvgpu`) in `NOTICE` and `THIRD_PARTY_LICENSES.md` with zero vendored Apache-2.0 code.
 
-## v0.7.1 — Project Diamond-Loop Adversarial Hardening (Vision Splice, Dynamic `loop_t`, Causal `LoopCD`, Live `K6` Riccati & Zero-Leakage Eval)
+---
+
+## v0.7.1 — Project Diamond-Loop Post-Release Hardening (Vision Splice, Dynamic `loop_t`, Causal `LoopCD`, Live `K6` Riccati & Zero-Leakage Eval)
 
 Hardens Project Diamond-Loop across `231` SM70 kernels (`31` modules, `168,960` instruction slots,
-`2,703,360 B` kernel `.rodata`, `2,983,152 B` stripped static ELF) after full adversarial Dual-V100 audit:
+`2,703,360 B` kernel `.rodata`, `2,983,152 B` stripped static ELF) after full Dual-V100 audit:
 
 ### Fixed
 - **Non-Overlapping Pushbuffers + Full Multimodal Vision Layer-0 Splice in Looped Mode (`engine/qwen38/loop_engine.inc`):** Relocated `CTRL_PB_LOOP_*` out of `0x0480..0x0580` (which collided with Vision `CTRL_PB_VIS_TMP_OFF`, HGCA `CTRL_PB_ONE_OFF`, and Batch `CTRL_PB_PBT_OFF`) to `0x0600..0x0800` and added `CTRL_PB_LOOP_VIS_OFF` + `vis_splice_chunk_both`, fixing `--image --loop-adapter` GPU timeout crashes and enabling live multimodal looped inference + `DFlash2`.
@@ -87,6 +109,8 @@ Hardens Project Diamond-Loop across `231` SM70 kernels (`31` modules, `168,960` 
 - **`--loop-adapter <dir>` Directory Resolution & Raw `.safetensors` `"__metadata__":null` Fix:** Added `SYS_openat(O_DIRECTORY)` + `SYS_getdents64` directory scanning (preferring `*.dloop` then `*.safetensors`), fixed `.pm_st_vo` skipping `"__metadata__":null` (which previously dropped `coda.0.linear_attn.in_proj_a.lora_a` on real upstream `v3.1/ckpt_200.safetensors`), and fixed latent `bl_abs_mask64` 16-byte alignment.
 - **Live `K6` Riccati Contraction Damping (`engine/kernels/kernels_q28_loop_adapter_sm70.asm`, `loop_engine.inc`):** Added `flags & 4` (`m_{p-2}` mode) to `k_loop_echolock_riccati_sm70`, wired `LP_SCR_PREVD_OFF` across `p >= 2` passes, added live Riccati damping parity checks (`1.58f < 1e-5`, `damped=1.0f`) to `--bench-loop`, and mixed `g_loop_chase` into `q38_loop_mix_ns_salt`.
 - **Zero Ground-Truth Leakage & Dual Imports in `tools/diamond_loop/`:** Removed `expected={task.expected!r}` from `ACEGEPARunner._verify_candidate` math retry feedback (plus fixed `res.stderr or res.stdout` typo), fixed dual package/standalone imports in `fp_solve_vfp6.py` & `opsd_gspo_colab.py`, updated stale CI/doc counts, and added regression unit tests.
+
+---
 
 ## v0.7.0 — Project Diamond-Loop: 80-SM/160-SM Cooperative FP16 Looped Inference, `TreeWY` Speculative GDN & Multi-Agent Verifier Stack
 
@@ -107,7 +131,7 @@ and sandboxed multi-agent verification tooling in `tools/diamond_loop/`.
   - Mixes active adapter hash, `T`, `LoopCD` mode/omega, and guard flags into `pfx_set_namespace_salt` and saves/restores extra-pass GDN + KV states cleanly (`T=1` and `T=2` cold==warm bit-exact with zero cross-contamination in `--serve --prefix-cache 4096`).
   - Token-ID-only `<think>`/`</think>` tracker (`gg_tok_think_open` / `gg_tok_think_close`) proven immune to literal quoted `"</think>"` text tokens inside reasoning blocks.
 - **Python Tooling & Unit Tests (`tools/diamond_loop/`, `tests/test_pr5_loop_runtime.py`, `tests/test_diamond_loop.py`):**
-  - Packages `loop_adapter_vfp6.py`, `fp_solve_vfp6.py`, `sass_evo_sm70.py`, `tree_verifier.py` (process-isolated parallel sandbox verifier), `tree_search_verifier.py`, `ace_gepa_runner.py`, and `opsd_gspo_colab.py` (all MIT).
+  - Packages `loop_adapter_vfp6.py`, `fp_solve_vfp6.py`, `sass_evo_sm70.py`, `tree_verifier.py` (process-isolated parallel sandbox verifier), `tree_search_verifier.py` *(later removed post-`v0.8.1`; superseded by `tree_verifier.py`)*, `ace_gepa_runner.py`, and `opsd_gspo_colab.py` (all MIT).
   - Adds `11` new unit tests (`5` pure-NASM x86-64 ABI + CLI tests and `6` Python tooling/PyTorch parity tests), bringing total CI coverage to `66` tests.
 - **`toolchain/isa.py` (`198` total / `168` SM70 forms):** Adds Volta `LDG.E.STRONG.GPU` (`0x0381`, `0x001f4900`), independently verified 1:1 against CUDA `12.9.2` `nvdisasm`.
 
@@ -118,6 +142,8 @@ and sandboxed multi-agent verification tooling in `tools/diamond_loop/`.
   - `T=2 + LoopCD-Hidden (omega=0.5)`: `54.63–54.64 tok/s`; `T=2 + LoopCD-Hidden + DFlash2`: **`101.88–103.86 tok/s` (`tau = 5.04–5.08`, `384/384` bit-exact crossing `</think>`)**.
   - `T=3`: `44.13 tok/s`; `T=2 + EchoLock + Riccati + CHASE`: `54.58 tok/s`.
 - **Idle-GPU Symmetric `ABBA` Text-Only Zero-Regression (`v0.7.0` vs `v0.6.0`):** `7/7` suites across Diamond (`pp512` `+0.50%`, `B=1 tg128` `+0.01%`, `DFlash2` `-0.03%`, `Vision` `+0.01%`) and Unsloth `UD-Q5_K_M.gguf` (`pp512` `+0.08%`, `tg128` `-0.00%`, `DFlash2` `+0.08%`) — **100% bit-exact parity**.
+
+---
 
 ## v0.6.0 — Pure-NASM OpenAI HTTP/SSE Server, `121 GiB` Hybrid Unified Radix Cache, `B=16` Continuous Batching, `HGCA-Exact` & Vision Hardening
 
@@ -157,7 +183,7 @@ hardening fixes.
 
 ---
 
-## v0.5.0 — Native `V100-FP6-Diamond`, Fused HMMA Speed Rocket, 4-Pillar Pure-SASS Vision & `./voltasm` CLI
+## v0.5.0 — Native `V100-FP6-Diamond`, Fused HMMA Prefill & Decode, 4-Pillar Pure-SASS Vision & `./voltasm` CLI
 
 Derived from source commit `f538b60`, expanding the Volta engine from `181` to **`216` SM70 kernels**
 (`29` modules, `160,432` instruction slots, `2,566,912 B` `.rodata`), renaming the release binary
@@ -171,7 +197,7 @@ and `256K` context support.
   - Targets pre-FP8 NVIDIA Tensor Core generations (`SM70` Volta, `SM75` Turing, `SM80`/`SM86` Ampere); validated cross-generation on live `A100-SXM4-40GB` (`SM80`) with **`1.94×` `B=1`** and **`1.59×` `B=8` Tensor Core** speedup vs `cuBLAS FP16`.
 - **Fused `V100-FP6` / `INT8 g=64` Prefill & Decode Kernels** (`engine/kernels/kernels_diamond_fast_sm70.asm`, `9` kernels):
   - Zero-scratch `256×128` 8-warp `HMMA.884.F16.F16` Stream-K GEMMs unpacking Distance-8 non-FTZ `FP6-E2M3` and `INT8 g=64` directly in registers (`0 us` across all 8 DQ stages), `64/64` fused Dual-GEMM SwiGLU prefill & decode, 2-/3-way CTA projection fusion, true double-buffered `X+W` decode GEMVs, and 16-warp `INT8 g=64` decode.
-  - Lifts Dual-V100 `pp512` prefill to **`3,566.18 tok/s`** (`92.4%` of `cuBLAS 12.9.2` FP16 ceiling at `11,812 MiB/GPU`, `-2.87 GiB/GPU` vs unified GGUF) and pure `B=1` decode to **`77.45 tok/s`** (`1.84×` `llama.cpp`).
+  - Lifts Dual-V100 `pp512` prefill to **`3,566.18 tok/s`** (`92.4%` of `cuBLAS 12.9.2` FP16 ceiling at `11,812 MiB/GPU`, `-2.87 GiB/GPU` vs unified GGUF) and pure `B=1` decode to **`77.45 tok/s`** (`1.83×` `llama.cpp`).
 - **Co-Quantized Safetensors `DFlash2` Drafters, `FR-Spec`, `M8-SAM` & `Top7LmsCtrl`** (`engine/qwen38/df2_safetensors.inc`, `engine/qwen38/top7_runtime.inc`, `engine/qwen38/sam_cpu_x86.inc`, `engine/kernels/kernels_top7_sm70.asm`):
   - Auto-detects `V100-FP6` (`dflash2/`), `FP8-E4M3` (`dflash2_fp8/`), and `Q8_0.gguf` drafters; adds nested `FR-Spec 32K+512 / 64K` draft-head pruning (`--frspec`), CPU suffix automaton (`--sam`), and adaptive NLMS + Beta-Binomial controller (`--spec auto`), reaching **`296.94 tok/s`** (`p0`) and **`461.24–489.31 tok/s`** (`p4`, up to **`11.6×`** `llama.cpp`) at `128/128` bit-exact parity.
 - **`256K` (`262,144`) Context Stack & Full Non-Truncating BPE Tokenizer** (`engine/runtime/constants.inc`, `engine/runtime/tokenizer.asm`):
@@ -196,7 +222,7 @@ from `1674b40`), packaged as a standalone zero-CUDA repository.
 
 ### Added
 - **1-QMD Fused 48-Layer Gated DeltaNet Decode Micro-Megakernel** (`engine/kernels/kernels_q23_m6lite_sm70.asm`, enabled by default; disable with `-DQ23_FUSED_GDN=0`):
-  - Collapses `alpha/beta` dot product, `Conv4+SiLU+L2`, `Delta128` recurrence (including `DFlash2` lazy-commit and verify paths), and `RMSNorm * SiLU(z) -> FP16` into a single `96`-CTA × `256`-thread QMD per GDN layer (`736/752` slots `< 12 KiB` L0I$, `64` regs, `11 KiB` SMEM, `+0 MiB` VRAM).
+  - Collapses `alpha/beta` dot product, `Conv4+SiLU+L2`, `Delta128` recurrence (including `DFlash2` lazy-commit and verify paths), and `RMSNorm * SiLU(z) -> FP16` into a single `96`-CTA × `256`-thread QMD per GDN layer (`736/752` slots `< 12 KiB` `L0I$`, `64` regs, `11 KiB` SMEM, `+0 MiB` VRAM).
   - Eliminates `144` QMD launches in `B<=8` decode (`747 -> 603`) and `192` launches in `DFlash2` verify (`937 -> 745`).
   - Lifts pure `B=1` decode to **`75.47 tok/s`** (`1.79×` `llama.cpp`) and lossless `DFlash2` decode to **`291.32–441.14 tok/s`** (`6.9×–10.5×` `llama.cpp`) with `0` differing bits across `156.9 MiB` binary GDN state (`Run1 == Run2`).
 - **Zero-CUDA `--disasm {auto,nvdisasm,builtin}` support** in `toolchain/audit_sass_sm70.py` and `toolchain/check_raw_sm70.py`, allowing all 3 Volta static auditors to run on standard CPU CI runners while failing closed when `--disasm nvdisasm` is explicitly requested without CUDA `12.x` `nvdisasm`.
