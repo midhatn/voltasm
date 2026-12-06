@@ -3534,6 +3534,8 @@ lp_emit_one_layer:
     mov     dword [rdx + 0x180], 40
     mov     dword [rdx + 0x184], 0
     mov     dword [rdx + 0x188], 0
+    mov     dword [rdx + 0x18c], 0
+    mov     qword [rdx + 0x190], 0
     mov     rdi, rax
     mov     esi, PT_GRID_Y_B
     call    add_patch

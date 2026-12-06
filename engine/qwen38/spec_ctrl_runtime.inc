@@ -50,6 +50,7 @@ global q38_sam_init, q38_sam_reset, q38_sam_feed_prompt
 global q38_sam_step_anchor, q38_sam_decide, q38_sam_on_step_done, q38_sam_record_commit
 global df2_supp_build_inv, df2_supp_reset, df2_supp_note_tokens, df2_supp_sync_ctrl
 global g_kv_fp16q, g_kv_fp4_nope, g_kv_fp4_layer_bytes, g_kv_fp4_sub_off, g_bench_pr7
+global g_kv_v_center_path, g_no_kv_v_center, g_kv_v_center_hash
 global g_sampling_active, g_sampler_cfg, g_req_rng, g_presence_bitset
 global g_cli_temp, g_cli_top_p, g_cli_top_k, g_cli_pres_pen, g_cli_seed, g_cli_has_seed
 global g_pfx_last_df2_restored, g_df2_ring_synced, g_df2_last_prob_n_comm
@@ -142,6 +143,7 @@ g_supp_row_r1:      resd DF2_SUPP_CAP
 alignb 8
 g_kv_fp16q:             resd 1
 g_kv_fp4_nope:          resd 1
+g_no_kv_v_center:       resd 1
 g_bench_pr7:            resd 1
 g_sampling_active:      resd 1
 g_pfx_last_df2_restored: resd 1
@@ -156,6 +158,8 @@ alignb 8
 g_cli_seed:             resq 1
 g_kv_fp4_layer_bytes:   resq 1
 g_kv_fp4_sub_off:       resq 6
+g_kv_v_center_path:     resq 1
+g_kv_v_center_hash:     resq 1
 alignb 64
 g_sampler_cfg:          resb 32
 g_req_rng:              resb 16

@@ -186,6 +186,30 @@ class AuditSassSm70BuiltinTests(unittest.TestCase):
                 ok = f"{first}\nIADD3 R10, R2, R3, RZ | wr=0 wait=1 stall=4\nEXIT | wait=1 stall=5"
                 self._audit(ok)
 
+    def test_rejects_adjacent_load_half2_wait(self):
+        bad_cases = [
+            ("LDG->HADD2.F32 st=1", "LDG.E.SYS R4, [R2] | wr=0 stall=1\nHADD2.F32 R8, R4.H0_H0, -RZ.H0_H0 | wait=1 stall=8\nEXIT | stall=5"),
+            ("LDG->HADD2.F32 st=0", "LDG.E.SYS R4, [R2] | wr=3 stall=0\nHADD2.F32 R8, R4.H0_H0, -RZ.H0_H0 | wait=8 stall=8\nEXIT | stall=5"),
+            ("LDS->HADD2.F32 st=1", "LDS R4, [R2] | wr=2 stall=1\nHADD2.F32 R8, R4.H0_H0, -RZ.H0_H0 | wait=4 stall=8\nEXIT | stall=5"),
+            ("LDG->HFMA2 st=1", "LDG.E.SYS R4, [R2] | wr=1 stall=1\nHFMA2 R8, R4, R6, R8 | wait=2 stall=6\nEXIT | stall=5"),
+            ("LDS->HMUL2 st=0", "LDS R4, [R2] | wr=5 stall=0\nHMUL2 R8, R4, R6 | wait=32 stall=6\nEXIT | stall=5"),
+        ]
+        for label, bad in bad_cases:
+            with self.subTest(bad=label):
+                with self.assertRaisesRegex(ValueError, r"adjacent LDG/LDS\(wr<6,stall<2\)->HADD2\.F32/HFMA2/HMUL2 wait hazard"):
+                    self._audit(bad)
+
+        ok_cases = [
+            ("stall=2", "LDG.E.SYS R4, [R2] | wr=0 stall=2\nHADD2.F32 R8, R4.H0_H0, -RZ.H0_H0 | wait=1 stall=8\nEXIT | stall=5"),
+            ("lds stall=2", "LDS R4, [R2] | wr=2 stall=2\nHMUL2 R8, R4, R6 | wait=4 stall=6\nEXIT | stall=5"),
+            ("different wait bit", "LDG.E.SYS R4, [R2] | wr=0 stall=1\nHADD2.F32 R8, R6.H0_H0, -RZ.H0_H0 | wait=2 stall=8\nEXIT | wait=1 stall=5"),
+            ("dist=2 intervening nop", "LDG.E.SYS R4, [R2] | wr=0 stall=1\nNOP | stall=1\nHFMA2 R8, R4, R6, R8 | wait=1 stall=6\nEXIT | stall=5"),
+            ("non-half2 consumer", "LDG.E.SYS R4, [R2] | wr=0 stall=1\nFADD R8, R4, R6 | wait=1 stall=6\nEXIT | stall=5"),
+        ]
+        for label, ok in ok_cases:
+            with self.subTest(ok=label):
+                self._audit(ok)
+
 
 class CheckRawSm70BuiltinTests(unittest.TestCase):
     """Direct negative/positive tests for toolchain/check_raw_sm70.py."""

@@ -1174,6 +1174,8 @@ k_flash_decode_q8_0_64_idp4a_sm70:
 ;      0x180 u32 split_k        (0 -> 32)
 ;      0x184 u32 start_pos_imm
 ;      0x188 u32 B_imm
+;      0x18c u32 _pad
+;      0x190 u64 v_center_va    ([2, 256] f32 per-rank mu; 0 -> uncentered; added ONCE after 1/l, BEFORE gate)
 ; ============================================================================
 align 256
 k_flash_decode_q8_0_64_red_sm70:
@@ -1299,6 +1301,30 @@ k_flash_decode_q8_0_64_red_sm70:
     S_FMUL_R            R29, R29, R33, CTRL_ALU(1)
     S_FMUL_R            R30, R30, R33, CTRL_ALU(1)
     S_FMUL_R            R31, R31, R33, CTRL_ALU(6)
+
+    ; Optional +mu[kh, lane*8..+7] V-centering epilogue (ONCE after 1/l, strictly BEFORE gate!)
+    S_MOV_C0            R10, 0x190, CTRL_ALU(1)             ; v_center_va lo
+    S_MOV_C0            R11, 0x194, CTRL_ALU(6)             ; v_center_va hi
+    S_LOP3_R            R12, R10, R11, LOP3_OR, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_EQ, P0, R12, 0, CTRL_YLD(13)
+    S_BRA               .fdr_no_vcenter, PRED_P0, CTRL_ALU(5)
+
+    S_ISETP_U32_I       CMP_GE, P1, R1, 6, CTRL_ALU(7)      ; kh = (qh >= 6) ? 1 : 0
+    S_MOV_I             R12, 256, CTRL_ALU(6)               ; total 13c pred->SEL
+    S_SEL_I             R12, R12, 0, P1, CTRL_ALU(6)        ; kh * 256
+    S_IMAD_I            R12, R0, 8, R12, CTRL_ALU(6)        ; kh * 256 + lane * 8
+    S_IMAD_WIDE_U32_I   R10, R12, 4, R10, CTRL_ALU(6)       ; &mu[kh, lane*8] (32B aligned)
+    S_LDG_E_128         R16, R10, 0,  CTRL_WR(0, 2)         ; mu[0..3] (bar 0)
+    S_LDG_E_128         R20, R10, 16, CTRL_WR(1, 2)         ; mu[4..7] (bar 1)
+    S_FADD_R            R24, R24, R16, CTRL_WAIT(1, 1)
+    S_FADD_R            R25, R25, R17, CTRL_ALU(1)
+    S_FADD_R            R26, R26, R18, CTRL_ALU(1)
+    S_FADD_R            R27, R27, R19, CTRL_ALU(1)
+    S_FADD_R            R28, R28, R20, CTRL_WAIT(2, 1)
+    S_FADD_R            R29, R29, R21, CTRL_ALU(1)
+    S_FADD_R            R30, R30, R22, CTRL_ALU(1)
+    S_FADD_R            R31, R31, R23, CTRL_ALU(6)
+.fdr_no_vcenter:
 
     ; Optional * sigmoid(gate) iff qg_f32_va != 0!
     S_LOP3_R            R10, R8, R9, LOP3_OR, CTRL_ALU(6)

@@ -240,6 +240,33 @@ Measured on idle Dual Tesla V100 (`0% / 0 MiB` preflight, symmetric `A -> B -> B
   - Vision embedding SHA-256 and `16/16` greedy tokens bit-exact vs `v0.8.1` on both `333`-tensor `V100-FP6-Diamond` (`77.44 tok/s`) and `334`-tensor `UD-Q5_K_M` + `mmproj-F16.gguf` (`50.86` vs `50.80 tok/s`).
   - Idle-GPU symmetric `ABBA` (`64` greedy tokens, `--raw`): `UD-Q5_K_M` `B=1` `50.94` vs `50.92 tok/s` (`+0.02%`), Diamond `B=1` `77.50` vs `77.42 tok/s` (`+0.10%`), Diamond `DFlash2` (`tau=2.74`) `173.37` vs `173.41 tok/s` (`-0.03%`) — all **`64/64` BIT-EXACT**.
 
+### 5.9 Live Verification — `--kv-fp4-nope` Per-Channel `V`-Mean Centering & GV100 Guards
+
+Measured on idle Dual Tesla V100-SXM2-16GB (`0% / 0 MiB` preflight, zero competing compute processes) with multi-domain calibrated `kv_v_center.safetensors` (`65,936 B` file, `65,536 B` `F32 [16, 4, 256]` payload = `32 KiB/GPU` VRAM):
+
+- **Offline held-out FP4-E2M1 `g=32` quantization SQNR (`2,197` disjoint multi-domain tokens, `16/16` full-attention layers improved, `0` regressions):**
+  - Pooled: `19.613 -> 23.131 dB` (**`+3.518 dB`**, **`-55.51%` MSE**)
+  - `FA14 (L59)` (`35.88%` fixed-mean energy, `R^2 = 35.27%`): **`+2.310 dB`** (**`-41.24%` MSE**)
+  - `FA15 (L63)` (`79.92%` fixed-mean energy, `R^2 = 79.49%`, `cos = 0.9973`): **`+6.996 dB`** (**`-80.03%` MSE = `5.0×` lower MSE**)
+- **Live Dual-V100 end-to-end `--kv-fp4-nope` quality A/B vs default `Q8_0_64` KV (`--serve`, `T=0.0`, `max_tokens=128`):**
+  - `5` disjoint held-out multi-domain prompts (`science` `861` tok, `math` `1,106` tok, `prose` `593` tok, `code_rust` `1,334` tok, `long_multi` `2,439` tok w/ needle `KVC-73914-DELTA`):
+    - Mean first-divergence step vs `Q8_0_64`: **`69.60 -> 90.00`** (`+20.40` tok; `prose`: `24 -> 126` tok, `math` & `long_multi`: `100%` exact `130/130` incl. wrapper tokens, needle recalled in both).
+    - Mean position-wise greedy agreement vs `Q8_0_64`: **`54.46% -> 69.84%`** (`+15.38 pp`; `prose`: `20.0% -> 97.7%`).
+  - `40` teacher-forced next-token top-1 prefix cuts (`20%..90%` across all `5` documents, up to `~2,200` tokens): **`38/40 (95.0%) -> 40/40 (100.0%, +5.0 pp, +2 wins / 0 losses)`**.
+- **Live `--kv-fp4-nope` throughput, `DFlash2` `B=1..8` parity & `512K` boot check:**
+  - Decode `tok/s` symmetric `ABBA` (`127` tok): uncentered `75.955 tok/s` (`75.96`, `75.95`) vs centered **`75.890 tok/s`** (`75.87`, `75.91`, **`-0.09%`** — noise floor).
+  - Auto-detect (`<model_dir>/kv_v_center.safetensors`) == explicit `--kv-v-center` == `--dflash2` (`262.51 tok/s`, `tau = 4.50`): **`64/64` BIT-EXACT**; `--no-kv-v-center` == uncentered: **`64/64` BIT-EXACT**; missing/NaN sidecars fail closed (`rc = 1`).
+  - `512K` smoke (`--max-seq 524288 --kv-fp4-nope --kv-v-center --embed-host --rope-fp64`): `rc = 0`, `76.31 tok/s`, coherent output.
+- **Idle-GPU symmetric `ABBA` zero-regression vs `83db43f` (`64` greedy tokens; Vision `128×128` P6 PPM `32` tokens):**
+
+| Suite | `83db43f` | PR #15 | Delta | Token Parity |
+|---|---:|---:|---:|---|
+| Unsloth `UD-Q5_K_M` (`--decode-compact`, `B=1`) | `75.27 tok/s` | **`75.31 tok/s`** | `+0.05%` | **`64/64` BIT-EXACT** |
+| `V100-FP6-Diamond` (`B=1`, `Q8_0_64`) | `77.51 tok/s` | **`77.49 tok/s`** | `-0.03%` | **`64/64` BIT-EXACT** |
+| `V100-FP6-Diamond` (`DFlash2`, `--frspec 64k`, `tau=3.94`) | `247.88 tok/s` | **`247.77 tok/s`** | `-0.05%` | **`64/64` BIT-EXACT** |
+| Unified Diamond Vision (`333` tensors, `154.85 ms` ViT) | `77.40 tok/s` | **`77.40 tok/s`** | `+0.00%` | **`32/32` BIT-EXACT** |
+| `UD-Q5_K_M` + `mmproj-F16.gguf` Vision (`334` tensors, `154.86 ms` ViT) | `50.87 tok/s` | **`50.79 tok/s`** | `-0.16%` | **`32/32` BIT-EXACT** |
+
 ---
 
 ## 6. Cross-Generation Proof — `A100-SXM4-40GB` (`SM80`) Real-Weight Cold-L2 Benchmarks

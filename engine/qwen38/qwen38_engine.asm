@@ -22,7 +22,7 @@ default rel
 %include "async_ce_nvrm.inc"
 
 extern gpu_init, gpu_init_peer, gpu_set_active, gpu_alloc
-extern gpu_submit_compute, gpu_wait_u64, gpu_fill_qmd_base, gpu_dma_copy
+extern gpu_submit_compute, gpu_wait_u64, gpu_fill_qmd_base, gpu_dma_copy, g_gpu_poisoned
 extern sys_write_str, sys_print_u64, sys_print_hex64, sys_clock_ns, sys_mmap_anon, sys_openat_wr, sys_write_all, sys_close
 extern log_f64, exp_f64
 extern df2_enabled, df2_mask_tok, df2_mode, df2_fp8_scale_is_f16, df2_upload_weights
@@ -32,7 +32,7 @@ extern df2_gpu_fc_sc, df2_gpu_5l_kv_sc, df2_gpu_sel_hid_sc, df2_gpu_layers_sc
 
 extern q38_upload_weights
 extern q38_gpu_layers, q38_gpu_embd, q38_gpu_out_norm, q38_gpu_lmhead
-extern st_vfp6_upload_tp2, st_gpu_embd, st_gpu_out_norm, st_gpu_lmhead, st_gpu_perm_lut, st_gpu_layers, st_perm_host_ptr
+extern st_vfp6_upload_tp2, st_gpu_embd, st_gpu_out_norm, st_gpu_lmhead, st_gpu_perm_lut, st_gpu_layers, st_perm_host_ptr, st_parse_kv_v_center_file
 extern k_dq_vfp6_f16_sm70
 
 extern k_dq_i8g64_f16_sm70
@@ -595,6 +595,7 @@ g_pf_lmh_qmd:   resq 2
 g_b8_lmh_qmd:   resq 2
 g_spec_lmh_qmd: resq 2
 g_kv_fp4_va:    resq 2
+g_kv_v_center_va: resq 2                ; separate from g_dev (preserves G_STRIDE = 256!)
 g_t20_first_qmd: resq 1
 g_t20_remap_qmd: resq 1
 g_t20_last_qmd:  resq 1
@@ -3380,6 +3381,9 @@ q38_engine_init:
     mov     qword [rel g_spec_lmh_qmd + 8], 0
     mov     qword [rel g_kv_fp4_va], 0
     mov     qword [rel g_kv_fp4_va + 8], 0
+    mov     qword [rel g_kv_v_center_va], 0
+    mov     qword [rel g_kv_v_center_va + 8], 0
+    mov     qword [rel g_kv_v_center_hash], 0
     mov     qword [rel g_t20_first_qmd], 0
     mov     qword [rel g_t20_remap_qmd], 0
     mov     qword [rel g_t20_last_qmd], 0
@@ -3741,6 +3745,11 @@ q38_engine_init:
     inc     r13d
     cmp     r13d, 2
     jl      .alloc_lp
+
+    ; 3b. Optional FP4-NoPE per-channel V-mean centering sidecar (32 KiB/GPU VRAM, 0 when off/absent)
+    call    q38_kv_v_center_init
+    test    rax, rax
+    js      .init_fail
 
     ; 4. Upload TP=2 weights: Diamond safetensors (.vfp6 / .i8g64) OR GGUF (zero regression!)
     cmp     qword [rel g_vfp6_dir], 0
@@ -6252,6 +6261,8 @@ q38_engine_init:
     mov     dword [rdx + 0x180], 40             ; split_k = 40
     mov     dword [rdx + 0x184], 0
     mov     dword [rdx + 0x188], 0
+    mov     dword [rdx + 0x18c], 0
+    mov     qword [rdx + 0x190], 0
     mov     rdi, rax
     mov     esi, PT_GRID_Y_B
     call    add_patch
@@ -6307,6 +6318,8 @@ q38_engine_init:
     mov     [rdx + 0x1b8], r8
     add     r8, [rel g_rope_sin_off]
     mov     [rdx + 0x1c0], r8
+    call    get_kv_v_center_layer_va
+    mov     [rdx + 0x1c8], r8
     mov     rdi, rax
     mov     esi, PT_GRID_Y_B
     call    add_patch
@@ -6340,6 +6353,9 @@ q38_engine_init:
     mov     dword [rdx + 0x180], 32
     mov     dword [rdx + 0x184], 0
     mov     dword [rdx + 0x188], 0
+    mov     dword [rdx + 0x18c], 0
+    call    get_kv_v_center_layer_va
+    mov     [rdx + 0x190], r8
     mov     rdi, rax
     mov     esi, PT_GRID_Y_B
     call    add_patch
@@ -8322,6 +8338,190 @@ fill_kv_fp4_ptrs:
     mov     [rdx + rsi + 40], r10               ; kv_v_sc_va
     ret
 
+; Helper: get_kv_v_center_layer_va(rbp=att_layer_idx, r13d=rank) -> r8 = layer VA or 0
+; Preserves rax, rdx, rcx, rsi, rdi, rbp, r12, r13.
+get_kv_v_center_layer_va:
+    lea     r9, [rel g_kv_v_center_va]
+    mov     r8, [r9 + r13*8]
+    test    r8, r8
+    jz      .gvcl_done
+    mov     r9, rbp
+    shl     r9, 11                              ; fa * (2 kv_h * 256 dims * 4 B) = fa * 2048 B
+    add     r8, r9
+.gvcl_done:
+    ret
+
+; Load optional kv_v_center.safetensors (F32 [16, 4, 256] = 64 KiB) when --kv-fp4-nope is enabled
+; and --no-kv-v-center is NOT set. Explicit --kv-v-center fails closed on missing/invalid files;
+; auto-detect (<model_dir>/kv_v_center.safetensors) skips silently on ENOENT, fails closed if corrupt.
+; Returns 0 on OK/skipped, -1 on error (including gpu_dma_copy failure or g_gpu_poisoned).
+q38_kv_v_center_init:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    ; [rsp+0..143]=stat_buf[144], [rsp+144..655]=path_buf[512]
+    sub     rsp, 664
+
+    cmp     dword [rel g_kv_fp4_nope], 0
+    je      .kvci_ok
+    cmp     dword [rel g_no_kv_v_center], 0
+    jne     .kvci_ok
+
+    mov     r12, [rel g_kv_v_center_path]
+    mov     ebp, 1                              ; explicit = 1
+    test    r12, r12
+    jnz     .kvci_load
+
+    ; Auto-detect <g_vfp6_dir>/kv_v_center.safetensors iff g_vfp6_dir is a directory
+    mov     rsi, [rel g_vfp6_dir]
+    test    rsi, rsi
+    jz      .kvci_ok
+    mov     eax, 4                              ; SYS_stat
+    mov     rdi, rsi
+    mov     rsi, rsp
+    syscall
+    test    rax, rax
+    js      .kvci_ok
+    mov     eax, [rsp + 24]                     ; st_mode
+    and     eax, 0xF000
+    cmp     eax, 0x4000                         ; S_IFDIR
+    jne     .kvci_ok
+
+    ; Build path = g_vfp6_dir + "/kv_v_center.safetensors" (len 24 + NUL) in path_buf[512]
+    mov     rsi, [rel g_vfp6_dir]
+    lea     rdi, [rsp + 144]
+    xor     ecx, ecx
+.kvci_cpd:
+    mov     al, [rsi + rcx]
+    test    al, al
+    jz      .kvci_cpd_dn
+    cmp     ecx, (512 - 26)
+    jae     .kvci_err_nopath
+    mov     [rdi + rcx], al
+    inc     ecx
+    jmp     .kvci_cpd
+.kvci_cpd_dn:
+    test    ecx, ecx
+    jz      .kvci_ok
+    cmp     byte [rdi + rcx - 1], '/'
+    jne     .kvci_add_sfx
+    dec     ecx
+.kvci_add_sfx:
+    lea     rsi, [rel s_kv_vc_sfx]
+    xor     edx, edx
+.kvci_cps:
+    mov     al, [rsi + rdx]
+    mov     [rdi + rcx], al
+    inc     ecx
+    inc     edx
+    test    al, al
+    jnz     .kvci_cps
+    lea     r12, [rsp + 144]
+    xor     ebp, ebp                            ; explicit = 0
+
+.kvci_load:
+    mov     rdi, r12
+    mov     rsi, [rel g_zero_stage]             ; out_r0 (32 KiB)
+    lea     rdx, [rsi + 0x8000]                 ; out_r1 (32 KiB)
+    lea     rcx, [rel g_kv_v_center_hash]
+    call    st_parse_kv_v_center_file
+    test    rax, rax
+    jns     .kvci_upload
+    cmp     rax, -2                             ; -ENOENT
+    jne     .kvci_err_msg
+    test    ebp, ebp
+    jnz     .kvci_err_msg
+    mov     qword [rel g_kv_v_center_hash], 0
+    jmp     .kvci_ok
+
+.kvci_upload:
+    sfence
+    xor     ebx, ebx                            ; rank = 0, 1
+.kvci_rk:
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .kvci_dma_err
+    mov     edi, ebx
+    call    gpu_set_active
+    mov     rdi, 0x8000                         ; 32 KiB = 16 * 2 * 256 * 4 B
+    xor     esi, esi
+    call    gpu_alloc
+    test    rax, rax
+    jz      .kvci_dma_err
+    mov     r13, rax
+    lea     rcx, [rel g_kv_v_center_va]
+    mov     [rcx + rbx*8], r13
+    mov     rdi, r13
+    mov     rsi, [rel g_zero_stage]
+    mov     rax, rbx
+    shl     rax, 15                             ; rank * 0x8000
+    add     rsi, rax
+    mov     edx, 0x8000
+    call    gpu_dma_copy
+    test    rax, rax
+    js      .kvci_dma_err
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .kvci_dma_err
+    inc     ebx
+    cmp     ebx, 2
+    jl      .kvci_rk
+
+    ; Scrub 64 KiB staging area in g_zero_stage back to zero
+    cld
+    mov     rdi, [rel g_zero_stage]
+    xor     eax, eax
+    mov     ecx, 8192                           ; 8192 * 8 = 65536 B
+    rep     stosq
+    sfence
+
+    lea     rdi, [rel m_kv_vc_ok1]
+    call    sys_write_str
+    mov     rdi, r12
+    call    sys_write_str
+    lea     rdi, [rel m_kv_vc_ok2]
+    call    sys_write_str
+.kvci_ok:
+    xor     eax, eax
+    jmp     .kvci_ret
+
+.kvci_dma_err:
+    mov     qword [rel g_kv_v_center_va], 0
+    mov     qword [rel g_kv_v_center_va + 8], 0
+    mov     qword [rel g_kv_v_center_hash], 0
+    cld
+    mov     rdi, [rel g_zero_stage]
+    xor     eax, eax
+    mov     ecx, 8192
+    rep     stosq
+    sfence
+    lea     rdi, [rel m_kv_vc_dma_err]
+    call    sys_write_str
+    mov     rax, -1
+    jmp     .kvci_ret
+
+.kvci_err_msg:
+    mov     qword [rel g_kv_v_center_hash], 0
+    lea     rdi, [rel m_kv_vc_err1]
+    call    sys_write_str
+    mov     rdi, r12
+    call    sys_write_str
+    lea     rdi, [rel m_kv_vc_err2]
+    call    sys_write_str
+    mov     rax, -1
+    jmp     .kvci_ret
+
+.kvci_err_nopath:
+    lea     rdi, [rel m_kv_vc_perr]
+    call    sys_write_str
+    mov     rax, -1
+.kvci_ret:
+    add     rsp, 664
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
 ; Build static 1- or 2-QMD Target Top-20 Merge graph on GPU 0 (CTRL_PB_T20_OFF)
 ; Uses next 1..2 free slots in G_QMD_VA[0] without touching G_FIRST_QMD/G_LAST_QMD!
 q38_build_t20_graph:
@@ -9175,6 +9375,7 @@ q38_run_bench_pr7:
     mov     qword [rax + 0x1b0], 0
     mov     qword [rax + 0x1b8], 0
     mov     qword [rax + 0x1c0], 0
+    mov     qword [rax + 0x1c8], 0
     call    _pr7_exec_qmd
     test    rax, rax
     js      .bpr7_fail
@@ -9278,6 +9479,13 @@ m_bpr7_t5_p:    db "  [PASS] 5/6 k_pr7_flash_decode_fp16q_q8kv_sm70 (FP16-Q HMMA
 m_bpr7_t5_f:    db "  [FAIL] 5/6 k_pr7_flash_decode_fp16q_q8kv_sm70", 10, 0
 m_bpr7_t6_p:    db "  [PASS] 6/6 k_pr7_kv_pack_fp4_nope_sm70 + k_pr7_flash_decode_q8rope_fp4nope_sm70 exact", 10, 0
 m_bpr7_t6_f:    db "  [FAIL] 6/6 k_pr7_kv_pack_fp4_nope_sm70 + k_pr7_flash_decode_q8rope_fp4nope_sm70", 10, 0
+s_kv_vc_sfx:    db "/kv_v_center.safetensors", 0
+m_kv_vc_ok1:    db "[KV-FP4] V-centering active (16x4x256 F32, 32 KiB/GPU): ", 0
+m_kv_vc_ok2:    db 10, 0
+m_kv_vc_err1:   db "[ERR] invalid or missing kv_v_center safetensors: ", 0
+m_kv_vc_err2:   db " (expected single F32 [16,4,256] tensor 'kv_v_center', 65536 B finite payload)", 10, 0
+m_kv_vc_dma_err: db "[ERR] failed to allocate/DMA kv_v_center VRAM slab (or GPU poisoned)", 10, 0
+m_kv_vc_perr:   db "[ERR] model directory path too long for kv_v_center.safetensors auto-detect", 10, 0
 m_bpr7_all_ok:  db "[V100-BENCH] ALL 6/6 LIVE SILICON TESTS PASSED (7/7 SM70 ext kernels verified!)", 10, 0
 m_bpr7_all_f:   db "[V100-BENCH] ONE OR MORE LIVE SILICON TESTS FAILED!", 10, 0
 section .text

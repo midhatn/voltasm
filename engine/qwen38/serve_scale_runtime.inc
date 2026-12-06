@@ -1062,6 +1062,7 @@ q38_pfx_lookup_and_restore:
     push    rsi
     mov     rdi, rdx
     call    q38_loop_mix_ns_salt
+    xor     rax, [rel g_kv_v_center_hash]
     mov     rsi, rax
     lea     rdi, [rel g_pfx_ctx]
     call    pfx_set_namespace_salt
@@ -1608,6 +1609,7 @@ _q38_pfx_save_ckpt_impl:
     push    r8
     mov     rdi, rdx
     call    q38_loop_mix_ns_salt
+    xor     rax, [rel g_kv_v_center_hash]
     mov     rsi, rax
     lea     rdi, [rel g_pfx_ctx]
     call    pfx_set_namespace_salt
@@ -3429,6 +3431,8 @@ pbt_build_graph:
     mov     dword [rdx + 0x180], 40
     mov     dword [rdx + 0x184], 0
     mov     dword [rdx + 0x188], 0
+    mov     dword [rdx + 0x18c], 0
+    mov     qword [rdx + 0x190], 0
 
     pop     r11
     pop     rax                             ; sub_k

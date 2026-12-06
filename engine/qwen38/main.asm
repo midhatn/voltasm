@@ -28,6 +28,7 @@ extern g_vfp6_dir, g_tok_gguf_path, g_prompt_ids_str
 %define SCFG_FLAGS              24
 extern g_kv_q8, g_kv_fp16_force, g_max_seq, g_rope_fp64, g_kv_fp16_valid_end
 extern g_kv_fp16q, g_kv_fp4_nope, g_bench_pr7, q38_run_bench_pr7
+extern g_kv_v_center_path, g_no_kv_v_center, g_kv_v_center_hash
 extern g_sampling_active, g_sampler_cfg, g_req_rng, g_presence_bitset
 extern g_cli_temp, g_cli_top_p, g_cli_top_k, g_cli_pres_pen, g_cli_seed, g_cli_has_seed
 extern g_df2_last_prob_n_comm, pr7_rng_seed, pr7_presence_reset, pr7_presence_mark
@@ -64,7 +65,7 @@ extern q38_dump_gdn_state
 %endif
 
 section .rodata
-m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--prefix-cache [MiB]] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--kv-q8|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--max-seq N] [--rope-fp64] [--embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-hgca] [--bench-v100]", 10, 0
+m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--prefix-cache [MiB]] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--kv-q8|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--max-seq N] [--rope-fp64] [--embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-hgca] [--bench-v100]", 10, 0
 m_fl_help:  db "--help", 0
 m_fl_h:     db "-h", 0
 m_def_p:    db "The capital of France is", 0
@@ -130,6 +131,8 @@ m_fl_ppen:  db "--presence-penalty", 0
 m_fl_seed:  db "--seed", 0
 m_fl_kv16q: db "--kv-fp16q", 0
 m_fl_kvfp4: db "--kv-fp4-nope", 0
+m_fl_kvvc:  db "--kv-v-center", 0
+m_fl_nokvvc: db "--no-kv-v-center", 0
 m_fl_bv100: db "--bench-v100", 0
 m_fl_bpr7:  db "--bench-pr7", 0
 align 4
@@ -260,6 +263,9 @@ _start:
     mov     dword [rel g_kv_fp16_force], 0
     mov     dword [rel g_kv_fp16q], 0
     mov     dword [rel g_kv_fp4_nope], 0
+    mov     dword [rel g_no_kv_v_center], 0
+    mov     qword [rel g_kv_v_center_path], 0
+    mov     qword [rel g_kv_v_center_hash], 0
     mov     dword [rel g_bench_pr7], 0
     mov     dword [rel g_sampling_active], 0
     mov     dword [rel g_cli_temp], 0
@@ -1190,9 +1196,31 @@ _start:
     lea     rsi, [rel m_fl_kvfp4]
     call    str_eq
     test    rax, rax
-    jz      .chk_pr7_bench
+    jz      .chk_kv_v_center
     mov     dword [rel g_kv_fp4_nope], 1
     mov     dword [rel g_kv_q8], 0
+    jmp     .arg_next
+.chk_kv_v_center:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_kvvc]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_no_kv_v_center
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rax, [r13 + rbx*8]
+    mov     [rel g_kv_v_center_path], rax
+    mov     dword [rel g_no_kv_v_center], 0
+    jmp     .arg_next
+.chk_no_kv_v_center:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_nokvvc]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_pr7_bench
+    mov     dword [rel g_no_kv_v_center], 1
+    mov     qword [rel g_kv_v_center_path], 0
     jmp     .arg_next
 .chk_pr7_bench:
     mov     rdi, r14

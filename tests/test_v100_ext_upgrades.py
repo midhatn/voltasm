@@ -271,7 +271,7 @@ class TestPr7Sm70KernelsAndAudit(unittest.TestCase):
             check=False,
         )
         self.assertEqual(r2.returncode, 0, f"audit_sass_sm70 failed:\n{r2.stdout}\n{r2.stderr}")
-        self.assertIn("7 kernels, 1968 SM70 slots, 31488 bytes, 0 illegal opcodes, 0 stall/yield errors, 0 XU barrier reuses", r2.stdout)
+        self.assertIn("7 kernels, 1984 SM70 slots, 31744 bytes, 0 illegal opcodes, 0 stall/yield errors, 0 XU barrier reuses", r2.stdout)
 
         r3 = subprocess.run(
             [sys.executable, "-B", str(tc / "check_raw_sm70.py"), "--disasm", "builtin", str(self.obj_path)],

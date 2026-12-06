@@ -167,6 +167,7 @@ global st_tensors
 global st_perm_host_ptr
 global st_frspec_pre_sharded
 global g_vfp6_i8g64_v2
+global st_parse_kv_v_center_file
 
 section .rodata
 s_idx_file:     db "/model.safetensors.index.json", 0
@@ -180,6 +181,7 @@ s_vfp6_v2:      db "diamond-vfp6-v2", 0
 s_k_dtype:      db "dtype", 0
 s_k_shape:      db "shape", 0
 s_k_offsets:    db "data_offsets", 0
+s_k_vcenter:    db "kv_v_center", 0
 
 s_dt_f32:       db "F32", 0
 s_dt_f16:       db "F16", 0
@@ -4490,6 +4492,448 @@ _st_pack_2d_rd32:
 
 .p2d_ret:
     add     rsp, 136
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ============================================================================
+; st_parse_kv_v_center_file(path [rdi], out_r0 [rsi], out_r1 [rdx], out_hash [rcx])
+;   Strictly validates an optional kv_v_center.safetensors sidecar:
+;     - Regular file, 65546 <= size <= 16 MiB
+;     - Bounded JSON header (2 <= hdr_len <= 1 MiB), trailing whitespace only
+;     - Single required tensor key "kv_v_center" (plus optional "__metadata__")
+;     - Exact dtype == "F32", shape == [16, 4, 256], data_offsets == [0, 65536]
+;     - Exact payload size == 65,536 B, all 16,384 float32 values finite (no NaN/Inf)
+;   On success: writes 32 KiB (kv_h [0,1]) to out_r0, 32 KiB (kv_h [2,3]) to out_r1,
+;   writes non-zero 64-bit FNV-1a payload hash to *out_hash (if non-NULL), returns 0.
+;   Returns -2 on ENOENT (missing file), -1 on any validation/IO error (atomic: no partial writes).
+; ============================================================================
+_kvc_u64:
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .ku_err
+    movzx   ecx, byte [rbx]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .ku_err
+    xor     eax, eax
+.ku_lp:
+    cmp     rbx, r15
+    jae     .ku_ok
+    movzx   ecx, byte [rbx]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .ku_ok
+    cmp     rax, 1048576
+    ja      .ku_err
+    imul    rax, rax, 10
+    add     rax, rcx
+    inc     rbx
+    jmp     .ku_lp
+.ku_ok:
+    cmp     rax, 1048576
+    ja      .ku_err
+    xor     edx, edx
+    ret
+.ku_err:
+    mov     rdx, -1
+    ret
+
+st_parse_kv_v_center_file:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    ; [rsp+0]=out_r0, [rsp+8]=out_r1, [rsp+16]=out_hash, [rsp+24]=base, [rsp+32]=file_sz,
+    ; [rsp+40]=data_ptr, [rsp+48]=fd, [rsp+52]=found, [rsp+56]=fmask,
+    ; [rsp+64]=key_buf[64], [rsp+128]=val_buf[32], [rsp+160]=stat_buf[144]
+    sub     rsp, 312
+
+    mov     [rsp + 0], rsi
+    mov     [rsp + 8], rdx
+    mov     [rsp + 16], rcx
+    mov     dword [rsp + 48], -1
+    mov     qword [rsp + 24], 0
+    mov     dword [rsp + 52], 0
+    mov     dword [rsp + 56], 0
+
+    test    rdi, rdi
+    jz      .kvc_err
+    cmp     byte [rdi], 0
+    je      .kvc_err
+    test    rsi, rsi
+    jz      .kvc_err
+    test    rdx, rdx
+    jz      .kvc_err
+
+    call    _st_open_ro
+    cmp     rax, -2                     ; -ENOENT
+    je      .kvc_enoent
+    test    rax, rax
+    js      .kvc_err
+    mov     [rsp + 48], eax
+
+    mov     edi, eax
+    lea     rsi, [rsp + 160]
+    mov     eax, ST_SYS_fstat
+    syscall
+    test    rax, rax
+    js      .kvc_close_err
+
+    mov     eax, [rsp + 160 + 24]       ; st_mode
+    and     eax, 0xF000
+    cmp     eax, 0x8000                 ; S_IFREG
+    jne     .kvc_close_err
+
+    mov     rsi, [rsp + 160 + ST_STAT_ST_SIZE]
+    cmp     rsi, (8 + 2 + 65536)
+    jb      .kvc_close_err
+    cmp     rsi, 0x1000000              ; 16 MiB cap
+    ja      .kvc_close_err
+    mov     [rsp + 32], rsi
+
+    xor     edi, edi
+    mov     edx, ST_PROT_READ
+    mov     r10d, ST_MAP_PRIVATE
+    mov     r8d, [rsp + 48]
+    xor     r9d, r9d
+    mov     eax, ST_SYS_mmap
+    syscall
+    cmp     rax, -4095
+    jae     .kvc_close_err
+    mov     [rsp + 24], rax
+
+    ; Validate 8-byte LE header length and exact 65,536 B payload
+    mov     rcx, [rax]
+    cmp     rcx, 2
+    jb      .kvc_unmap_err
+    cmp     rcx, 0x100000               ; 1 MiB header cap
+    ja      .kvc_unmap_err
+    mov     rdx, [rsp + 32]
+    sub     rdx, 8
+    cmp     rcx, rdx
+    ja      .kvc_unmap_err
+    sub     rdx, rcx
+    cmp     rdx, 65536
+    jne     .kvc_unmap_err
+
+    lea     rbx, [rax + 8]              ; JSON header start
+    lea     r15, [rbx + rcx]            ; JSON header end == data_ptr
+    mov     [rsp + 40], r15
+
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .kvc_unmap_err
+    cmp     byte [rbx], '{'
+    jne     .kvc_unmap_err
+    inc     rbx
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .kvc_unmap_err
+    cmp     byte [rbx], '}'
+    je      .kvc_unmap_err              ; empty header has no "kv_v_center"
+
+.kvc_top_lp:
+    lea     rdi, [rsp + 64]
+    mov     esi, 64
+    call    _json_str
+    test    rax, rax
+    js      .kvc_unmap_err
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .kvc_unmap_err
+    cmp     byte [rbx], ':'
+    jne     .kvc_unmap_err
+    inc     rbx
+
+    lea     rdi, [rsp + 64]
+    lea     rsi, [rel s_metadata]
+    call    _st_streq
+    test    eax, eax
+    jz      .kvc_chk_tkey
+    call    _json_skip_val
+    test    rax, rax
+    js      .kvc_unmap_err
+    jmp     .kvc_top_sep
+
+.kvc_chk_tkey:
+    lea     rdi, [rsp + 64]
+    lea     rsi, [rel s_k_vcenter]
+    call    _st_streq
+    test    eax, eax
+    jz      .kvc_unmap_err              ; reject unexpected extra/wrong tensor key
+    cmp     dword [rsp + 52], 0
+    jne     .kvc_unmap_err              ; reject duplicate "kv_v_center"
+    mov     dword [rsp + 52], 1
+
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .kvc_unmap_err
+    cmp     byte [rbx], '{'
+    jne     .kvc_unmap_err
+    inc     rbx
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .kvc_unmap_err
+    cmp     byte [rbx], '}'
+    je      .kvc_unmap_err
+
+.kvc_fld_lp:
+    lea     rdi, [rsp + 128]
+    mov     esi, 32
+    call    _json_str
+    test    rax, rax
+    js      .kvc_unmap_err
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .kvc_unmap_err
+    cmp     byte [rbx], ':'
+    jne     .kvc_unmap_err
+    inc     rbx
+
+    ; "dtype": "F32"
+    lea     rdi, [rsp + 128]
+    lea     rsi, [rel s_k_dtype]
+    call    _st_streq
+    test    eax, eax
+    jz      .kvc_fld_shape
+    test    dword [rsp + 56], 1
+    jnz     .kvc_unmap_err
+    lea     rdi, [rsp + 128]
+    mov     esi, 32
+    call    _json_str
+    test    rax, rax
+    js      .kvc_unmap_err
+    lea     rdi, [rsp + 128]
+    lea     rsi, [rel s_dt_f32]
+    call    _st_streq
+    test    eax, eax
+    jz      .kvc_unmap_err
+    or      dword [rsp + 56], 1
+    jmp     .kvc_fld_sep
+
+.kvc_fld_shape:
+    ; "shape": [16, 4, 256]
+    lea     rdi, [rsp + 128]
+    lea     rsi, [rel s_k_shape]
+    call    _st_streq
+    test    eax, eax
+    jz      .kvc_fld_offs
+    test    dword [rsp + 56], 2
+    jnz     .kvc_unmap_err
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .kvc_unmap_err
+    cmp     byte [rbx], '['
+    jne     .kvc_unmap_err
+    inc     rbx
+    call    _kvc_u64
+    test    rdx, rdx
+    js      .kvc_unmap_err
+    cmp     rax, 16
+    jne     .kvc_unmap_err
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .kvc_unmap_err
+    cmp     byte [rbx], ','
+    jne     .kvc_unmap_err
+    inc     rbx
+    call    _kvc_u64
+    test    rdx, rdx
+    js      .kvc_unmap_err
+    cmp     rax, 4
+    jne     .kvc_unmap_err
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .kvc_unmap_err
+    cmp     byte [rbx], ','
+    jne     .kvc_unmap_err
+    inc     rbx
+    call    _kvc_u64
+    test    rdx, rdx
+    js      .kvc_unmap_err
+    cmp     rax, 256
+    jne     .kvc_unmap_err
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .kvc_unmap_err
+    cmp     byte [rbx], ']'
+    jne     .kvc_unmap_err
+    inc     rbx
+    or      dword [rsp + 56], 2
+    jmp     .kvc_fld_sep
+
+.kvc_fld_offs:
+    ; "data_offsets": [0, 65536]
+    lea     rdi, [rsp + 128]
+    lea     rsi, [rel s_k_offsets]
+    call    _st_streq
+    test    eax, eax
+    jz      .kvc_fld_skip
+    test    dword [rsp + 56], 4
+    jnz     .kvc_unmap_err
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .kvc_unmap_err
+    cmp     byte [rbx], '['
+    jne     .kvc_unmap_err
+    inc     rbx
+    call    _kvc_u64
+    test    rdx, rdx
+    js      .kvc_unmap_err
+    test    rax, rax
+    jnz     .kvc_unmap_err
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .kvc_unmap_err
+    cmp     byte [rbx], ','
+    jne     .kvc_unmap_err
+    inc     rbx
+    call    _kvc_u64
+    test    rdx, rdx
+    js      .kvc_unmap_err
+    cmp     rax, 65536
+    jne     .kvc_unmap_err
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .kvc_unmap_err
+    cmp     byte [rbx], ']'
+    jne     .kvc_unmap_err
+    inc     rbx
+    or      dword [rsp + 56], 4
+    jmp     .kvc_fld_sep
+
+.kvc_fld_skip:
+    call    _json_skip_val
+    test    rax, rax
+    js      .kvc_unmap_err
+
+.kvc_fld_sep:
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .kvc_unmap_err
+    movzx   eax, byte [rbx]
+    cmp     al, ','
+    je      .kvc_fld_nxt
+    cmp     al, '}'
+    jne     .kvc_unmap_err
+    inc     rbx
+    cmp     dword [rsp + 56], 7
+    jne     .kvc_unmap_err
+    jmp     .kvc_top_sep
+.kvc_fld_nxt:
+    inc     rbx
+    jmp     .kvc_fld_lp
+
+.kvc_top_sep:
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .kvc_unmap_err
+    movzx   eax, byte [rbx]
+    cmp     al, ','
+    je      .kvc_top_nxt
+    cmp     al, '}'
+    jne     .kvc_unmap_err
+    inc     rbx
+    jmp     .kvc_top_done
+.kvc_top_nxt:
+    inc     rbx
+    jmp     .kvc_top_lp
+
+.kvc_top_done:
+    call    _json_ws
+    cmp     rbx, r15
+    jne     .kvc_unmap_err              ; reject trailing non-whitespace bytes
+    cmp     dword [rsp + 52], 1
+    jne     .kvc_unmap_err
+
+    ; Reject any NaN or Inf across all 16,384 float32 values
+    mov     rsi, [rsp + 40]
+    xor     ecx, ecx
+.kvc_fin_lp:
+    mov     eax, [rsi + rcx*4]
+    and     eax, 0x7F800000
+    cmp     eax, 0x7F800000
+    je      .kvc_unmap_err
+    inc     ecx
+    cmp     ecx, 16384
+    jb      .kvc_fin_lp
+
+    ; 64-bit FNV-1a payload hash XOR domain tag ("VCENTER1"), guaranteed non-zero
+    mov     rax, 0xcbf29ce484222325
+    mov     r8,  0x00000100000001b3
+    xor     ecx, ecx
+.kvc_hash_lp:
+    movzx   edx, byte [rsi + rcx]
+    xor     rax, rdx
+    imul    rax, r8
+    inc     ecx
+    cmp     ecx, 65536
+    jb      .kvc_hash_lp
+    mov     rdx, 0x5643454E54455231     ; "VCENTER1"
+    xor     rax, rdx
+    mov     rdx, 1
+    test    rax, rax
+    cmovz   rax, rdx
+    mov     rcx, [rsp + 16]
+    test    rcx, rcx
+    jz      .kvc_slice
+    mov     [rcx], rax
+
+.kvc_slice:
+    ; Slice [16, 4, 256] F32 -> out_r0[16, 2, 256] (kv_h 0..1) + out_r1[16, 2, 256] (kv_h 2..3)
+    cld
+    mov     r12, [rsp + 40]
+    mov     r13, [rsp + 0]
+    mov     r14, [rsp + 8]
+    xor     ebp, ebp
+.kvc_sl_lp:
+    mov     rsi, r12
+    mov     rdi, r13
+    mov     ecx, 256                    ; 256 qwords = 2048 B = [2, 256] F32
+    rep     movsq
+    mov     rdi, r14
+    mov     ecx, 256
+    rep     movsq
+    add     r12, 4096
+    add     r13, 2048
+    add     r14, 2048
+    inc     ebp
+    cmp     ebp, 16
+    jb      .kvc_sl_lp
+
+    mov     rdi, [rsp + 24]
+    mov     rsi, [rsp + 32]
+    mov     eax, ST_SYS_munmap
+    syscall
+    mov     edi, [rsp + 48]
+    mov     eax, ST_SYS_close
+    syscall
+    xor     eax, eax
+    jmp     .kvc_ret
+
+.kvc_unmap_err:
+    mov     rdi, [rsp + 24]
+    mov     rsi, [rsp + 32]
+    mov     eax, ST_SYS_munmap
+    syscall
+.kvc_close_err:
+    mov     edi, [rsp + 48]
+    mov     eax, ST_SYS_close
+    syscall
+.kvc_err:
+    mov     rax, -1
+    jmp     .kvc_ret
+.kvc_enoent:
+    mov     rax, -2
+.kvc_ret:
+    add     rsp, 312
     pop     r15
     pop     r14
     pop     r13

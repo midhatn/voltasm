@@ -12,7 +12,7 @@ clobber can pass CI silently.
 | Layer | Tool | Scope | Exit on Error |
 |---|---|---|---|
 | **Layer 1** | `toolchain/sass.py verify --arch SM70` | Lossless 128-bit textual round-trip, architecture gate (`SM70` vs `SM86`), optional byte-exact CUDA `12.x` `nvdisasm -b SM70 -hex` differential check, CFG scoreboard & register-bundle audit | Exit `1` (findings) / Exit `2` (malformed input or oracle failure) |
-| **Layer 2** | `toolchain/audit_sass_sm70.py` | Linked-ELF `.rodata` completeness check (proves the final stripped executable contains the exact audited `.rodata` image), illegal opcode scan, Volta stall/yield check, XU/SFU write-barrier reuse, `HADD2.F32 <8c`, `IADD3->FP32 <5c`, and `IMAD.WIDE->LDG/STG <4c` | Exit `1` (fail closed on any violation or missing `nvdisasm` when requested) |
+| **Layer 2** | `toolchain/audit_sass_sm70.py` | Linked-ELF `.rodata` completeness check (proves the final stripped executable contains the exact audited `.rodata` image), illegal opcode scan, Volta stall/yield check, XU/SFU write-barrier reuse, `HADD2.F32 <8c`, `IADD3->FP32 <5c`, `IMAD.WIDE->LDG/STG <4c`, and adjacent `LDG/LDS(wr<6,stall<2)->HADD2.F32/HFMA2/HMUL2` wait hazard | Exit `1` (fail closed on any violation or missing `nvdisasm` when requested) |
 | **Layer 3** | `toolchain/check_raw_sm70.py` | Full-CFG multi-pipe fixed-latency RAW check (`<4c` ALU/FP32, `<6c` cross-pipe `INT<->IMAD`, `INT->FP16x2`, `MIO` addr / `SHFL`, `<9c` `HADD2.F32` & FP64 (`DMUL`/`DADD`/`DFMA`), `<12c` predicates / `<6c` `SEL`) + full-CFG fixpoint MIO `LDG`/`LDS`/`STG`/`STS` address & source-bundle WAR check | Exit `1` (hazard findings) / Exit `2` (malformed input or missing `nvdisasm`) |
 
 ---
@@ -36,6 +36,8 @@ clobber can pass CI silently.
 | `HADD2.F32 <8c` | `audit_sass_sm70.py` | Reading `HADD2.F32` destination with `< 8` cumulative stall cycles | Volta `HADD2.F32` 8c fixed-latency read hazard |
 | `IADD3->FP32 <5c` | `audit_sass_sm70.py` | Reading `IADD3` destination in `FADD`/`FMUL`/`FFMA`/`FSEL`/`FMNMX`/`FSETP` with `< 5` stall cycles | GV100 `IADD3 -> FP32` 4-cycle writeback bubble |
 | `IMAD.WIDE->LDG/STG <4c` | `audit_sass_sm70.py` | Using `IMAD.WIDE.{U,S}32` output as `[Ra]` in `LDG`/`STG` with `< 4` stall cycles | Stale hi32 address register in 64-bit global access |
+| `adj LDG/LDS->half2 wait` | `audit_sass_sm70.py` | Adjacent (`dist == 1`) `LDG`/`LDS` with `wr < 6, stall < 2` immediately followed by `HADD2.F32`/`HFMA2`/`HMUL2` waiting on `1 << wr` | Volta GV100 back-to-back load-to-packed-half2 scoreboard wait hazard |
+| **QMDv02_02 `shmem` 256B align** | `nvrm.asm` (`gpu_fill_qmd_base`) | Runtime clamp `>= 0x400` + round-up `(smem + 255) & ~255` | Unaligned QMDv02_02 shared-memory size truncation causing GPU launch timeouts |
 | **CFG fixed-latency RAW** | `check_raw_sm70.py` (Pass 1) | Straight-line, branch, or back-edge RAW `< 4c` (same pipe), `< 6c` (`INT<->IMAD`, `INT->FP16x2`, `MIO` addr, `SHFL`, `pred->SEL`), `< 9c` (`HADD2.F32`, FP64 `DMUL`/`DADD`/`DFMA`), `< 12c` (`ISETP`/`FSETP`/`R2P -> @P*/BRA`) | Stale register/predicate read across pipe or loop back-edge |
 | **CFG MIO addr/src WAR** | `check_raw_sm70.py` (Pass 2) | Overwriting any `LDG`/`LDS` address register (`Ra`, `Ra+1`) or `STG`/`STS` address/data bundle register (`Rd..Rd+3`) before waiting its scoreboard barrier along any CFG path | Silent corruption of in-flight load address or store payload |
 
@@ -49,7 +51,7 @@ clobber can pass CI silently.
 | `warning` | `tensor-latency` | Conservative 24-cycle issue-window check on non-accumulator reads of `HMMA`/`IMMA`/`QMMA` outputs |
 | `note` | `register-bank` | Three distinct scalar ALU sources sharing the same register parity (potential 2-read-port bank conflict) |
 
-Across all `183` kernels (`129,280` slots, `2,068,480 B` `.rodata`) in `build/kernels_all_q38.o`:
+Across all `183` kernels (`129,328` slots, `2,069,248 B` `.rodata`) in `build/kernels_all_q38.o`:
 - **Errors:** **`0`** across all three layers (`sass.py`, `audit_sass_sm70.py`, `check_raw_sm70.py`).
 - **Advisory diagnostics (`sass.py`):** `53` warnings, `1,113` register-bank notes (see [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)).
 
