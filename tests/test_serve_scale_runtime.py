@@ -1499,6 +1499,9 @@ g_req_rng: resb 16
 g_presence_bitset: resb 31040
 g_kv_fp4_nope: resd 1
 g_gpu_poisoned: resd 1
+g_pc_evict_only: resd 1
+g_pc_min_tokens: resd 1
+g_vis_rope_delta: resd 1
 
 section .text
 ; Minimal stubs for unused engine externs referenced by serve_runtime.inc
@@ -1509,10 +1512,24 @@ parse_u64:
 tok_decode_to_buf:
 write_f64_2dp:
 q38_pfx_lookup_and_restore:
+q38_pfx_peek_longest:
 q38_pfx_save_checkpoint:
 q38_pfx_save_checkpoint_async:
 q38_pfx_async_fence:
 q38_async_kv_poll_hook:
+pc_evict_policy_should_dump:
+http_format_ctx_over_budget_resp:
+coal_common_prefix_len:
+coal_init:
+coal_begin_prefill:
+coal_advance_prefill:
+coal_push_ready:
+coal_pop_ready:
+coal_try_hold:
+coal_next_ckpt:
+coal_on_ckpt_saved:
+coal_poll_holds:
+coal_end_prefill:
 pr7_rng_seed:
 pr7_presence_reset:
 pr7_presence_mark:
@@ -2296,7 +2313,7 @@ default rel
 
 global _start
 global g_gpu, g_gpu1, g_peer_enabled, g_gpu_poisoned, g_gpu_wait_poll_fn
-global gpu_init, gpu_init_peer, gpu_set_active, gpu_alloc, gpu_free
+global gpu_init, gpu_init_peer, gpu_set_active, gpu_get_fb_size, gpu_alloc, gpu_free
 global gpu_submit_compute, gpu_submit_copy, gpu_wait_u64, gpu_fill_qmd_base, gpu_dma_copy
 global sys_write_str, sys_print_u64, sys_print_hex64
 global g_decode_raw, g_decode_compact
@@ -2329,6 +2346,7 @@ section .text
 gpu_init:
 gpu_init_peer:
 gpu_set_active:
+gpu_get_fb_size:
 gpu_alloc:
 gpu_free:
 gpu_submit_compute:

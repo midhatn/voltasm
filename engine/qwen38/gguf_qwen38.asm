@@ -34,6 +34,7 @@ global g_ctx
 global gg_tokens, gg_merges, gg_types, gg_bos, gg_add_bos, gg_arch
 global q38_gguf_load
 global q38_upload_weights
+global q38_gguf_estimate_vram_tp2
 global q38_gpu_layers, q38_gpu_embd, q38_gpu_out_norm, q38_gpu_lmhead
 
 ; Quant type IDs (GGML)
@@ -1698,25 +1699,15 @@ upload_lmhead_planar:
     pop     rbx
     ret
 
-q38_upload_weights:
+; Internal: _q38_presum_all(edi = skip_embd) -> rax = total_slab_bytes or -1
+_q38_presum_all:
     push    rbx
-    push    rbp
     push    r12
     push    r13
     push    r14
-    push    r15
+    sub     rsp, 8
+    mov     r12d, edi
 
-    ; Allocate shared 16 MiB cached sysmem staging buffer (mapped on BOTH GPUs!)
-    xor     edi, edi
-    call    gpu_set_active
-    mov     rdi, STAGE_BYTES
-    mov     rsi, (GPU_ALLOC_SYSMEM | GPU_ALLOC_CPU | GPU_ALLOC_LOW_VA | GPU_ALLOC_CACHED)
-    call    gpu_alloc
-    test    rax, rax
-    jz      .u_fail
-    mov     [rel g_stage_va], rax
-
-    ; Q11: Exact dry-run pre-sum pass -> <= 3.5 GiB slabs + exact 2 MiB-aligned tail slab!
     mov     qword [rel g_sim_cur], 0
     mov     qword [rel g_sim_off], 0
     mov     qword [rel g_slab_alloc_b], 0
@@ -1729,7 +1720,7 @@ q38_upload_weights:
         xor     r9d, r9d
         call    presum_add
         test    rax, rax
-        js      .u_fail
+        js      .psa_fail
     %endmacro
     %macro PS_SLOT 2
         lea     rsi, [r14 + (%1)*HDESC_SIZE]
@@ -1737,11 +1728,11 @@ q38_upload_weights:
         mov     r9, r14
         call    presum_add
         test    rax, rax
-        js      .u_fail
+        js      .psa_fail
     %endmacro
 
-    cmp     dword [rel g_embed_host], 0
-    jne     .ps_skip_embd
+    test    r12d, r12d
+    jnz     .ps_skip_embd
     PS_GLOB h_embd,     SH_FULL
 .ps_skip_embd:
     PS_GLOB h_out_norm, SH_FULL
@@ -1768,13 +1759,13 @@ q38_upload_weights:
     PS_SLOT SL_GDN_QKV,   (SH_QKV_VPERM | SH_PREDEQ | SH_TAB_DP | SH_P1_SOA16)
     PS_SLOT SL_GDN_GATE,  (SH_ROW_VPERM | SH_PREDEQ | SH_TAB_HSK | SH_P1_SOA16)
     PS_SLOT SL_GDN_OUT,   (SH_COL_VPERM | SH_PREDEQ | SH_TAB_DP | SH_P1_SOA16)
-    mov     esi, 491520                         ; P3-2: contiguous [48, 5120] FP16 W_ab = 2 * 245760 B!
+    mov     esi, 491520                         ; contiguous [48, 5120] FP16 W_ab = 2 * 245760 B
     call    presum_ensure_room
     test    rax, rax
-    js      .u_fail
+    js      .psa_fail
     PS_SLOT SL_GDN_ALPHA, (SH_ROW_VPERM | SH_PREDEQ)
     PS_SLOT SL_GDN_BETA,  (SH_ROW_VPERM | SH_PREDEQ)
-    PS_SLOT SL_GDN_CONV,  SH_CONV_QKV_VPERM_T   ; C3: transposed [4, 5120] f32!
+    PS_SLOT SL_GDN_CONV,  SH_CONV_QKV_VPERM_T   ; transposed [4, 5120] f32
     PS_SLOT SL_GDN_A,     SH_ROW_VPERM
     PS_SLOT SL_GDN_DT,    SH_ROW_VPERM
     PS_SLOT SL_GDN_NORM,  SH_FULL
@@ -1791,6 +1782,9 @@ q38_upload_weights:
     cmp     r13d, 64
     jl      .ps_lay_lp
 
+    %unmacro PS_GLOB 2
+    %unmacro PS_SLOT 2
+
     mov     rax, [rel g_sim_off]
     mov     rbx, [rel g_sim_cur]
     test    rax, rax
@@ -1802,6 +1796,54 @@ q38_upload_weights:
     inc     rbx
 .ps_no_tail:
     mov     [rel g_slab_count], rbx
+    mov     rax, [rel g_slab_alloc_b]
+    jmp     .psa_ret
+.psa_fail:
+    mov     rax, -1
+.psa_ret:
+    add     rsp, 8
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; i64 q38_gguf_estimate_vram_tp2(u64 *out_embd_bytes [rdi]) -> rax = per-GPU slab bytes incl. embd (or -1)
+q38_gguf_estimate_vram_tp2:
+    test    rdi, rdi
+    jz      .gev_go
+    lea     rsi, [rel h_embd]
+    mov     eax, [rsi + HDESC_NROWS]
+    mov     ecx, [rsi + HDESC_ROWB]
+    imul    rax, rcx
+    mov     [rdi], rax
+.gev_go:
+    xor     edi, edi
+    jmp     _q38_presum_all
+
+q38_upload_weights:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+
+    ; Allocate shared 16 MiB cached sysmem staging buffer (mapped on BOTH GPUs!)
+    xor     edi, edi
+    call    gpu_set_active
+    mov     rdi, STAGE_BYTES
+    mov     rsi, (GPU_ALLOC_SYSMEM | GPU_ALLOC_CPU | GPU_ALLOC_LOW_VA | GPU_ALLOC_CACHED)
+    call    gpu_alloc
+    test    rax, rax
+    jz      .u_fail
+    mov     [rel g_stage_va], rax
+
+    ; Exact dry-run pre-sum pass -> <= 3.5 GiB slabs + exact 2 MiB-aligned tail slab!
+    mov     edi, [rel g_embed_host]
+    call    _q38_presum_all
+    test    rax, rax
+    js      .u_fail
 
     ; Experiment G4 (--embed-host): allocate token_embd ONCE on Socket-0 NUMA Node 0 pinned host memory
     ; mapped into BOTH GPUs via NVRM_SYSMEM (0x3E) -> frees ~684 MiB/GPU VRAM (+2.6 us @ T=8)!

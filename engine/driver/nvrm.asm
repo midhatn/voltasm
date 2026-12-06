@@ -116,6 +116,7 @@ section .text
 global gpu_init
 global gpu_init_peer
 global gpu_set_active
+global gpu_get_fb_size
 global gpu_alloc
 global gpu_free
 global gpu_submit_compute
@@ -1069,6 +1070,15 @@ gpu_set_active:
     test    edi, edi
     cmovnz  rax, rcx
     mov     [rel g_active_gpu], rax
+    ret
+
+; u64 gpu_get_fb_size(u32 rank [edi]) -> rax = GPU_FB_SIZE in bytes
+gpu_get_fb_size:
+    lea     rax, [rel g_gpu]
+    lea     rcx, [rel g_gpu1]
+    test    edi, edi
+    cmovnz  rax, rcx
+    mov     rax, [rax + GPU_FB_SIZE]
     ret
 
 ; ----------------------------------------------------------------------------

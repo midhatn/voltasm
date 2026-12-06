@@ -33,7 +33,8 @@ extern g_sampling_active, g_sampler_cfg, g_req_rng, g_presence_bitset
 extern g_cli_temp, g_cli_top_p, g_cli_top_k, g_cli_pres_pen, g_cli_seed, g_cli_has_seed
 extern g_df2_last_prob_n_comm, pr7_rng_seed, pr7_presence_reset, pr7_presence_mark
 extern g_frspec_m, g_sam_enabled, g_sam_min_len, g_spec_auto
-extern g_embed_host
+extern g_embed_host, g_embed_host_mode, g_host_reserve_mib, g_pc_evict_only, g_pc_min_tokens
+extern meminfo_read_avail_mib, mem_admit_host_mib
 extern g_sam_steps, g_sam_acc_total, g_sam_draft_toks, g_plain_steps
 extern g_df2_last_verify_b, g_df2_last_mode, g_df2_last_k
 extern g_df2_last_draft_ns, g_df2_last_verify_ns
@@ -65,7 +66,7 @@ extern q38_dump_gdn_state
 %endif
 
 section .rodata
-m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--prefix-cache [MiB]] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--kv-q8|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--max-seq N] [--rope-fp64] [--embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-hgca] [--bench-v100]", 10, 0
+m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--kv-q8|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-hgca] [--bench-v100]", 10, 0
 m_fl_help:  db "--help", 0
 m_fl_h:     db "-h", 0
 m_def_p:    db "The capital of France is", 0
@@ -95,6 +96,15 @@ m_fl_sam:   db "--sam", 0
 m_fl_sml:   db "--sam-min-len", 0
 m_fl_spec:  db "--spec", 0
 m_fl_ehst:  db "--embed-host", 0
+m_fl_nehst: db "--no-embed-host", 0
+m_fl_pceo:  db "--pc-evict-only", 0
+m_fl_pcmt:  db "--pc-min-tokens", 0
+m_fl_hres:  db "--host-reserve-mib", 0
+m_err_ram_pfx: db "[ERR] Host RAM admission denied for --prefix-cache (requested=", 0
+m_err_ram_mi:  db "[ERR] Host RAM admission: failed to read /proc/meminfo", 10, 0
+m_err_ram_av:  db " MiB, avail=", 0
+m_err_ram_rs:  db " MiB, reserve=", 0
+m_err_ram_end: db " MiB)", 10, 0
 m_fl_img:   db "--image", 0
 m_fl_mmp:   db "--mmproj", 0
 m_fl_dve:   db "--dump-vision-emb", 0
@@ -282,6 +292,10 @@ _start:
     mov     dword [rel g_sam_min_len], 10
     mov     dword [rel g_spec_auto], 0
     mov     dword [rel g_embed_host], 0
+    mov     dword [rel g_embed_host_mode], 0
+    mov     dword [rel g_host_reserve_mib], 1536
+    mov     dword [rel g_pc_evict_only], 0
+    mov     dword [rel g_pc_min_tokens], 1024
     mov     qword [rel cfg_has_tok], 0
     mov     qword [rel g_vis_mmproj_path], 0
     mov     qword [rel g_vis_dump_emb_path], 0
@@ -667,8 +681,60 @@ _start:
     lea     rsi, [rel m_fl_ehst]
     call    str_eq
     test    rax, rax
-    jz      .chk_img
+    jz      .chk_nehst
     mov     dword [rel g_embed_host], 1
+    mov     dword [rel g_embed_host_mode], 1
+    jmp     .arg_next
+.chk_nehst:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_nehst]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_pceo
+    mov     dword [rel g_embed_host], 0
+    mov     dword [rel g_embed_host_mode], -1
+    jmp     .arg_next
+.chk_pceo:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_pceo]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_pcmt
+    mov     dword [rel g_pc_evict_only], 1
+    jmp     .arg_next
+.chk_pcmt:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_pcmt]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_hres
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    main_parse_u64_strict
+    test    edx, edx
+    jz      .usage
+    cmp     rax, 524288
+    ja      .usage
+    mov     [rel g_pc_min_tokens], eax
+    jmp     .arg_next
+.chk_hres:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_hres]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_img
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    main_parse_u64_strict
+    test    edx, edx
+    jz      .usage
+    cmp     rax, 65536
+    ja      .usage
+    mov     [rel g_host_reserve_mib], eax
     jmp     .arg_next
 .chk_img:
     mov     rdi, r14
@@ -1382,6 +1448,49 @@ _start:
     test    rax, rax
     js      .die
 .no_df2_load:
+
+    ; 1c. Early fail-closed /proc/meminfo admission for explicit --prefix-cache before GPU open
+    cmp     dword [rel g_pfx_budget_mib], 0
+    je      .pfx_early_adm_ok
+    sub     rsp, 16
+    xor     edi, edi
+    mov     rsi, rsp
+    call    meminfo_read_avail_mib
+    test    eax, eax
+    jns     .pfx_early_chk
+    add     rsp, 16
+    lea     rdi, [rel m_err_ram_mi]
+    call    sys_write_str
+    jmp     .die
+.pfx_early_chk:
+    mov     rdi, [rsp]
+    mov     esi, [rel g_host_reserve_mib]
+    mov     edx, [rel g_pfx_budget_mib]
+    add     rdx, 16
+    call    mem_admit_host_mib
+    test    eax, eax
+    jnz     .pfx_early_pass
+    mov     r12, [rsp]
+    add     rsp, 16
+    lea     rdi, [rel m_err_ram_pfx]
+    call    sys_write_str
+    mov     edi, [rel g_pfx_budget_mib]
+    add     rdi, 16
+    call    sys_print_u64
+    lea     rdi, [rel m_err_ram_av]
+    call    sys_write_str
+    mov     rdi, r12
+    call    sys_print_u64
+    lea     rdi, [rel m_err_ram_rs]
+    call    sys_write_str
+    mov     edi, [rel g_host_reserve_mib]
+    call    sys_print_u64
+    lea     rdi, [rel m_err_ram_end]
+    call    sys_write_str
+    jmp     .die
+.pfx_early_pass:
+    add     rsp, 16
+.pfx_early_adm_ok:
 
     ; 2. Initialize Dual-V100 TP=2 Engine + Upload Weights + Compile 64-Layer Graph
     call    q38_engine_init
@@ -2906,6 +3015,39 @@ align 8
 pf_d_10:    dq 10.0
 pf_d_01:    dq 0.1
 section .text
+
+; Strict unsigned decimal u64 parser: rejects empty strings, non-digits, and u64 overflow.
+; Input: rdi = NUL-terminated string. Output: rax = value, edx = 1 ok / 0 invalid.
+main_parse_u64_strict:
+    xor     eax, eax
+    xor     ecx, ecx
+    mov     r8d, 10
+    test    rdi, rdi
+    jz      .bad
+.lp:
+    movzx   r9d, byte [rdi]
+    test    r9b, r9b
+    jz      .done
+    sub     r9d, '0'
+    cmp     r9d, 9
+    ja      .bad
+    mul     r8
+    test    rdx, rdx
+    jnz     .bad
+    add     rax, r9
+    jc      .bad
+    inc     ecx
+    inc     rdi
+    jmp     .lp
+.done:
+    test    ecx, ecx
+    jz      .bad
+    mov     edx, 1
+    ret
+.bad:
+    xor     eax, eax
+    xor     edx, edx
+    ret
 
 %include "hf_tokenizer.inc"
 %include "http_openai.inc"

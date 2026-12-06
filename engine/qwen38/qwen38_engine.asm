@@ -21,7 +21,7 @@ default rel
 %include "nvrm_consts.inc"
 %include "async_ce_nvrm.inc"
 
-extern gpu_init, gpu_init_peer, gpu_set_active, gpu_alloc
+extern gpu_init, gpu_init_peer, gpu_set_active, gpu_get_fb_size, gpu_alloc
 extern gpu_submit_compute, gpu_wait_u64, gpu_fill_qmd_base, gpu_dma_copy, g_gpu_poisoned
 extern sys_write_str, sys_print_u64, sys_print_hex64, sys_clock_ns, sys_mmap_anon, sys_openat_wr, sys_write_all, sys_close
 extern log_f64, exp_f64
@@ -30,9 +30,9 @@ extern df2_gpu_enc_norm, df2_gpu_out_norm, df2_gpu_fc, df2_gpu_5l_kv, df2_gpu_kn
 extern df2_gpu_sel_hid, df2_gpu_sel_pred, df2_gpu_sel_succ, df2_gpu_layers
 extern df2_gpu_fc_sc, df2_gpu_5l_kv_sc, df2_gpu_sel_hid_sc, df2_gpu_layers_sc
 
-extern q38_upload_weights
+extern q38_upload_weights, q38_gguf_estimate_vram_tp2
 extern q38_gpu_layers, q38_gpu_embd, q38_gpu_out_norm, q38_gpu_lmhead
-extern st_vfp6_upload_tp2, st_gpu_embd, st_gpu_out_norm, st_gpu_lmhead, st_gpu_perm_lut, st_gpu_layers, st_perm_host_ptr, st_parse_kv_v_center_file
+extern st_vfp6_upload_tp2, st_vfp6_estimate_vram_tp2, st_gpu_embd, st_gpu_out_norm, st_gpu_lmhead, st_gpu_perm_lut, st_gpu_layers, st_perm_host_ptr, st_parse_kv_v_center_file
 extern k_dq_vfp6_f16_sm70
 
 extern k_dq_i8g64_f16_sm70
@@ -3476,6 +3476,11 @@ q38_engine_init:
     add     rdx, rcx
     mov     [rel g_kv_fp4_layer_bytes], rdx
     mov     dword [rel g_kv_fp16_valid_end], 0
+
+    ; Host-RAM admission for explicit --embed-host + VRAM-overflow auto --embed-host check
+    call    q38_check_host_ram_and_auto_embed
+    test    eax, eax
+    js      .init_fail
 
     ; Precompute exact RoPE tables once into [g_zero_stage]
     call    build_rope_tables
@@ -9503,4 +9508,6 @@ section .text
 %include "parallel_batch_runtime.inc"
 %include "loop_runtime.inc"
 %include "loop_engine.inc"
+%define SERVING_SAFETY_EXPORT
+%include "serving_safety.inc"
 %include "serve_scale_runtime.inc"
