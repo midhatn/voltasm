@@ -4,6 +4,37 @@ All notable milestones in `voltasm` are documented here. Every release builds as
 zero-libc, zero-CUDA static ELF64 executable (`nasm` + `ld` only) and passes strict
 128-bit SM70 instruction round-trip and static CFG hazard verification.
 
+## v0.7.0 — Project Diamond-Loop: 80-SM/160-SM Cooperative FP16 Looped Inference, `TreeWY` Speculative GDN & Multi-Agent Verifier Stack
+
+Expands `./voltasm` to **`231` SM70 kernels** (`31` modules, `168,944` instruction slots, `2,703,104 B`
+[`2.578 MiB <= 3.000 MiB`] kernel `.rodata`, `2,978,768 B` stripped static ELF) with persistent 80-SM/GPU
+(`160` SMs dual-GPU) cooperative FP16 loop adapters (`v3.1`/`v4.1`), non-mutating `TreeWY` speculative GDN
+verified live with `DFlash2` at **`99.45–103.86 tok/s`** (`384/384` bit-exact crossing `</think>`),
+token-ID `<think>`-only `LoopCD-Hidden` immune to quoted `"</think>"`, salted `--prefix-cache` isolation,
+and sandboxed multi-agent verification tooling in `tools/diamond_loop/`.
+
+### Added
+- **11 New Volta `SM70` Loop-Adapter & Speculative `TreeWY` Kernels (`engine/kernels/kernels_q28_loop_adapter_sm70.asm`, `6,528` slots):**
+  - **80-SM/GPU (`160` SMs Dual-V100) Persistent Cooperative FP16 Adapters (`K1_v2`, `K2_v2`, `K3_v2`):** Persistent grid-barrier `WorkspaceEntry`, `LayerMixer` (with fused downstream `input_layernorm` & optional `ResidualTapBridge`), and 3-target shared-A `LoRA` using `STG.E.STRONG.GPU` / `LDG.E.STRONG.GPU` L2 coherence and Volta `SM70` ITS `WARPSYNC` reconvergence across all `52` `BAR.SYNC` sites. Passes **10,000 consecutive back-to-back 80-SM launches on BOTH GPUs** (`193.30 ms`, `39,800` L2 grid barriers, `0` hangs) and delivers **`6.56×` speedup** over legacy 1-SM FP32 kernels at `B=1` (`6.44 ms -> 0.98 ms`, max parity error `< 1.8e-5`).
+  - **Non-Mutating Speculative `TreeWY` GDN (`K10`, `k_loop_treewy_gdn_verify_sm70`):** Cody-Waite + Knuth `TwoSum` compensated log-decay (`<= 2 ULP`, `0.00e-6` linear & binary-tree parity vs FP64 reference, `0` mutated `S_0` bits on `win_node=-1`), enabling lossless `T=2 + DFlash2` speculative decoding at **`99.45–103.86 tok/s` (`tau = 4.88–5.08`, `384/384` bit-exact across `</think>`)**.
+  - **1-Warp Zero-Divergence `BallotCompact` (`K11`), Token-ID `LoopCD-Hidden` (`K4`), `CHASE` Decay (`K5`), and `EchoLock`/`Riccati` (`K6`):** Complete runtime guards (`engine/runtime/loop_runtime.inc`, `engine/qwen38/loop_engine.inc`) supporting `v3.1` (`delta_rms_match=0`) and `v4.1` (`delta_rms_match=1`) `.dloop` v3 FP16 adapters (`682` keys).
+- **CLI, `--serve` & Hybrid Prefix-Cache Integration (`engine/qwen38/main.asm`, `serve_runtime.inc`, `pr4_scale_runtime.inc`, `dflash2_runtime.inc`):**
+  - Adds `--loop-adapter <path.dloop>`, `--loop-t <1..4>`, `--loop-cd <off|hidden|logits>`, `--loop-omega <float>`, `--loop-echolock <on|off>`, `--loop-riccati <on|off>`, `--loop-chase <on|off>`, and `--bench-loop`.
+  - Mixes active adapter hash, `T`, `LoopCD` mode/omega, and guard flags into `pfx_set_namespace_salt` and saves/restores extra-pass GDN + KV states cleanly (`T=1` and `T=2` cold==warm bit-exact with zero cross-contamination in `--serve --prefix-cache 4096`).
+  - Token-ID-only `<think>`/`</think>` tracker (`gg_tok_think_open` / `gg_tok_think_close`) proven immune to literal quoted `"</think>"` text tokens inside reasoning blocks.
+- **Python Tooling & Unit Tests (`tools/diamond_loop/`, `tests/test_pr5_loop_runtime.py`, `tests/test_diamond_loop.py`):**
+  - Packages `loop_adapter_vfp6.py`, `fp_solve_vfp6.py`, `sass_evo_sm70.py`, `tree_verifier.py` (process-isolated parallel sandbox verifier), `tree_search_verifier.py`, `ace_gepa_runner.py`, and `opsd_gspo_colab.py` (all MIT).
+  - Adds `11` new unit tests (`5` pure-NASM x86-64 ABI + CLI tests and `6` Python tooling/PyTorch parity tests), bringing total CI coverage to `66` tests.
+- **`toolchain/isa.py` (`198` total / `168` SM70 forms):** Adds Volta `LDG.E.STRONG.GPU` (`0x0381`, `0x001f4900`), independently verified 1:1 against CUDA `12.9.2` `nvdisasm`.
+
+### Verified (Live Dual-V100 Silicon)
+- **`T=1` Control Parity:** `--loop-adapter v3.1_ckpt_200_fp16.dloop --loop-t 1` matches stock unlooped Diamond **128/128 bit-exact** (`77.31` vs `77.38 tok/s`, `0.00 MiB/GPU` delta).
+- **Real `v3` & `v3.1` Live Throughput (`Qwen3.8-27B-V100-FP6-Diamond`, `TP=2`):**
+  - `T=2`: `54.66 tok/s`; `T=2 + DFlash2`: **`99.45–99.61 tok/s` (`tau = 4.88`, `128/128` bit-exact)**.
+  - `T=2 + LoopCD-Hidden (omega=0.5)`: `54.63–54.64 tok/s`; `T=2 + LoopCD-Hidden + DFlash2`: **`101.88–103.86 tok/s` (`tau = 5.04–5.08`, `384/384` bit-exact crossing `</think>`)**.
+  - `T=3`: `44.13 tok/s`; `T=2 + EchoLock + Riccati + CHASE`: `54.58 tok/s`.
+- **Idle-GPU Symmetric `ABBA` Text-Only Zero-Regression (`v0.7.0` vs `v0.6.0`):** `7/7` suites across Diamond (`pp512` `+0.50%`, `B=1 tg128` `+0.01%`, `DFlash2` `-0.03%`, `Vision` `+0.01%`) and Unsloth `UD-Q5_K_M.gguf` (`pp512` `+0.08%`, `tg128` `-0.00%`, `DFlash2` `+0.08%`) — **100% bit-exact parity**.
+
 ## v0.6.0 — Pure-NASM OpenAI HTTP/SSE Server, `121 GiB` Hybrid Unified Radix Cache, `B=16` Continuous Batching, `HGCA-Exact` & Vision Hardening
 
 Expands `./voltasm` to **`220` SM70 kernels** (`30` modules, `162,416` instruction slots, `2,598,656 B`

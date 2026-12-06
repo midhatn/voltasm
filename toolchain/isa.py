@@ -250,6 +250,7 @@ form("IADD3.X", 0x0810, 0x007fe400, "{D}, {A}, {I}, {C}, {Q}, !PT", arches=("SM7
 form("ATOMG.E.ADD.STRONG.GPU", 0x03a8, 0x001f41ff, "PT, {D}, [{A}], {B}", arches=("SM70",))
 form("MEMBAR.ALL.GPU", 0x0992, 0x0000a000, "", arches=("SM70",))
 form("LDG.E.128.STRONG.GPU", 0x0381, 0x001f4d00, "{D}, [{A}+{O}]", arches=("SM70",))
+form("LDG.E.STRONG.GPU", 0x0381, 0x001f4900, "{D}, [{A}+{O}]", arches=("SM70",))
 form("STG.E.STRONG.GPU", 0x0386, 0x00114900, "[{A}+{O}], {B}", arches=("SM70",))
 # Q20 Volta SM70 native FP16-accum Tensor Core forms (verified vs ptxas 12.9.2 & cuBLASLt h884)
 for step in range(2):

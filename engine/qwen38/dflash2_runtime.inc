@@ -1977,6 +1977,7 @@ q38_df2_begin_decode:
     inc     ebx
     cmp     ebx, 2
     jl      .cs_lp
+    call    q38_loop_sync_conv_for_spec
     mov     dword [rel g_conv_parity], 0
 .conv_synced:
 
@@ -2162,6 +2163,19 @@ q38_df2_step:
     mov     ebp, [rsp + 0]
     mov     r14, [rsp + 8]
 
+    cmp     dword [rel g_loop_active], 0
+    je      .sp_stock_ver
+    call    q38_loop_effective_t
+    cmp     eax, 2
+    jl      .sp_stock_ver
+    mov     rdi, r14
+    mov     esi, r15d
+    mov     edx, ebp
+    call    q38_loop_spec_verify
+    test    eax, eax
+    js      .step_ret
+    jmp     .sp_after_ver
+.sp_stock_ver:
     cmp     r15d, [rel g_last_spec_patched_B]
     je      .sp_skip_pre
     lea     r9d, [r15d + 3]
@@ -2246,6 +2260,7 @@ q38_df2_step:
     mov     [rel g_prof_spec_end_ts], rax
 %endif
 
+.sp_after_ver:
     call    sys_clock_ns
     sub     rax, [rsp + 24]
     mov     [rel g_df2_last_verify_ns], rax
@@ -2285,6 +2300,34 @@ q38_df2_step:
     ret
 
 q38_df2_commit_meta:
+    push    rdi
+    push    rsi
+    push    rdx
+    cmp     dword [rel g_loop_active], 0
+    je      .dcm_stock
+    call    q38_loop_effective_t
+    cmp     eax, 2
+    jl      .dcm_stock
+    mov     edi, [rsp + 16]
+    call    q38_loop_spec_commit
+    pop     rdx
+    pop     rsi
+    pop     rdi
+    mov     dword [rel g_df2_prev_a], 0
+    mov     dword [rel g_df2_log_slot], 0
+    mov     [rel g_df2_n_ctx], edi
+    mov     [rel g_df2_ctx_pos0], esi
+    lea     eax, [esi + edi]
+    mov     [rel g_df2_ctx_len], eax
+    mov     [rel g_df2_anchor_tok], edx
+    inc     qword [rel g_df2_steps]
+    mov     eax, edi
+    add     [rel g_df2_acc_total], rax
+    ret
+.dcm_stock:
+    pop     rdx
+    pop     rsi
+    pop     rdi
     mov     [rel g_df2_prev_a], edi
     xor     dword [rel g_df2_log_slot], 1
     mov     [rel g_df2_n_ctx], edi

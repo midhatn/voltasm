@@ -3,7 +3,7 @@
 `voltasm` executes **Qwen3.8-27B** (`64` transformer layers: `48` Gated DeltaNet linear-attention
 layers + `16` full gated attention layers, `D = 5120`, `F = 17408`, `V = 248,320`, plus the
 `27`-block Vision Transformer) across **Dual NVIDIA Tesla V100-SXM2-16GB (`TP=2`)** using
-**`220` hand-assembled Volta `SM70` kernels** (`162,416` instruction slots = `2,598,656` bytes of
+**`220` hand-assembled Volta `SM70` kernels** (`168,944` instruction slots = `2,598,656` bytes of
 kernel `.rodata` across `30` kernel modules) orchestrated by a pure x86-64 NASM `QMDv02_02` graph
 runtime (`engine/qwen38/qwen38_engine.asm`).
 
@@ -26,7 +26,7 @@ runtime (`engine/qwen38/qwen38_engine.asm`).
    ├── Direct NVRM/UVM 580.x + NVLink 2.0 Driver (nvrm.asm, nvrm_consts.inc)
    │     ├── GPU 0 & GPU 1 VOLTA_COMPUTE_A (0xC3C0) QMDv02_02 DEPENDENT_QMD chains
    │     └── Dedicated 5-PCE Async Copy Engine COPY4 / NVC3B5 (async_ce_nvrm.inc)
-   └── 220 Hand-Assembled SM70 SASS Kernels (engine/kernels/kernels_all_q38.asm, 30 modules)
+   └── 220 Hand-Assembled SM70 SASS Kernels (engine/kernels/kernels_all_q38.asm, 31 modules)
 ```
 
 ---
@@ -142,7 +142,7 @@ Implemented in `engine/kernels/kernels_vision_sm70.asm` (`9` kernels),
 
 ---
 
-## 6. Complete Module Inventory (`30` Kernel Modules, `220` Kernels)
+## 6. Complete Module Inventory (`31` Kernel Modules, `231` Kernels)
 
 | Module (`engine/kernels/`) | Kernels | Primary Role |
 |---|---:|---|
@@ -151,6 +151,7 @@ Implemented in `engine/kernels/kernels_vision_sm70.asm` (`9` kernels),
 | `kernels_p1_256x128_sm70.asm` | 18 | `256×128` 8-warp `HMMA.884` prefill GEMMs, fused `QKV+Gate`, Dual SwiGLU, Half-N helpers |
 | `kernels_q19_decode_rocket_sm70.asm` | 14 | Decode GEMV & fused attention/norm micro-kernels |
 | `kernels_qwen38_sm70.asm` | 14 | Core Qwen3.8 norms, RoPE, softmax, argmax, embedding, residual ops |
+| `kernels_q28_loop_adapter_sm70.asm` | 11 | Project Diamond-Loop: 80-SM persistent cooperative FP16 `v3.1`/`v4.1` adapters (`K1_v2`/`K2_v2`/`K3_v2`), `TreeWY` (`K10`), `BallotCompact` (`K11`), `LoopCD`/`CHASE`/`EchoLock` |
 | `kernels_diamond_vfp6_sm70.asm` | 11 | `V100-FP6` / `INT8 g=64` / `FP8-E4M3` unpack & decode kernels, `Q8_0_64` KV + `IDP4A` FlashDecoding |
 | `kernels_p3_nongemm_sm70.asm` | 10 | `Br=32` 2-CTA Volta `HMMA.884` FlashAttention-2 & fused non-GEMM prefill kernels |
 | `kernels_diamond_fast_sm70.asm` | 9 | Fused `V100-FP6`/`INT8 g=64` `256×128` `HMMA.884` prefill, `64/64` SwiGLU, 16-warp & DB decode |
@@ -176,4 +177,4 @@ Implemented in `engine/kernels/kernels_vision_sm70.asm` (`9` kernels),
 | `kernels_gemm_f16_128x128_4w_sm70.asm` | 1 | `128×128` 4-warp FP16 Tensor Core GEMM |
 | `kernels_q8_fa2_256_sm70.asm` | 1 | `256`-wide FlashAttention-2 kernel |
 | `kernels_q23_m6lite_sm70.asm` | 1 | 1-QMD fused 48-layer Gated DeltaNet decode micro-megakernel (`k_gdn_decode_fused_b8_sm70`) |
-| **Total** | **220** | **`162,416` 128-bit SM70 slots (`2,598,656 B` `.rodata`)** |
+| **Total** | **231** | **`168,944` 128-bit SM70 slots (`2,703,104 B` `.rodata`)** |

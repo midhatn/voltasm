@@ -1,4 +1,4 @@
-"""Runtime tests for PR #111 BPE tokenizer non-truncation, 220-kernel static
+"""Runtime tests for PR #111 BPE tokenizer non-truncation, 231-kernel static
 round-trip/audit, and ./voltasm pure static ELF + CLI invariants."""
 from pathlib import Path
 import re
@@ -250,8 +250,8 @@ class PR111TokenizerTruncationTests(unittest.TestCase):
             )
 
 
-class VoltasmBinaryAnd220KernelTests(unittest.TestCase):
-    """Verify ./voltasm static ELF invariants, CLI --help, and 220-kernel SM70 audit."""
+class VoltasmBinaryAnd231KernelTests(unittest.TestCase):
+    """Verify ./voltasm static ELF invariants, CLI --help, and 231-kernel SM70 audit."""
 
     @unittest.skipUnless(
         (REPO_ROOT / "voltasm").is_file() and shutil.which("file") and shutil.which("readelf"),
@@ -307,31 +307,31 @@ class VoltasmBinaryAnd220KernelTests(unittest.TestCase):
         and shutil.which("objcopy"),
         "requires built build/kernels_all_q38.o, ./voltasm, nm, and objcopy",
     )
-    def test_220_kernels_static_audit_and_rodata_integrity(self):
+    def test_231_kernels_static_audit_and_rodata_integrity(self):
         obj = REPO_ROOT / "build/kernels_all_q38.o"
         exe = REPO_ROOT / "voltasm"
         entries = audit_sass_sm70.kernel_entries(obj)
-        self.assertEqual(len(entries), 220)
+        self.assertEqual(len(entries), 231)
 
         with tempfile.TemporaryDirectory() as td:
             ro = Path(td) / "ro.bin"
             subprocess.check_call(["objcopy", "-O", "binary", "-j", ".rodata", str(obj), str(ro)])
             raw = ro.read_bytes()
-        self.assertEqual(len(raw), 2598656)
-        self.assertEqual(len(raw) // 16, 162416)
+        self.assertEqual(len(raw), 2703104)
+        self.assertEqual(len(raw) // 16, 168944)
 
         n_k, n_s, n_b, backend = audit_sass_sm70.audit_blob(raw, entries, disasm_mode="builtin")
-        self.assertEqual((n_k, n_s, n_b, backend), (220, 162416, 2598656, "builtin"))
+        self.assertEqual((n_k, n_s, n_b, backend), (231, 168944, 2703104, "builtin"))
 
         # Confirm ./voltasm contains exact audited .rodata once
         audit_sass_sm70.audit(obj, exe, disasm_mode="builtin")
 
         n_checked, hard_errs, mio_war_errs = check_raw_sm70.audit_object(obj, disasm_mode="builtin")
-        self.assertEqual((n_checked, hard_errs, mio_war_errs), (220, 0, 0))
+        self.assertEqual((n_checked, hard_errs, mio_war_errs), (231, 0, 0))
 
         # Full 128-bit SM70 round-trip + CFG scoreboard check via toolchain/codec.py & hazards.py
         img = images.read_image(obj)
-        self.assertEqual(len(img.entries), 220)
+        self.assertEqual(len(img.entries), 231)
         ends = [off for off, _ in img.entries[1:]] + [len(img.data)]
         total_slots = 0
         for (off, _), end in zip(img.entries, ends):
@@ -342,7 +342,7 @@ class VoltasmBinaryAnd220KernelTests(unittest.TestCase):
             self.assertEqual(codec.assemble(text, arch="SM70", base=off), chunk)
             errs = [f for f in hazards.audit(insns) if f.severity == "error"]
             self.assertEqual(errs, [])
-        self.assertEqual(total_slots, 162416)
+        self.assertEqual(total_slots, 168944)
 
 
 if __name__ == "__main__":

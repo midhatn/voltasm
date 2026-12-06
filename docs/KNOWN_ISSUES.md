@@ -133,3 +133,28 @@ instruction slots.
   auto-wired as an automatic GPU-to-CPU KV eviction fallback during `--serve`. Similarly,
   `--tp-asym auto` measures the startup Dual-V100 `COPY4` HBM2 bandwidth ratio and enforces the
   `r >= 1.030` crossover guard, while the weight loader itself remains symmetric (`8704/8704`).
+
+---
+
+## `K10` `[documented / honest negative results]` — Project Diamond-Loop Upstream Adapter Scope, VRAM Delta & `CuAsmRL` Ceiling
+
+- **Upstream `sliderforthewin/Looped-Qwen3.8-27B` Checkpoint Scope:** As of `v0.7.0`, the upstream
+  MIT repository publishes `v3` (`ckpt_final.safetensors`) and `v3.1` (`v3.1/ckpt_200.safetensors`)
+  for Qwen3.8-27B (`delta_rms_match=0`); no upstream `v4.1` Qwen3.8-27B checkpoint has been released
+  yet. Both `v3.1` (`delta_rms_match=0`) and `v4.1` (`delta_rms_match=1`) wide-open-channel paths
+  are fully implemented and silicon-verified in `K1_v2`/`K2_v2`/`K3_v2`, `loop_runtime.inc`, unit
+  tests, and `--bench-loop` (`max_abs_err < 1.8e-5`). Additionally, direct inspection of upstream
+  `v3.1/ckpt_200.safetensors` shows small trained gate RMS (`g_state_base rms = 0.00693`,
+  `gamma rms = 0.00616–0.00695`, ~99.3% identity pass-through), so large-N quality claims are
+  deliberately withheld until stronger adapters are evaluated.
+- **Adapter VRAM Delta (`--loop-adapter`):** Loading a `.dloop` v3 FP16 adapter at `T=2` allocates
+  `102.75 MiB/GPU` for weights plus `44.50 MiB/GPU` (`--kv-q8`), `59.50 MiB/GPU` (`--kv-fp16`), or
+  `65.36 MiB/GPU` (`--kv-q8 --dflash2` with `TreeWY` spec buffers) for extra-pass state & QMDs.
+  When `--loop-adapter` is omitted or `--loop-t 1` is selected, runtime overhead and extra VRAM
+  delta are `0.00 MiB/GPU`.
+- **`CuAsmRL` (`sass_evo_sm70.py`) Schedule Ceiling (Negative Result):** Running 30 generations of
+  DAG-preserving evolutionary instruction scheduling against `k_loop_workspace_entry_v2_sm70` and
+  `k_gemv_bn8_hmma_vfp6_sm70` yielded `0.0` cycle improvement (`42.0 -> 42.0` cyc and
+  `20.0 -> 20.0` cyc) because both kernels are HBM2/L2-barrier-latency bound rather than ALU
+  schedule bound on GV100. Baseline hand-audited schedules were kept unchanged.
+

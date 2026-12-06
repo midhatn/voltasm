@@ -112,6 +112,76 @@ Measured on `V100-FP6-Diamond` + `dflash2/` (`+2,224 MiB/GPU` VRAM for `B_max=16
 | **Unsloth `UD-Q5_K_M` `B=1` `tg128` (unified)** | `50.98 tok/s` | **`50.99 tok/s`** | `+0.03%` | `128/128` bit-exact |
 | **Unsloth `UD-Q5_K_M` `DFlash2` (unified)** | `153.62 tok/s` | **`153.67 tok/s`** | `+0.03%` | `128/128` bit-exact |
 
+### 5.5 Project Diamond-Loop — 80-SM Cooperative FP16 Adapters, `TreeWY` + `DFlash2` & Held-Out Eval (`v0.7.0`)
+
+Measured live on idle Dual Tesla V100-SXM2-16GB (`0% / 0 MiB` preflight) with real upstream
+`sliderforthewin/Looped-Qwen3.8-27B` `v3` (`ckpt_final.safetensors`) and `v3.1`
+(`v3.1/ckpt_200.safetensors`) weights converted to `.dloop` v3 FP16 (`682` keys, `125.22 MiB` on disk,
+`102.75 MiB/GPU` weights + `44.50–65.36 MiB/GPU` state/QMD in VRAM):
+
+- **Silicon Barrier Stress & 80-SM Cooperative A/B (`--bench-loop`):**
+  - `10,000` consecutive 80-SM persistent launches on GPU 0 + `10,000` on GPU 1 (`160` SMs, `39,800`
+    L2 grid barriers via `STG.E.STRONG.GPU` / `LDG.E.STRONG.GPU` + `WARPSYNC` ITS reconvergence):
+    **`193.30 ms`**, `0` hangs, `0` errors.
+  - `B=1` adapter overhead (`D=5120`, `rank=128`): Legacy 1-SM FP32 **`6.44 ms`** vs 80-SM FP16
+    **`0.98 ms`** (**`6.56×` speedup**, max parity error `< 1.8e-5` across `v3.1` & `v4.1` modes).
+  - `B=8` adapter overhead: Legacy 1-SM FP32 `6.35 ms` vs 80-SM FP16 **`3.66 ms`** (`1.74×` speedup).
+  - `TreeWY` (`K10`) linear (`N=8, win=-1`) & binary-tree (`N=15, win=11`): **`0.00e-6`** error vs
+    FP64 reference (`0` mutated `S_0` bits on non-mutating verify); `BallotCompact` (`K11`) bit-exact
+    including `NaN` pruning.
+
+| Live Dual-V100 Configuration (`V100-FP6-Diamond`, `TP=2`) | Decode `tok/s` | `DFlash2 tau` | Parity / Verification |
+|---|---:|---:|---|
+| Stock unlooped `T=1` baseline | `77.38` | — | Reference (`0.00 MiB/GPU` adapter delta) |
+| `v3.1` `--loop-t 1` control | `77.31` | — | **`128/128` BIT-EXACT** vs unlooped |
+| Real `v3` `T=2` (`80` eff. layers) | `54.66` | — | Coherent multi-step reasoning |
+| Real `v3` `T=2 + DFlash2` (`TreeWY` `K10`) | **`99.45`** | `4.88` | **`128/128` BIT-EXACT** vs `v3` `T=2` |
+| Real `v3` `T=2 + LoopCD-Hidden` (`omega=0.5`) | `54.63` | — | `<think>`-only token-ID gating |
+| Real `v3` `T=2 + LoopCD-Hidden + DFlash2` | **`103.86`** | `5.08` | **`128/128` BIT-EXACT** vs `v3` `T=2+CD` |
+| Real `v3.1` `T=2` (`80` eff. layers) | `54.66` | — | `5/5` bit-exact deterministic runs |
+| Real `v3.1` `T=2 + DFlash2` (`TreeWY` `K10`) | **`99.61`** | `4.88` | **`128/128` BIT-EXACT** vs `v3.1` `T=2` |
+| Real `v3.1` `T=2 + LoopCD-Hidden` (`omega=0.5`) | `54.49–54.64` | — | Quoted `"</think>"` immunity verified (`cd_think_steps=109`, flips strictly at token `248069`) |
+| Real `v3.1` `T=2 + LoopCD-Hidden + DFlash2` | **`101.88–103.31`** | `5.04–5.08` | **`384/384` BIT-EXACT** crossing `</think>` boundary |
+| Real `v3.1` `T=3` (`96` eff. layers) | `44.13` | — | Coherent multi-step reasoning |
+| Real `v3.1` `T=2 + EchoLock + Riccati + CHASE` | `54.58` | — | All runtime stability guards active |
+
+- **Live `--serve --prefix-cache 4096` Salt Isolation (`pfx_set_namespace_salt`):** Interleaving
+  `loop_t=1` (`970.1 -> 870.7 ms`, `139` cached tokens) and `loop_t=2` (`1648.2 -> 1229.5 ms`,
+  `139` cached tokens) on an identical 145-token prompt yields **100% cold==warm bit-exact parity**
+  within each depth and **zero cross-contamination** (`cached=0` across `T=1 <-> T=2`).
+- **Held-Out 16-Problem Math + Python Coding Bring-Up Eval (`--serve --dflash2`, `max_tokens=768`,
+  verified via sandboxed `ParallelTreeVerifier`):**
+  - `T=1` Base: `12/16` (`6/8` math, `6/8` code, `9,846` tok, `329.79 tok/s` eff.).
+  - `T=2` Looped (`v3.1`): `13/16` (`6/8` math, `7/8` code, `9,301` tok, `107.93 tok/s` eff.).
+  - `T=2 + LoopCD-Hidden (omega=0.5)`: `12/16` (`6/8` math, `6/8` code, `9,191` tok, `106.75 tok/s` eff.).
+  - `T=2 + LoopCD-Hidden + ACE/GEPA + tree_verifier.py` (`<= 2` attempts): **`14/16`** (`7/8` math,
+    `7/8` code, `11,425` tok, `102.84 tok/s` eff.).
+  - *Honest small-N disclosure:* `N=16` is a live end-to-end bring-up smoke check (see `K10` in
+    [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)); both remaining misses truncated inside `<think>` at `768` tokens.
+- **CPU `FP-Solve` & `CuAsmRL` Real-Silicon Ceiling Checks:**
+  - `FP-Solve` (`tools/diamond_loop/fp_solve_vfp6.py`) reduced unseen E2M3 quantization-drift MSE by
+    **`8.92%`** (`0.012173 -> 0.011087`, cosine `0.994537 -> 0.995027`, NLL `4.9679 -> 4.9650`, `46`
+    adapter tensors updated, base weights frozen, `T=1` diff `0.0`).
+  - `CuAsmRL` (`tools/diamond_loop/sass_evo_sm70.py`, 30 generations) confirmed **`0.0` cycle delta**
+    on both `k_loop_workspace_entry_v2_sm70` (`42.0 -> 42.0` cyc) and `k_gemv_bn8_hmma_vfp6_sm70`
+    (`20.0 -> 20.0` cyc) because both kernels are memory/barrier-bound on GV100; baseline hand-audited
+    schedules are preserved unchanged.
+
+### 5.6 Idle-GPU Symmetric `ABBA` Text-Only Zero-Regression (`v0.7.0` vs `v0.6.0`)
+
+Measured unlooped (no `--loop-adapter`) on idle Dual-V100 (`0% / 0 MiB` preflight) against clean
+`main @ 749867f`:
+
+| Suite | `v0.6.0` (`main @ 749867f`) | `v0.7.0` (PR #5) | Delta | Token Parity |
+|---|---:|---:|---:|---|
+| Diamond `pp512` | `3,570.29 tok/s` | `3,588.14 tok/s` | `+0.50%` | BIT-EXACT (`next_tok=314`) |
+| Diamond `B=1 tg128` | `77.38 tok/s` | `77.39 tok/s` | `+0.01%` | **`128/128` BIT-EXACT** |
+| Diamond `DFlash2 tg128` | `226.94 tok/s` | `226.88 tok/s` | `-0.03%` | **`128/128` BIT-EXACT** |
+| Diamond `Vision` (`224×224`) | `77.38 tok/s` | `77.38 tok/s` | `+0.01%` | **`64/64` BIT-EXACT** |
+| Unsloth `UD-Q5_K_M pp512` | `3,488.65 tok/s` | `3,491.42 tok/s` | `+0.08%` | BIT-EXACT (`6/6` iters) |
+| Unsloth `UD-Q5_K_M tg128` | `50.85 tok/s` | `50.85 tok/s` | `-0.00%` | **`128/128` BIT-EXACT** |
+| Unsloth `UD-Q5_K_M DFlash2` | `176.39 tok/s` | `176.53 tok/s` | `+0.08%` | **`128/128` BIT-EXACT** |
+
 ---
 
 ## 6. Cross-Generation Proof — `A100-SXM4-40GB` (`SM80`) Real-Weight Cold-L2 Benchmarks
@@ -193,4 +263,10 @@ make clean && make all prof
   --dflash2 Qwen3.8-27B-V100-FP6-Diamond/dflash2 --batch-max 16 --bench-batch
 ./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --hgca --hgca-threads 36 --bench-hgca
 ./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --tp-asym auto -n 1 -p "Hi"
+
+# 7. Project Diamond-Loop: 80-SM Cooperative Barrier Stress & Live T=2 + LoopCD + DFlash2
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --loop-adapter v3.1_ckpt_200_fp16.dloop --bench-loop
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --loop-adapter v3.1_ckpt_200_fp16.dloop \
+  --loop-t 2 --loop-cd hidden --loop-omega 0.5 \
+  --dflash2 Qwen3.8-27B-V100-FP6-Diamond/dflash2 -p "Solve step by step: ..." -n 256
 ```
