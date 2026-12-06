@@ -101,9 +101,9 @@ All hot inner loops in `voltasm` are budgeted strictly below the `12 KiB` cliff:
 
 | Kernel Family | Source Module | Hot Loop Footprint | Budget Margin |
 |---|---|---:|---|
-| `256×128` 8-warp `HMMA.884.F32.F32` GEMM | `engine/kernels/kernels_p1_256x128_sm70.asm` | `9.05–10.39 KiB` | `1.61–2.95 KiB` headroom |
-| `256×128` 8-warp `HMMA.884.F16.F16` (`h884`) GEMM | `engine/kernels/kernels_q20_h884_sm70.asm` | `5.05–6.39 KiB` | `5.61–6.95 KiB` headroom |
-| 1-QMD Fused 48-layer GDN Decode Micro-Megakernel | `engine/kernels/kernels_q23_m6lite_sm70.asm` | `736 / 752` slots (`11.50–11.75 KiB`) | `< 768` slots (0 L0I$ thrash) |
+| `256×128` 8-warp `HMMA.884.F32.F32` GEMM | `engine/kernels/kernels_gemm_256x128_soa16_sm70.asm` | `9.05–10.39 KiB` | `1.61–2.95 KiB` headroom |
+| `256×128` 8-warp `HMMA.884.F16.F16` (`h884`) GEMM | `engine/kernels/kernels_gemm_256x128_h884_sm70.asm` | `5.05–6.39 KiB` | `5.61–6.95 KiB` headroom |
+| 1-QMD Fused 48-layer GDN Decode Micro-Megakernel | `engine/kernels/kernels_gdn_decode_fused_sm70.asm` | `736 / 752` slots (`11.50–11.75 KiB`) | `< 768` slots (0 L0I$ thrash) |
 
 ---
 

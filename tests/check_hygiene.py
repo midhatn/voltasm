@@ -167,9 +167,32 @@ def check_docs_links_and_roadmap_labels(errors):
     return len(doc_files), links_checked
 
 
+def check_descriptive_filenames(errors):
+    opaque_name_rx = re.compile(
+        r"^(?:kernels_(?:q\d+|pr\d+|p[1-9]_|track|top\d+)|(?:pr|top)\d+_|test_pr\d+)",
+        re.I,
+    )
+    m_lite_rx = re.compile(r"(?:^|_)m\d+lite(?:_|\.)", re.I)
+    for sub in ("engine", "tools", "tests"):
+        root = REPO_ROOT / sub
+        if not root.is_dir():
+            continue
+        for path in sorted(root.rglob("*")):
+            if not path.is_file():
+                continue
+            rel_parts = path.relative_to(REPO_ROOT).parts
+            if any(part in SKIP_DIRS for part in rel_parts):
+                continue
+            name = path.name
+            if opaque_name_rx.search(name) or m_lite_rx.search(name):
+                rel = "/".join(rel_parts)
+                errors.append(f"[opaque-filename] {rel}: use a descriptive domain filename")
+
+
 def main():
     errors = []
     check_required_files(errors)
+    check_descriptive_filenames(errors)
     n_files = check_patterns_and_crlf(errors)
     n_docs, n_links = check_docs_links_and_roadmap_labels(errors)
     if errors:

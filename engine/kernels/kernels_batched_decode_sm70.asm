@@ -1,6 +1,6 @@
 ; SPDX-License-Identifier: Apache-2.0
 ; ============================================================================
-; kernels_q26_bn16_bn32_sm70.asm - PR #4 (Q26) Native BN=16 & BN=32 Volta SM70
+; kernels_batched_decode_sm70.asm - PR #4 (Q26) Native BN=16 & BN=32 Volta SM70
 ;   HMMA.884 Decode/Verify GEMM Suite for V100-FP6 (E2M3) & INT8 (g=64).
 ;   Pure NASM -> Native NVIDIA Volta SM70 (GV100: Tesla V100) SASS.
 ;   Zero nvcc. Zero ptxas. Zero libc. Zero libcuda.so.

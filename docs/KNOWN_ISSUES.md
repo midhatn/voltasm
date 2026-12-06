@@ -58,7 +58,7 @@ aggregate read-only bandwidth) under the standard `300 W` VBIOS TDP cap.
 
 ## `K5` `[documented]` — `3/64` FFN Layers Remain Unfused in GGUF `UD-Q5_K_M` (`64/64` Fused in `V100-FP6-Diamond`)
 
-In GGUF `--decode-compact` mode (`engine/kernels/kernels_q22_decode_bw_sm70.asm`),
+In GGUF `--decode-compact` mode (`engine/kernels/kernels_decode_rd32_sm70.asm`),
 zero-divergence Fused SwiGLU FFN covers **`61/64` (`95.3%`)** of layers (`44` homogeneous-quant
 Split-Lane `BM=16` + `17` mixed-quant Split-Warp `BM=32`), with the remaining `3/64` mixed-quant
 layers falling back cleanly to the standard unfused two-QMD path. In native **`V100-FP6-Diamond`**
@@ -184,9 +184,9 @@ instruction slots.
 - **Backward Compatibility & `v0.8.1` Fail-Closed Guards (`diamond-vfp6-v2` & `--kv-fp4-nope`):**
   - Default checkpoints remain `diamond-vfp6-v1` (zero change for existing checkpoints).
   - **`diamond-vfp6-v2` rejected on normal inference (`v0.8.1`):** Checkpoints tagged `diamond-vfp6-v2`
-    (`0x4800` scale-shifted `INT8 g=64` via `tools/pr7_v2_codec.py`) are **rejected fail-closed at
+    (`0x4800` scale-shifted `INT8 g=64` via `tools/vfp6_v2_codec.py`) are **rejected fail-closed at
     normal inference launch** (`engine/qwen38/main.asm`) to prevent silent `128×` scale mis-decode by
-    `v1` production kernels; `v2` unpack is currently exercised only via `--bench-pr7`.
+    `v1` production kernels; `v2` unpack is currently exercised only via `--bench-v100`.
   - **`--loop-adapter --kv-fp4-nope` rejected fail-closed (`v0.8.1`):** Asymmetric `Q8-RoPE + FP4-NoPE`
     KV (`--kv-fp4-nope`, unlocking `--max-seq 524288` on `2× V100-16GB`) is supported across `B=1..8`,
     `DFlash2`, and Hybrid URC, but combining `--loop-adapter` with `--kv-fp4-nope` is **rejected

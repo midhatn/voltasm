@@ -8290,7 +8290,7 @@ q38_dump_gdn_state:
 ; ============================================================================
 %include "fast_divmod_x86.inc"
 ; PR #7: Target Top-20 Merge Graph, LM-Head Sampling Toggle, KV-FP4 Pointers
-;        & Live Dual-V100 Silicon Self-Test (--bench-pr7)
+;        & Live Dual-V100 Silicon Self-Test (--bench-v100; alias --bench-pr7)
 ; ============================================================================
 
 ; Helper: fill_kv_fp4_ptrs(r12=dev_ptr, rbp=att_layer_idx, rdx=cbuf0_ptr, esi=base_off, r13d=rank)
@@ -8641,7 +8641,7 @@ q38_sample_target_row:
     ret
 
 ; ============================================================================
-; --bench-pr7: Live Dual-V100 Silicon Verification of ALL 7 PR #7 SM70 Kernels
+; --bench-v100 (alias --bench-pr7): Live Dual-V100 Verification of 7 SM70 Ext Kernels
 ; ============================================================================
 _pr7_prep_qmd:
     push    rbx
@@ -9265,7 +9265,7 @@ f_pr7_tol:      dd 0x3c23d70a
 align 4
 d_pr7_fd_divs:  dd 1, 7, 13, 64, 248320, 0x80000001
 d_pr7_fd_ns:    dd 0, 1, 6, 7, 8, 12, 13, 63, 64, 65, 248319, 248320, 0x7fffffff, 0x80000000, 0xfffffffb, 0xffffffff
-m_bpr7_hdr:     db "[PR7-BENCH] Live Dual-V100 SM70 Silicon Verification (all 7 PR7 kernels):", 10, 0
+m_bpr7_hdr:     db "[V100-BENCH] Live Dual-V100 SM70 Silicon Verification (all 7 SM70 ext kernels):", 10, 0
 m_bpr7_t1_p:    db "  [PASS] 1/6 k_pr7_tap_f32_to_f16_clamped_sm70 (+-1e6/+-Inf/NaN -> exact FP16 clamp)", 10, 0
 m_bpr7_t1_f:    db "  [FAIL] 1/6 k_pr7_tap_f32_to_f16_clamped_sm70", 10, 0
 m_bpr7_t2_p:    db "  [PASS] 2/6 k_pr7_fast_divmod_u32_sm70 (96/96 boundary u32 div/mod exact)", 10, 0
@@ -9278,12 +9278,12 @@ m_bpr7_t5_p:    db "  [PASS] 5/6 k_pr7_flash_decode_fp16q_q8kv_sm70 (FP16-Q HMMA
 m_bpr7_t5_f:    db "  [FAIL] 5/6 k_pr7_flash_decode_fp16q_q8kv_sm70", 10, 0
 m_bpr7_t6_p:    db "  [PASS] 6/6 k_pr7_kv_pack_fp4_nope_sm70 + k_pr7_flash_decode_q8rope_fp4nope_sm70 exact", 10, 0
 m_bpr7_t6_f:    db "  [FAIL] 6/6 k_pr7_kv_pack_fp4_nope_sm70 + k_pr7_flash_decode_q8rope_fp4nope_sm70", 10, 0
-m_bpr7_all_ok:  db "[PR7-BENCH] ALL 6/6 LIVE SILICON TESTS PASSED (7/7 PR7 SM70 kernels verified!)", 10, 0
-m_bpr7_all_f:   db "[PR7-BENCH] ONE OR MORE LIVE SILICON TESTS FAILED!", 10, 0
+m_bpr7_all_ok:  db "[V100-BENCH] ALL 6/6 LIVE SILICON TESTS PASSED (7/7 SM70 ext kernels verified!)", 10, 0
+m_bpr7_all_f:   db "[V100-BENCH] ONE OR MORE LIVE SILICON TESTS FAILED!", 10, 0
 section .text
 
 %include "frspec_special_pin.inc"
-%include "top7_runtime.inc"
+%include "spec_ctrl_runtime.inc"
 %include "sampler_x86.inc"
 %include "dflash2_runtime.inc"
 %include "vision_runtime.inc"
@@ -9295,4 +9295,4 @@ section .text
 %include "parallel_batch_runtime.inc"
 %include "loop_runtime.inc"
 %include "loop_engine.inc"
-%include "pr4_scale_runtime.inc"
+%include "serve_scale_runtime.inc"

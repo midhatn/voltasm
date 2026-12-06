@@ -17,30 +17,30 @@ KERNEL_SRCS := \
 	engine/kernels/kernels_gemm_f16_128x128_4w_sm70.asm \
 	engine/kernels/kernels_qwen38_sm70.asm \
 	engine/kernels/kernels_nvlink_q38_sm70.asm \
-	engine/kernels/kernels_q4_gdn_wy_sm70.asm \
-	engine/kernels/kernels_q6_streamk_sm70.asm \
-	engine/kernels/kernels_q8_fa2_256_sm70.asm \
-	engine/kernels/kernels_q9a_ab_hmma_sm70.asm \
-	engine/kernels/kernels_trackb_128x256_sm70.asm \
-	engine/kernels/kernels_trackc_gdn_nvlink_sm70.asm \
-	engine/kernels/kernels_tracka_fused_dq_sm70.asm \
-	engine/kernels/kernels_trackab_fused_128x256_sm70.asm \
-	engine/kernels/kernels_trackd_dflash2_sm70.asm \
-	engine/kernels/kernels_p3_nongemm_sm70.asm \
-	engine/kernels/kernels_p2_nvlink_sm70.asm \
-	engine/kernels/kernels_p1_256x128_sm70.asm \
-	engine/kernels/kernels_q19_decode_rocket_sm70.asm \
-	engine/kernels/kernels_q20_h884_sm70.asm \
-	engine/kernels/kernels_q20_gdn_f16_sm70.asm \
-	engine/kernels/kernels_q22_decode_bw_sm70.asm \
-	engine/kernels/kernels_q23_m6lite_sm70.asm \
+	engine/kernels/kernels_gdn_wy_sm70.asm \
+	engine/kernels/kernels_gemm_streamk_sm70.asm \
+	engine/kernels/kernels_fa2_256_sm70.asm \
+	engine/kernels/kernels_gdn_ab_hmma_sm70.asm \
+	engine/kernels/kernels_gemm_f16_128x256_sm70.asm \
+	engine/kernels/kernels_gdn_nvlink_sm70.asm \
+	engine/kernels/kernels_gemm_fused_dq_sm70.asm \
+	engine/kernels/kernels_gemm_fused_128x256_sm70.asm \
+	engine/kernels/kernels_dflash2_sm70.asm \
+	engine/kernels/kernels_nongemm_fused_sm70.asm \
+	engine/kernels/kernels_nvlink_overlap_sm70.asm \
+	engine/kernels/kernels_gemm_256x128_soa16_sm70.asm \
+	engine/kernels/kernels_decode_hmma_sm70.asm \
+	engine/kernels/kernels_gemm_256x128_h884_sm70.asm \
+	engine/kernels/kernels_gdn_f16_sm70.asm \
+	engine/kernels/kernels_decode_rd32_sm70.asm \
+	engine/kernels/kernels_gdn_decode_fused_sm70.asm \
 	engine/kernels/kernels_diamond_vfp6_sm70.asm \
 	engine/kernels/kernels_diamond_fast_sm70.asm \
-	engine/kernels/kernels_top7_sm70.asm \
+	engine/kernels/kernels_spec_decode_ext_sm70.asm \
 	engine/kernels/kernels_vision_sm70.asm \
-	engine/kernels/kernels_q26_bn16_bn32_sm70.asm \
-	engine/kernels/kernels_q28_loop_adapter_sm70.asm \
-	engine/kernels/kernels_pr7_v100_sm70.asm
+	engine/kernels/kernels_batched_decode_sm70.asm \
+	engine/kernels/kernels_loop_adapter_sm70.asm \
+	engine/kernels/kernels_v100_ext_sm70.asm
 
 COMMON_OBJS := \
 	$(BUILD)/nvrm.o \
@@ -80,10 +80,10 @@ $(BUILD)/gguf_dflash2.o: engine/qwen38/gguf_dflash2.asm engine/qwen38/df2_safete
 $(BUILD)/safetensors_vfp6.o: engine/qwen38/safetensors_vfp6.asm | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/qwen38_engine.o: engine/qwen38/qwen38_engine.asm engine/qwen38/frspec_special_pin.inc engine/qwen38/top7_runtime.inc engine/qwen38/sampler_x86.inc engine/qwen38/fast_divmod_x86.inc engine/qwen38/sam_cpu_x86.inc engine/qwen38/dflash2_runtime.inc engine/qwen38/vision_runtime.inc engine/qwen38/vision_engine.inc engine/qwen38/prefix_cache_x86.inc engine/qwen38/urc_df2_ring.inc engine/qwen38/serve_async_ttft.inc engine/qwen38/hgca_avx2.inc engine/qwen38/parallel_batch_runtime.inc engine/qwen38/pr4_scale_runtime.inc engine/runtime/loop_runtime.inc engine/qwen38/loop_engine.inc engine/driver/async_ce_nvrm.inc engine/driver/nvrm_consts.inc | $(BUILD)
+$(BUILD)/qwen38_engine.o: engine/qwen38/qwen38_engine.asm engine/qwen38/frspec_special_pin.inc engine/qwen38/spec_ctrl_runtime.inc engine/qwen38/sampler_x86.inc engine/qwen38/fast_divmod_x86.inc engine/qwen38/sam_cpu_x86.inc engine/qwen38/dflash2_runtime.inc engine/qwen38/vision_runtime.inc engine/qwen38/vision_engine.inc engine/qwen38/prefix_cache_x86.inc engine/qwen38/urc_df2_ring.inc engine/qwen38/serve_async_ttft.inc engine/qwen38/hgca_avx2.inc engine/qwen38/parallel_batch_runtime.inc engine/qwen38/serve_scale_runtime.inc engine/runtime/loop_runtime.inc engine/qwen38/loop_engine.inc engine/driver/async_ce_nvrm.inc engine/driver/nvrm_consts.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/qwen38_engine_prof.o: engine/qwen38/qwen38_engine.asm engine/qwen38/frspec_special_pin.inc engine/qwen38/top7_runtime.inc engine/qwen38/sampler_x86.inc engine/qwen38/fast_divmod_x86.inc engine/qwen38/sam_cpu_x86.inc engine/qwen38/dflash2_runtime.inc engine/qwen38/vision_runtime.inc engine/qwen38/vision_engine.inc engine/qwen38/prefix_cache_x86.inc engine/qwen38/urc_df2_ring.inc engine/qwen38/serve_async_ttft.inc engine/qwen38/hgca_avx2.inc engine/qwen38/parallel_batch_runtime.inc engine/qwen38/pr4_scale_runtime.inc engine/runtime/loop_runtime.inc engine/qwen38/loop_engine.inc engine/driver/async_ce_nvrm.inc engine/driver/nvrm_consts.inc | $(BUILD)
+$(BUILD)/qwen38_engine_prof.o: engine/qwen38/qwen38_engine.asm engine/qwen38/frspec_special_pin.inc engine/qwen38/spec_ctrl_runtime.inc engine/qwen38/sampler_x86.inc engine/qwen38/fast_divmod_x86.inc engine/qwen38/sam_cpu_x86.inc engine/qwen38/dflash2_runtime.inc engine/qwen38/vision_runtime.inc engine/qwen38/vision_engine.inc engine/qwen38/prefix_cache_x86.inc engine/qwen38/urc_df2_ring.inc engine/qwen38/serve_async_ttft.inc engine/qwen38/hgca_avx2.inc engine/qwen38/parallel_batch_runtime.inc engine/qwen38/serve_scale_runtime.inc engine/runtime/loop_runtime.inc engine/qwen38/loop_engine.inc engine/driver/async_ce_nvrm.inc engine/driver/nvrm_consts.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -DPROFILE_QMD -o $@ $<
 
 $(BUILD)/main.o: engine/qwen38/main.asm engine/qwen38/hf_tokenizer.inc engine/qwen38/http_openai.inc engine/qwen38/serve_runtime.inc engine/runtime/constants.inc | $(BUILD)
@@ -152,8 +152,8 @@ emu-ci: $(BUILD)/kernels_all_q38.o
 		tests/test_emu_sm70.py \
 		tests/test_qmd_ampere.py \
 		tests/test_sandbox_guard.py \
-		tests/test_pr7_sampler.py \
-		tests/test_pr7_v100_upgrades.py
+		tests/test_sampler_x86.py \
+		tests/test_v100_ext_upgrades.py
 
 audit-cpu: $(BUILD)/kernels_all_q38.o voltasm
 	$(PYTHON) -B toolchain/sass.py verify --arch SM70 $(BUILD)/kernels_all_q38.o

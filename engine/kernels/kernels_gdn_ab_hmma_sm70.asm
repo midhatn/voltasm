@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels_q9a_ab_hmma_sm70.asm - Q9a: Dequant-Once-to-L2 + Transposed 1.0x-X
+; kernels_gdn_ab_hmma_sm70.asm - Q9a: Dequant-Once-to-L2 + Transposed 1.0x-X
 ;                                Volta SM70 HMMA.884 Fused alpha+beta+gates!
 ;
 ; Zero nvcc. Zero ptxas. Zero libcuda.so. 100% pure NASM -> SM70 SASS.

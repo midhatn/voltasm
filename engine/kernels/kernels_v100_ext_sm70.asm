@@ -1,6 +1,6 @@
 ; SPDX-License-Identifier: MIT
 ; ============================================================================
-; kernels_pr7_v100_sm70.asm - Pure NASM Volta SM70 (GV100) SASS Upgrades (PR #7)
+; kernels_v100_ext_sm70.asm - Pure NASM Volta SM70 (GV100) SASS Upgrades (PR #7)
 ;
 ; Zero nvcc. Zero ptxas. Zero libcuda.so. Pre-FP8 Tensor Core target (SM70).
 ; Assembles both standalone (for offline codec/auditor/emulator verification)

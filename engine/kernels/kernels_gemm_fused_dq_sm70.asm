@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels_tracka_fused_dq_sm70.asm - Track A Load-Time Repack + Fused
+; kernels_gemm_fused_dq_sm70.asm - Track A Load-Time Repack + Fused
 ;   Zero-Contention Q5_K / Q6_K Dequant-in-GEMM Kernels for Volta SM70 (GV100)
 ;
 ; Zero nvcc. Zero ptxas. Zero libcuda.so. 100% pure NASM -> SM70 SASS.

@@ -4,7 +4,42 @@ All notable milestones in `voltasm` are documented here. Every release builds as
 zero-libc, zero-CUDA static ELF64 executable (`nasm` + `ld` only) and passes strict
 128-bit SM70 instruction round-trip and static CFG hazard verification.
 
-## Unreleased — Dead SM70 Kernel Pruning, Maintainer-Review Parity, Docs/Hygiene Hardening & Dead-Tool Removal
+## Unreleased — Descriptive Filenames, `--bench-v100`, Dead SM70 Kernel Pruning & Maintainer-Review Parity
+
+### Refactored / Renamed (Descriptive Filenames & `--bench-v100`)
+- **Promoted `--bench-v100` (`[V100-BENCH]`) as the primary CLI microbenchmark self-test flag** in `engine/qwen38/main.asm` (`--help` banner & `diamond-vfp6-v2` fail-closed error hint) and `engine/qwen38/qwen38_engine.asm` (`[V100-BENCH]` log prefix). Retained `--bench-pr7` as a hidden backward-compatible CLI alias dispatching the identical `6`-suite verifier (`7` SM70 extension kernels).
+- **Renamed all `28` remaining sprint/PR/track-tagged filenames via `git mv`** across `engine/kernels/` (`21`), `engine/qwen38/` (`2`), `tools/` (`1`), and `tests/` (`4`), preserving the exact `engine/kernels/kernels_all_q38.asm` `%include` order and leaving **`build/kernels_all_q38.o` `.rodata` 100% byte-identical** (`29` modules, `183` kernels, `129,280` slots, `2,068,480 B`, SHA-256 `f907e5ca72d6558fb36116ec6753516db3d0893143bff03f2d6c71abbc691ad8`). Updated `Makefile`, `toolchain/PROVENANCE.json`, `NOTICE`, `README.md`, `docs/*.md`, and tests; added an opaque-filename regression guard in `tests/check_hygiene.py`.
+
+| Previous Filename | New Descriptive Filename |
+|---|---|
+| `engine/kernels/kernels_p1_256x128_sm70.asm` | `engine/kernels/kernels_gemm_256x128_soa16_sm70.asm` |
+| `engine/kernels/kernels_p2_nvlink_sm70.asm` | `engine/kernels/kernels_nvlink_overlap_sm70.asm` |
+| `engine/kernels/kernels_p3_nongemm_sm70.asm` | `engine/kernels/kernels_nongemm_fused_sm70.asm` |
+| `engine/kernels/kernels_pr7_v100_sm70.asm` | `engine/kernels/kernels_v100_ext_sm70.asm` |
+| `engine/kernels/kernels_q4_gdn_wy_sm70.asm` | `engine/kernels/kernels_gdn_wy_sm70.asm` |
+| `engine/kernels/kernels_q6_streamk_sm70.asm` | `engine/kernels/kernels_gemm_streamk_sm70.asm` |
+| `engine/kernels/kernels_q8_fa2_256_sm70.asm` | `engine/kernels/kernels_fa2_256_sm70.asm` |
+| `engine/kernels/kernels_q9a_ab_hmma_sm70.asm` | `engine/kernels/kernels_gdn_ab_hmma_sm70.asm` |
+| `engine/kernels/kernels_q19_decode_rocket_sm70.asm` | `engine/kernels/kernels_decode_hmma_sm70.asm` |
+| `engine/kernels/kernels_q20_gdn_f16_sm70.asm` | `engine/kernels/kernels_gdn_f16_sm70.asm` |
+| `engine/kernels/kernels_q20_h884_sm70.asm` | `engine/kernels/kernels_gemm_256x128_h884_sm70.asm` |
+| `engine/kernels/kernels_q22_decode_bw_sm70.asm` | `engine/kernels/kernels_decode_rd32_sm70.asm` |
+| `engine/kernels/kernels_q23_m6lite_sm70.asm` | `engine/kernels/kernels_gdn_decode_fused_sm70.asm` |
+| `engine/kernels/kernels_q26_bn16_bn32_sm70.asm` | `engine/kernels/kernels_batched_decode_sm70.asm` |
+| `engine/kernels/kernels_q28_loop_adapter_sm70.asm` | `engine/kernels/kernels_loop_adapter_sm70.asm` |
+| `engine/kernels/kernels_top7_sm70.asm` | `engine/kernels/kernels_spec_decode_ext_sm70.asm` |
+| `engine/kernels/kernels_tracka_fused_dq_sm70.asm` | `engine/kernels/kernels_gemm_fused_dq_sm70.asm` |
+| `engine/kernels/kernels_trackab_fused_128x256_sm70.asm` | `engine/kernels/kernels_gemm_fused_128x256_sm70.asm` |
+| `engine/kernels/kernels_trackb_128x256_sm70.asm` | `engine/kernels/kernels_gemm_f16_128x256_sm70.asm` |
+| `engine/kernels/kernels_trackc_gdn_nvlink_sm70.asm` | `engine/kernels/kernels_gdn_nvlink_sm70.asm` |
+| `engine/kernels/kernels_trackd_dflash2_sm70.asm` | `engine/kernels/kernels_dflash2_sm70.asm` |
+| `engine/qwen38/pr4_scale_runtime.inc` | `engine/qwen38/serve_scale_runtime.inc` |
+| `engine/qwen38/top7_runtime.inc` | `engine/qwen38/spec_ctrl_runtime.inc` |
+| `tools/pr7_v2_codec.py` | `tools/vfp6_v2_codec.py` |
+| `tests/test_pr4_runtime.py` | `tests/test_serve_scale_runtime.py` |
+| `tests/test_pr5_loop_runtime.py` | `tests/test_loop_runtime.py` |
+| `tests/test_pr7_sampler.py` | `tests/test_sampler_x86.py` |
+| `tests/test_pr7_v100_upgrades.py` | `tests/test_v100_ext_upgrades.py` |
 
 ### Removed / Refactored (Dead SM70 Kernel Pruning)
 - **Pruned `55` unconditionally dead `k_*` Volta `SM70` kernels (`-41,648` instruction slots = `-666,368 B` / `-650.75 KiB`, `24.37%` of kernel `.rodata`):**

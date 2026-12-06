@@ -15,7 +15,7 @@
 %ifndef LOOP_ENGINE_INC
 %define LOOP_ENGINE_INC
 
-; --- External SM70 Loop Kernels (11 kernels in kernels_q28_loop_adapter_sm70.asm) ---
+; --- External SM70 Loop Kernels (11 kernels in kernels_loop_adapter_sm70.asm) ---
 extern k_loop_workspace_entry_sm70
 extern k_loop_layer_mixer_sm70
 extern k_loop_lora_shared_a_add_sm70

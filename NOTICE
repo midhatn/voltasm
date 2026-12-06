@@ -57,7 +57,7 @@ File-Level Attribution
        engine/qwen38/df2_safetensors.inc
        engine/qwen38/dflash2_runtime.inc
        engine/qwen38/frspec_special_pin.inc
-       engine/qwen38/top7_runtime.inc
+       engine/qwen38/spec_ctrl_runtime.inc
        engine/qwen38/sam_cpu_x86.inc
        engine/qwen38/sampler_x86.inc
        engine/qwen38/fast_divmod_x86.inc
@@ -70,7 +70,7 @@ File-Level Attribution
        engine/qwen38/urc_df2_ring.inc
        engine/qwen38/hgca_avx2.inc
        engine/qwen38/parallel_batch_runtime.inc
-       engine/qwen38/pr4_scale_runtime.inc
+       engine/qwen38/serve_scale_runtime.inc
        engine/runtime/loop_runtime.inc
        engine/qwen38/loop_engine.inc
        engine/qwen38/gguf_qwen38.asm
@@ -87,12 +87,12 @@ File-Level Attribution
    - Standalone verification tests, CLI tooling, examples, CI, and documentation:
        tests/test_auditors_sm70.py
        tests/test_engine_runtime.py
-       tests/test_pr4_runtime.py
-       tests/test_pr5_loop_runtime.py
-       tests/test_pr7_sampler.py
-       tests/test_pr7_v100_upgrades.py
+       tests/test_serve_scale_runtime.py
+       tests/test_loop_runtime.py
+       tests/test_sampler_x86.py
+       tests/test_v100_ext_upgrades.py
        tests/test_diamond_loop.py
-       tools/pr7_v2_codec.py
+       tools/vfp6_v2_codec.py
        tools/v100_ops_qa_gate.py
        tools/diamond_loop/*.py
        tests/check_provenance.py

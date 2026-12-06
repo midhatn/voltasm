@@ -197,8 +197,8 @@ Measured unlooped (no `--loop-adapter`) on idle Dual-V100 (`0% / 0 MiB` prefligh
 Measured live on idle Dual Tesla V100-SXM2-16GB (`0%` util, `0 MiB` VRAM, `performance` CPU governor,
 `0` ECC errors via `tools/v100_ops_qa_gate.py preflight --expected-sm-clock 1530`):
 
-- **Live Dual-V100 6-Suite Kernel Self-Test (`--bench-pr7`):** **`6/6` PASS** across all `7/7` new
-  SM70 kernels in `engine/kernels/kernels_pr7_v100_sm70.asm` (`k_pr7_tap_f32_to_f16_clamped_sm70`,
+- **Live Dual-V100 6-Suite Kernel Self-Test (`--bench-v100`):** **`6/6` PASS** across all `7/7` new
+  SM70 kernels in `engine/kernels/kernels_v100_ext_sm70.asm` (`k_pr7_tap_f32_to_f16_clamped_sm70`,
   `k_pr7_fast_divmod_u32_sm70` [`96/96` exact], `k_pr7_i8g64_v2_unpack_test_sm70` [`0x4800` v2 + v1
   compat], `k_pr7_top20_merge_sm70` [`5120+5120 -> K=20` tie-break + NaN guard],
   `k_pr7_flash_decode_fp16q_q8kv_sm70`, `k_pr7_kv_pack_fp4_nope_sm70`, and
@@ -234,7 +234,7 @@ Measured on idle Dual Tesla V100 (`0% / 0 MiB` preflight, symmetric `A -> B -> B
 - **`v0.8.1` `--kv-fp4-nope` `B=1..8`, URC Isolation & Looped Sampling (`719f77c`):**
   - Replaced `B=1`-only K-norm path with `PT_GRID_Y_B`-patched `B=1..8` fused K-RMSNorm/RoPE64 graphs: `1,054`-token `--kv-fp4-nope` prefill jumped **`6.36×`** (`74.69 -> 475.07 tok/s` plain / `471.03 tok/s` `DFlash2`, exact needle recall `849271`), and short `--kv-fp4-nope --dflash2` decode reached **`153.68 tok/s`** (`24/24` and `11/11` bit-exact vs plain).
   - Native `FP4-NoPE` Hybrid URC save/restore (`96` 1D `NVC3B5` DMAs, `3,488 B <= 12 KiB` pushbuffer) delivered **`10.4×–11.9×`** warm TTFT reduction with isolated `User A` / `User B` recall and warm `DFlash2` sampling.
-  - Added fail-closed launch guards rejecting `diamond-vfp6-v2` on normal inference (`--bench-pr7` unpack test only) and rejecting `--loop-adapter --kv-fp4-nope` (see `K11` in [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)).
+  - Added fail-closed launch guards rejecting `diamond-vfp6-v2` on normal inference (`--bench-v100` unpack test only) and rejecting `--loop-adapter --kv-fp4-nope` (see `K11` in [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)).
 - **Maintainer-Review Parity (`da5bd4c`, P2P Probe, Sticky GPU Poison `503` & Vision Validation):**
   - `test_hello` (`256/256`), `test_nvlink` (`4096/4096` SM70 NVLink read, **`76,196 MB/s`** 1 GiB P2P DMA, **`7,061 ns/round`** AllReduce), and a **`1,000 MiB` churn probe** (`500 × 1 MiB` `GPU_ALLOC_PEER` alloc+free on both GPUs): **`0 MiB` leaked** (`24 -> 24 MiB` per GPU).
   - Vision embedding SHA-256 and `16/16` greedy tokens bit-exact vs `v0.8.1` on both `333`-tensor `V100-FP6-Diamond` (`77.44 tok/s`) and `334`-tensor `UD-Q5_K_M` + `mmproj-F16.gguf` (`50.86` vs `50.80 tok/s`).
@@ -330,7 +330,7 @@ make clean && make all prof
 
 # 8. Serving/Sampling/Microarch Self-Test, Preflight, SSE Gap Probe, FP16-Q & 512K FP4-NoPE
 python3 tools/v100_ops_qa_gate.py preflight --expected-sm-clock 1530
-./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --bench-pr7
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --bench-v100
 ./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --kv-q8 --kv-fp16q --hgca --hgca-threads 36 --bench-hgca
 ./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --max-seq 524288 --kv-fp4-nope --embed-host --rope-fp64 --raw -p "The capital of France is" -n 32
 ./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --dflash2 Qwen3.8-27B-V100-FP6-Diamond/dflash2 --temp 0.7 --top-p 0.95 --top-k 20 --presence-penalty 0.5 --seed 42 --raw -p "The capital of France is" -n 64

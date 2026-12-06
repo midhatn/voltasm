@@ -1,6 +1,6 @@
 ; SPDX-License-Identifier: Apache-2.0
 ; ============================================================================
-; kernels_top7_sm70.asm - Top-7 Lossless Volta SM70 (GV100) Speedup Suite
+; kernels_spec_decode_ext_sm70.asm - Top-7 Lossless Volta SM70 (GV100) Speedup Suite
 ;   Pure NASM -> Native NVIDIA Volta SM70 (Tesla V100) SASS Machine Code.
 ;   Zero nvcc. Zero ptxas. Zero libc. Zero libcuda.so.
 ;

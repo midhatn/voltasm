@@ -64,7 +64,7 @@ extern q38_dump_gdn_state
 %endif
 
 section .rodata
-m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--prefix-cache [MiB]] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--kv-q8|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--max-seq N] [--rope-fp64] [--embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-hgca] [--bench-pr7]", 10, 0
+m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--prefix-cache [MiB]] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--kv-q8|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--max-seq N] [--rope-fp64] [--embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-hgca] [--bench-v100]", 10, 0
 m_fl_help:  db "--help", 0
 m_fl_h:     db "-h", 0
 m_def_p:    db "The capital of France is", 0
@@ -130,6 +130,7 @@ m_fl_ppen:  db "--presence-penalty", 0
 m_fl_seed:  db "--seed", 0
 m_fl_kv16q: db "--kv-fp16q", 0
 m_fl_kvfp4: db "--kv-fp4-nope", 0
+m_fl_bv100: db "--bench-v100", 0
 m_fl_bpr7:  db "--bench-pr7", 0
 align 4
 cli_f32_one: dd 0x3f800000
@@ -1195,10 +1196,16 @@ _start:
     jmp     .arg_next
 .chk_pr7_bench:
     mov     rdi, r14
+    lea     rsi, [rel m_fl_bv100]
+    call    str_eq
+    test    rax, rax
+    jnz     .set_v100_bench
+    mov     rdi, r14
     lea     rsi, [rel m_fl_bpr7]
     call    str_eq
     test    rax, rax
     jz      .chk_extra_fl2
+.set_v100_bench:
     mov     dword [rel g_bench_pr7], 1
     jmp     .arg_next
 .chk_extra_fl2:
@@ -2866,7 +2873,7 @@ parse_f32_arg:
     ret
 section .rodata
 m_err_fp4_loop: db "[ERR] --kv-fp4-nope is not supported with --loop-adapter (use default Q8_0_64 or --kv-fp16).", 10, 0
-m_err_vfp6_v2:  db "[ERR] diamond-vfp6-v2 checkpoint detected: inference kernels expect diamond-vfp6-v1 (0x6400); pass --bench-pr7 to verify the opt-in 0x4800 v2 unpack kernel.", 10, 0
+m_err_vfp6_v2:  db "[ERR] diamond-vfp6-v2 checkpoint detected: inference kernels expect diamond-vfp6-v1 (0x6400); pass --bench-v100 to verify the opt-in 0x4800 v2 unpack kernel.", 10, 0
 align 8
 pf_d_10:    dq 10.0
 pf_d_01:    dq 0.1

@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels_q20_h884_sm70.asm - Experiment Q20 Part A:
+; kernels_gemm_256x128_h884_sm70.asm - Experiment Q20 Part A:
 ;   Native Volta SM70 HMMA.884.F16.F16 (h884) 256(N)x128(M) 8-Warp HSK Kernels
 ;   for the 128 RMSNorm'd Projections (64x ffn_gu_dual + 48x gdn_qkv_gate + 16x att_qkv)
 ;

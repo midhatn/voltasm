@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels_q8_fa2_256_sm70.asm - Q8: Volta SM70 (GV100) HMMA.884.F32.F32
+; kernels_fa2_256_sm70.asm - Q8: Volta SM70 (GV100) HMMA.884.F32.F32
 ;                               D=256 Causal Gated FlashAttention-2!
 ;
 ; Zero nvcc. Zero ptxas. Zero libcuda.so. 100% pure NASM -> SM70 SASS.

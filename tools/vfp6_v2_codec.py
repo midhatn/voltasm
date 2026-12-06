@@ -5,7 +5,7 @@
 Zero third-party dependencies (pure Python standard library).
 Provides bit-exact reference encoders, decoders, metadata schema helpers,
 and VRAM footprint calculators matching:
-  - engine/kernels/kernels_pr7_v100_sm70.asm:
+  - engine/kernels/kernels_v100_ext_sm70.asm:
       * k_pr7_i8g64_v2_unpack_test_sm70  (DIA_I8G64_V2_UNPACK)
       * k_pr7_kv_pack_fp4_nope_sm70
       * k_pr7_flash_decode_q8rope_fp4nope_sm70
@@ -269,7 +269,7 @@ def quantize_fp4_e2m1_scalar(x: float) -> int:
     """Quantize a normalized float x into 4-bit OCP FP4-E2M1 nibble (0..15).
 
     Matches the exact OCP FP4-E2M1 round-to-nearest-even midpoint ladder and canonical `+0` zero handling
-    in `PR7_QUANT_FP4_E2M1` (`kernels_pr7_v100_sm70.asm`).
+    in `PR7_QUANT_FP4_E2M1` (`kernels_v100_ext_sm70.asm`).
     """
     if math.isnan(x):
         return 0

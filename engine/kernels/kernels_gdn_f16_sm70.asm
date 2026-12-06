@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels_q20_gdn_f16_sm70.asm - Experiment Q20 Part B (Tier-2 P3-4 + P3-5):
+; kernels_gdn_f16_sm70.asm - Experiment Q20 Part B (Tier-2 P3-4 + P3-5):
 ;   Lossless FP16 GDN Intermediate Buffers (buf_a/b/y/c) Across All 48 GDN Layers
 ;   (Proven Lossless on Live Qwen3.8-27B in Q18 Phase 2A: max|x| <= 15.65, 0 NaNs!)
 ;

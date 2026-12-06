@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels_q19_decode_rocket_sm70.asm - Experiment Q19 (Lossless Decode Rocket)
+; kernels_decode_hmma_sm70.asm - Experiment Q19 (Lossless Decode Rocket)
 ;   Target: Cut --dflash2 cycle time from 29.1 ms -> ~12-14 ms (~350-600+ tok/s!)
 ;   Zero nvcc. Zero ptxas. Zero libcuda.so. 100% pure NASM -> Volta SM70 SASS.
 ;   Uniform 64 KB SMEM / 64 KB L1 carveout compatible across ALL 13 kernels!
@@ -2143,7 +2143,7 @@ k_df2_selector_walk_fast_sm70:
 ;    12.  k_gemv_bn8_hmma_iq4_xs_raw_sm70    (136 B/SB,  18 tensors, 0.380 GB/GPU)
 ;    13.  k_gemv_bn8_hmma_iq4_nl_raw_sm70    (144 B/SB,   3 tensors, 0.075 GB/GPU)
 ;
-;   100% IDENTICAL cbuf0 ABI to k_gemv_bn8_hmma_* in kernels_trackd_dflash2_sm70.asm:
+;   100% IDENTICAL cbuf0 ABI to k_gemv_bn8_hmma_* in kernels_dflash2_sm70.asm:
 ;     c0[0x160] u64 out_va        ([B, ldY] f32/f16, OR [split_k, B, ldY] f32 if split_k>1)
 ;     c0[0x168] u64 w_va          (Raw GGUF [M, K] weights)
 ;     c0[0x170] u64 x_f16_va      ([B, K] row-major FP16)

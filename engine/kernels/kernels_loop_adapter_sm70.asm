@@ -1,6 +1,6 @@
 ; SPDX-License-Identifier: MIT
 ; ============================================================================
-; kernels_q28_loop_adapter_sm70.asm - PR #5 (Q28) Adaptive-Depth
+; kernels_loop_adapter_sm70.asm - PR #5 (Q28) Adaptive-Depth
 ;   Looped-Qwen3.8-27B Pure Volta SM70 SASS Kernel Suite.
 ;   Pure NASM -> Native NVIDIA Volta SM70 (GV100: Tesla V100) SASS.
 ;   Zero nvcc. Zero ptxas. Zero libc. Zero libcuda.so.

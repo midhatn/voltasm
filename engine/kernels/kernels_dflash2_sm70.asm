@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels_trackd_dflash2_sm70.asm - Track D Pure-SASS Volta SM70 (GV100) Kernels:
+; kernels_dflash2_sm70.asm - Track D Pure-SASS Volta SM70 (GV100) Kernels:
 ;   1. Fast Native BN=8 Volta HMMA.884 Target Verify & B=1..8 Decode GEMMs
 ;      (Q5K_4K_F32, Q6K_4K_F32, Raw Q5_K, Raw Q6_K, FP16, + Split-K Reduce)
 ;      -> 125.3 TF peak, 0% N=8 Tensor Core waste (4-quadpair 8x8x4 mapping),

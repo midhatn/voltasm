@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels_p3_nongemm_sm70.asm - Research Pillar P3 (Tier 1 Non-GEMM Compression)
+; kernels_nongemm_fused_sm70.asm - Research Pillar P3 (Tier 1 Non-GEMM Compression)
 ;
 ; Zero nvcc. Zero ptxas. Zero libcuda.so. 100% pure NASM -> Volta SM70 SASS.
 ; Uniform 64 KB SMEM / 64 KB L1 carveout compatible across all 10 kernels!
@@ -22,7 +22,7 @@
 ; ============================================================================
 
 ; ============================================================================
-; Shared guards & P3-prefixed helper macros for kernels_p3_nongemm_sm70.asm
+; Shared guards & P3-prefixed helper macros for kernels_nongemm_fused_sm70.asm
 ; Zero symbol or macro collisions with existing kernels_all_q38.asm!
 ; ============================================================================
 %ifndef R128

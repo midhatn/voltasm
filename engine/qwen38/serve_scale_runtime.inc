@@ -1,6 +1,6 @@
 ; SPDX-License-Identifier: Apache-2.0
 ; ============================================================================
-; pr4_scale_runtime.inc - Pure x86-64 NASM PR #4 Scale Runtime Wiring for
+; serve_scale_runtime.inc - Pure x86-64 NASM PR #4 Scale Runtime Wiring for
 ;   Dual-V100 TP=2 Qwen3.8-27B (Included at bottom of qwen38_engine.asm)
 ;
 ; Subsystems:
