@@ -276,6 +276,9 @@ global k_gemv_bn8_hmma_iq4_nl_raw_sm70
 ;    c0[0x188] u64 v_blk_f16_va   ([8, 4, 128] f16 ephemeral block V)
 ;    c0[0x190] u64 state_va       ([+44]=df2_ctx_len s; 0 -> c0[0x198]=s_imm)
 ;    c0[0x198] u32 s_imm
+;    c0[0x1a0] u64 ws_far_k16_va  ([4, 512, 128] f16; 0 = disabled, bit-exact SWA)
+;    c0[0x1a8] u64 ws_far_v16_va  ([4, 512, 128] f16)
+;    c0[0x1b0] u64 ws_far_nfar_va ([4] u32 chunk counts 0..32 per local kvh)
 ; ----------------------------------------------------------------------------
 align 256
 k_df2_swa_attn_b8_splitk_sm70:
@@ -292,8 +295,43 @@ k_df2_swa_attn_b8_splitk_sm70:
     S_LDG_E             R57, R4, 44, CTRL_WR(4, 2), PRED_P0 ; s = df2_ctx_len (bar 4)
 
     ; Wait SR bars 0..3 + s bar 4 (mask 31)
+    ; Optional Pre-RoPE Far-KV prefix splice: active iff ws_far_k16_va != 0 &&
+    ; ws_far_nfar_va != 0 && s > 2048 && n_far > 0. Sets R0 = s-2048, R1 = R0 + n_far*16.
+    ; When disabled or n_far == 0: R0 = 0, R1 = 0 -> exact bit-identical stock SWA!
+    S_MOV_I             R0, 0, CTRL_WAIT(31, 1)             ; far_lo
+    S_MOV_I             R1, 0, CTRL_ALU(1)                  ; p_far_end (0 = off)
+    S_MOV_C0            R8,  0x1a0, CTRL_ALU(1)             ; ws_far_k16_va
+    S_MOV_C0            R9,  0x1a4, CTRL_ALU(1)
+    S_MOV_C0            R10, 0x1b0, CTRL_ALU(1)             ; ws_far_nfar_va
+    S_MOV_C0            R11, 0x1b4, CTRL_ALU(6)
+    S_LOP3_R            R8,  R8,  R9,  LOP3_OR, CTRL_ALU(1)
+    S_LOP3_R            R12, R10, R11, LOP3_OR, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_EQ, P0, R8,  0, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_EQ, P1, R12, 0, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_LE, P2, R57, 2048, CTRL_YLD(13)
+    S_BRA               .swsk_stock_win, PRED_P0, CTRL_ALU(5)
+    S_BRA               .swsk_stock_win, PRED_P1, CTRL_ALU(5)
+    S_BRA               .swsk_stock_win, PRED_P2, CTRL_ALU(5)
+
+    S_SHF_R_U32_I       R12, R55, 2, CTRL_ALU(6)            ; kh = qh >> 2
+    S_IMAD_WIDE_U32_I   R10, R12, 4, R10, CTRL_ALU(6)
+    S_LDG_E             R8,  R10, 0, CTRL_WR(4, 2)          ; n_far = ws_far_nfar[kh]
+    S_ISETP_U32_I       CMP_LE, P0, R8, 32, CTRL_WAIT(16, 6)
+    S_SEL_I             R8,  R8, 32, P0, CTRL_ALU(6)        ; clamp <= 32
+    S_ISETP_U32_I       CMP_EQ, P0, R8, 0, CTRL_YLD(13)
+    S_BRA               .swsk_stock_win, PRED_P0, CTRL_ALU(5)
+
+    ; Active Far-KV window: exact 2048 context tokens = n_far*16 far + (2048-n_far*16) recent
+    S_IADD3_I           R0, R57, -2048, RZ, CTRL_ALU(1)     ; far_lo = s - 2048
+    S_SHL_I             R8, R8, 4, CTRL_ALU(6)              ; n_far_tok = n_far * 16
+    S_IADD3_R           R1, R0, R8, RZ, CTRL_ALU(1)         ; p_far_end = far_lo + n_far_tok
+    S_MOV_R             R6, R0, CTRL_ALU(1)                 ; lo = s - 2048
+    S_MOV_I             R7, 128, CTRL_ALU(6)                ; chunk = 128 (16 active splits)
+    S_BRA               .swsk_win_ready, PRED_PT, CTRL_ALU(5)
+
+.swsk_stock_win:
     ; lo = (s > 2047) ? (s - 2047) : 0; n_ctx = s - lo; chunk = max(16, (n_ctx + 15) >> 4)
-    S_IADD3_I           R6,  R57, -2047, RZ, CTRL_WAIT(31, 1)
+    S_IADD3_I           R6,  R57, -2047, RZ, CTRL_ALU(1)
     S_ISETP_U32_I       CMP_GT, P0, R57, 2047, CTRL_YLD(13)
     S_SEL_I             R6,  R6,  0,  P0, CTRL_ALU(6)       ; lo
     S_ISUB_R            R7,  R57, R6, CTRL_ALU(6)           ; n_ctx (0..2047)
@@ -301,6 +339,9 @@ k_df2_swa_attn_b8_splitk_sm70:
     S_SHF_R_U32_I       R7,  R7,  4,  CTRL_ALU(6)           ; (n_ctx + 15) >> 4
     S_ISETP_U32_I       CMP_GE, P0, R7, 16, CTRL_YLD(13)
     S_SEL_I             R7,  R7,  16, P0, CTRL_ALU(6)       ; chunk (16..128)
+
+.swsk_win_ready:
+    S_WARPSYNC_ALL      CTRL_ALU(6)
 
     ; p_start (R48) = lo + sk * chunk; p_end (R42) = min(s, p_start + chunk)
     S_IMAD_R            R48, R61, R7, R6, CTRL_ALU(6)       ; p_start
@@ -341,6 +382,7 @@ k_df2_swa_attn_b8_splitk_sm70:
     S_SHL_I             R53, R56, 3, CTRL_ALU(1)            ; lane * 8
     S_SHF_R_U32_I       R50, R54, 4, CTRL_ALU(1)            ; t_pos (0..15)
     S_LOP3_I            R51, R54, 15, LOP3_AND, CTRL_ALU(6) ; c8 (0..15)
+    S_SHL_I             R2,  R51, 4, CTRL_ALU(1)            ; c8 * 16 (byte off for ws_far)
     S_SHL_I             R51, R51, 3, CTRL_ALU(6)            ; c8 * 8 (FP16 elem)
     S_IMAD_I            R51, R60, 128, R51, CTRL_ALU(6)     ; kh*128 + c8*8
 
@@ -362,12 +404,32 @@ k_df2_swa_attn_b8_splitk_sm70:
 
     S_IADD3_R           R6, R48, R50, RZ, CTRL_ALU(6)       ; p = p_tile + t_pos
     S_ISETP_U32_R       CMP_LT, P1, R6, R42, CTRL_ALU(1)
-    S_LOP3_I            R7, R6, 2047, LOP3_AND, CTRL_YLD(13) ; ring_slot = p & 2047
+    S_ISETP_U32_R       CMP_LT, P2, R48, R1, CTRL_YLD(13)   ; pure-far tile? (false when R1==0)
+    S_BRA               .swsk_ld_far, PRED_P2, CTRL_ALU(5)
+
+    S_LOP3_I            R7, R6, 2047, LOP3_AND, CTRL_ALU(6) ; ring_slot = p & 2047
     S_IMAD_I            R7, R7, 512, R51, CTRL_ALU(6)       ; slot*4*128 + kh*128 + c8*8
     S_IMAD_WIDE_U32_I   R8,  R7, 2, R44, CTRL_ALU(1)        ; &K_ring
     S_IMAD_WIDE_U32_I   R10, R7, 2, R46, CTRL_ALU(6)        ; &V_ring
     S_LDG_E_128         R16, R8,  0, CTRL_WR(0, 1), PRED_P1
     S_LDG_E_128         R20, R10, 0, CTRL_WR(1, 2), PRED_P1
+    S_BRA               .swsk_sts_tile, PRED_PT, CTRL_ALU(5)
+
+.swsk_ld_far:
+    ; Pure-far 16-token tile from ws_far_{k,v}16[kh, p - far_lo, c8*8]
+    S_ISUB_R            R7, R6, R0, CTRL_ALU(6)             ; far_idx = p - far_lo (0..511)
+    S_IMAD_I            R7, R60, 512, R7, CTRL_ALU(6)       ; kh*512 + far_idx
+    S_IMAD_I            R7, R7,  256, R2, CTRL_ALU(1)       ; *256 + c8*16
+    S_MOV_C0            R8,  0x1a0, CTRL_ALU(1)             ; ws_far_k16_va
+    S_MOV_C0            R9,  0x1a4, CTRL_ALU(1)
+    S_MOV_C0            R10, 0x1a8, CTRL_ALU(1)             ; ws_far_v16_va
+    S_MOV_C0            R11, 0x1ac, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R8,  R7, 1, R8,  CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R10, R7, 1, R10, CTRL_ALU(6)
+    S_LDG_E_128         R16, R8,  0, CTRL_WR(0, 1), PRED_P1
+    S_LDG_E_128         R20, R10, 0, CTRL_WR(1, 2), PRED_P1
+
+.swsk_sts_tile:
     S_STS_128           R52, 0x0000, R16, CTRL_RD_WAIT(5, 1, 1), PRED_P1
     S_STS_128           R52, 0x1000, R20, CTRL_RD_WAIT(5, 2, 2), PRED_P1
     S_BAR_SYNC          CTRL_WAIT(32, 6)
@@ -379,10 +441,14 @@ k_df2_swa_attn_b8_splitk_sm70:
     S_IADD3_R           R6, R48, R49, RZ, CTRL_ALU(6)       ; p_k = p_tile + k_idx
     S_ISETP_U32_R       CMP_GE, P1, R6, R42, CTRL_YLD(13)
     S_BRA               .swsk_ctxnxt, PRED_P1, CTRL_ALU(5)
-    ; Exact SWA visibility: (pos_q - p_k) < 2048 (only masks up to 7 oldest tokens in split 0!)
+    ; Exact SWA visibility: retrieved far tokens (p_k < p_far_end) visible to all i=0..7;
+    ; ring tokens enforce (pos_q - p_k) < 2048 (R1==0 when disabled -> exact stock SWA).
+    S_ISETP_U32_R       CMP_LT, P2, R6, R1, CTRL_YLD(13)
+    S_BRA               .swsk_kvis, PRED_P2, CTRL_ALU(5)
     S_ISUB_R            R7, R58, R6, CTRL_ALU(6)
     S_ISETP_U32_I       CMP_GE, P2, R7, 2048, CTRL_YLD(13)
     S_BRA               .swsk_kskip, PRED_P2, CTRL_ALU(5)
+.swsk_kvis:
 
     S_SHL_I             R24, R49, 8, CTRL_ALU(6)
     S_IADD3_R           R24, R24, R53, RZ, CTRL_ALU(6)

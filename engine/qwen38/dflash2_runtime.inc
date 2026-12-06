@@ -577,6 +577,11 @@ emit_df2_phase2a:
     mov     dword [rdx + 0x1a8], 2
     mov     dword [rdx + 0x1ac], 8
     mov     dword [rdx + 0x1b0], 0
+    ; Optional Pre-RoPE int8 Far-KV archive + masked chunk summary (+0 QMDs when off!)
+    cmp     dword [rel g_df2_ret_cap], 0
+    je      .p2a_no_far
+    call    emit_df2_far_phase2a
+.p2a_no_far:
 %ifdef PROFILE_QMD
     mov     edi, 0
     call    mark_prof
@@ -865,6 +870,12 @@ build_df2_graphs:
 .df2_pm3:
 %endif
 
+    ; Optional Pre-RoPE Far-KV chunk score + top-32 chrono sort + gather/RoPE(p_virt)
+    cmp     dword [rel g_df2_ret_cap], 0
+    je      .df2_no_far_ret
+    call    emit_df2_far_layer_retrieve
+.df2_no_far_ret:
+
     ; 5a. Q19a-1 Split-K=16 FlashDecoding SWA Stage 1 (256 CTAs -> O_part + ML_part in ACT_SK_OFF)
     EMIT_Q  k_df2_swa_attn_b8_splitk_sm70, 16, 16, 256, 64, 0x2000
     mov     rcx, [r12 + G_ACT_VA]
@@ -886,6 +897,25 @@ build_df2_graphs:
     lea     r8, [rcx + ACT_STATE_OFF]
     mov     [rdx + 0x190], r8                   ; state_va ([+44]=df2_ctx_len)
     mov     dword [rdx + 0x198], 0              ; s_imm (unused when state_va != 0)
+    lea     r9, [rel g_df2_far_va]
+    mov     r8, [r9 + r13*8]
+    test    r8, r8
+    jz      .df2_swa_nofar
+    mov     rax, r8
+    add     rax, [rel g_df2_far_off_wsk]
+    mov     [rdx + 0x1a0], rax                  ; ws_far_k16_va
+    mov     rax, r8
+    add     rax, [rel g_df2_far_off_wsv]
+    mov     [rdx + 0x1a8], rax                  ; ws_far_v16_va
+    mov     rax, r8
+    add     rax, [rel g_df2_far_off_wsn]
+    mov     [rdx + 0x1b0], rax                  ; ws_far_nfar_va
+    jmp     .df2_swa_far_ok
+.df2_swa_nofar:
+    mov     qword [rdx + 0x1a0], 0
+    mov     qword [rdx + 0x1a8], 0
+    mov     qword [rdx + 0x1b0], 0
+.df2_swa_far_ok:
 
     ; 5b. Q19a-1 Split-K=16 FlashDecoding SWA Stage 2 Reduce
     EMIT_Q  k_df2_swa_attn_b8_splitk_red_sm70, 16, 8, 32, 48, 0x400
@@ -2172,6 +2202,12 @@ q38_df2_step:
     call    df2_supp_sync_ctrl
     mov     edi, 0x2100
     call    sync_df2_state_to_vram
+    cmp     dword [rel g_df2_ret_cap], 0
+    je      .df2_skip_far_rope
+    call    q38_df2_far_sync_base_rope
+    test    rax, rax
+    js      .step_ret
+.df2_skip_far_rope:
 
     mov     edi, CTRL_PB_DF2_DRF_OFF
     mov     esi, G_DF2_DRF_LAST
@@ -2675,4 +2711,581 @@ g_df2_draft_probs:      resd 160
 g_df2_draft_ids:        resd 160
 g_df2_target_probs:     resd 160
 g_df2_orig_pres:        resb 8
+alignb 8
+g_df2_ret_cap:          resd 1      ; 0=off (default), 16384=16k, 32768=32k
+g_df2_ret_nc:           resd 1      ; cap / 16 (0, 1024, or 2048)
+g_df2_far_va:           resq 2      ; per-rank contiguous VRAM slab (0 when off)
+g_df2_far_hmem:         resd 2      ; NVRM memory handles for cleanup on partial fail
+g_df2_far_alloc_bytes:  resq 1      ; 2 MiB-aligned NVRM allocation size per GPU
+g_df2_far_off_vq:       resq 1
+g_df2_far_off_ks:       resq 1
+g_df2_far_off_vs:       resq 1
+g_df2_far_off_ksum:     resq 1
+g_df2_far_off_pos:      resq 1
+g_df2_far_off_cpos:     resq 1
+g_df2_far_pos_bytes:    resq 1      ; sizeof(far_pos) + sizeof(far_cpos)
+g_df2_far_off_wsk:      resq 1
+g_df2_far_off_wsv:      resq 1
+g_df2_far_off_wsc:      resq 1
+g_df2_far_off_wst:      resq 1
+g_df2_far_off_wsn:      resq 1
+g_df2_far_off_dcos:     resq 1
+g_df2_far_off_dsin:     resq 1
+g_df2_far_off_bcs:      resq 1
+section .rodata
+m_df2r_nodf2:   db "[DF2-Retrieve] disabled (requires --dflash2)", 10, 0
+m_df2r_ok1:     db "[DF2-Retrieve] Pre-RoPE int8 Far-KV enabled (cap=", 0
+m_df2r_ok2:     db ", chunks=", 0
+m_df2r_ok3:     db ", K=32, vram=", 0
+m_df2r_ok4:     db " MiB/GPU)", 10, 0
+m_df2r_oom1:    db "[ERR] --df2-retrieve: insufficient GPU VRAM (need ", 0
+m_df2r_oom2:    db " MiB/GPU); use --df2-retrieve 16k|off or reduce --max-seq", 10, 0
+m_df2r_badcap:  db "[ERR] --df2-retrieve: unsupported capacity (expected 16384 or 32768)", 10, 0
 section .text
+
+; ============================================================================
+; Pre-RoPE Int8 Far-KV Passage Retrieval Runtime Helpers (0 B when off!)
+; ============================================================================
+
+; q38_df2_far_init() -> rax = 0 OK/disabled, -1 fail-closed VRAM/DMA error
+q38_df2_far_init:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, 32
+
+    mov     qword [rel g_df2_far_va], 0
+    mov     qword [rel g_df2_far_va + 8], 0
+    mov     dword [rel g_df2_far_hmem], 0
+    mov     dword [rel g_df2_far_hmem + 4], 0
+    mov     qword [rel g_df2_far_alloc_bytes], 0
+    mov     dword [rel g_df2_ret_nc], 0
+
+    mov     eax, [rel g_df2_ret_cap]
+    test    eax, eax
+    jz      .dfi_ok
+    cmp     dword [rel df2_enabled], 0
+    jne     .dfi_chk_cap
+    mov     dword [rel g_df2_ret_cap], 0
+    lea     rdi, [rel m_df2r_nodf2]
+    call    sys_write_str
+    jmp     .dfi_ok
+
+.dfi_chk_cap:
+    cmp     eax, 16384
+    je      .dfi_layout
+    cmp     eax, 32768
+    je      .dfi_layout
+    lea     rdi, [rel m_df2r_badcap]
+    call    sys_write_str
+    jmp     .dfi_err
+
+.dfi_layout:
+    ; Compute 4 KiB-aligned offsets inside contiguous per-GPU VRAM slab
+    mov     r12d, eax                           ; C (16384 or 32768)
+    mov     r13d, eax
+    shr     r13d, 4                             ; NC = C / 16 (1024 or 2048)
+    mov     [rel g_df2_ret_nc], r13d
+
+    xor     rcx, rcx                            ; far_k_q @ +0
+    mov     rax, r12
+    imul    rax, 2560                           ; 5 * C * 512 B (40 / 80 MiB)
+    add     rcx, rax
+    mov     [rel g_df2_far_off_vq], rcx
+    add     rcx, rax
+    mov     [rel g_df2_far_off_ks], rcx
+    mov     rax, r12
+    imul    rax, 40                             ; 5 * C * 8 B (0.625 / 1.25 MiB)
+    add     rcx, rax
+    mov     [rel g_df2_far_off_vs], rcx
+    add     rcx, rax
+    mov     [rel g_df2_far_off_ksum], rcx
+    mov     rax, r13
+    imul    rax, 5120                           ; 5 * NC * 1024 B (5 / 10 MiB)
+    add     rcx, rax
+    mov     [rel g_df2_far_off_pos], rcx
+    mov     rax, r12
+    shl     rax, 2                              ; C * 4 B (64 / 128 KiB)
+    mov     rdx, r13
+    shl     rdx, 2                              ; NC * 4 B (4 / 8 KiB)
+    lea     r8, [rax + rdx]
+    mov     [rel g_df2_far_pos_bytes], r8       ; contiguous pos + cpos reset size
+    add     rcx, rax
+    mov     [rel g_df2_far_off_cpos], rcx
+    add     rcx, rdx
+    mov     [rel g_df2_far_off_wsk], rcx
+    add     rcx, 0x80000                        ; [4, 512, 128] fp16 = 512 KiB
+    mov     [rel g_df2_far_off_wsv], rcx
+    add     rcx, 0x80000                        ; [4, 512, 128] fp16 = 512 KiB
+    mov     [rel g_df2_far_off_wsc], rcx
+    add     rcx, 0x8000                         ; [4, 2048] f32 = 32 KiB
+    mov     [rel g_df2_far_off_wst], rcx
+    add     rcx, 0x1000                         ; [4, 32] i32 (4 KiB aligned)
+    mov     [rel g_df2_far_off_wsn], rcx
+    add     rcx, 0x1000                         ; [4] u32 (4 KiB aligned)
+    mov     [rel g_df2_far_off_dcos], rcx
+    add     rcx, 0x20000                        ; [512, 64] f32 = 128 KiB
+    mov     [rel g_df2_far_off_dsin], rcx
+    add     rcx, 0x20000                        ; [512, 64] f32 = 128 KiB
+    mov     [rel g_df2_far_off_bcs], rcx
+    add     rcx, 0x1000                         ; [2, 64] f32 (4 KiB aligned)
+    mov     r14, rcx                            ; exact raw bytes
+
+    ; 2 MiB-rounded allocation size matching gpu_alloc huge-page alignment
+    lea     rax, [r14 + 0x1fffff]
+    and     rax, ~0x1fffff
+    mov     [rel g_df2_far_alloc_bytes], rax
+
+    ; Precompute static delta RoPE tables [512, 64] cos (+0) & sin (+0x20000)
+    ; in g_zero_stage using x87 80-bit fsincos from FP64 g_df2_inv_freq (0 B extra host RAM!)
+    mov     rbx, [rel g_zero_stage]
+    xor     ebp, ebp                            ; idx = 0..511
+.dfi_rlp:
+    cmp     ebp, 512
+    jge     .dfi_rdone
+    cvtsi2sd xmm1, ebp
+    movsd   [rsp + 8], xmm1
+    xor     ecx, ecx                            ; j = 0..63
+    lea     rdx, [rel g_df2_inv_freq]
+.dfi_jlp:
+    movsd   xmm0, [rsp + 8]
+    mulsd   xmm0, [rdx + rcx*8]
+    movsd   [rsp + 0], xmm0
+    fld     qword [rsp + 0]
+    fsincos
+    mov     eax, ebp
+    shl     eax, 6
+    add     eax, ecx
+    fstp    dword [rbx + rax*4]                 ; cos(idx * inv_freq[j])
+    fstp    dword [rbx + rax*4 + 0x20000]       ; sin(idx * inv_freq[j])
+    inc     ecx
+    cmp     ecx, 64
+    jl      .dfi_jlp
+    inc     ebp
+    jmp     .dfi_rlp
+.dfi_rdone:
+    sfence
+
+    ; Fail-closed VRAM allocation + static delta-RoPE upload on BOTH GPUs
+    xor     ebx, ebx                            ; rank = 0, 1
+.dfi_alloc_rk:
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .dfi_oom
+    mov     edi, ebx
+    call    gpu_set_active
+    mov     rdi, r14
+    xor     esi, esi
+    call    gpu_alloc
+    test    rax, rax
+    jz      .dfi_oom
+    lea     rcx, [rel g_df2_far_va]
+    mov     [rcx + rbx*8], rax
+    lea     rcx, [rel g_df2_far_hmem]
+    mov     [rcx + rbx*4], edx
+
+    ; Upload contiguous 256 KiB delta cos + sin table
+    mov     rdi, rax
+    add     rdi, [rel g_df2_far_off_dcos]
+    mov     rsi, [rel g_zero_stage]
+    mov     edx, 0x40000
+    call    gpu_dma_copy
+    test    rax, rax
+    js      .dfi_oom
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .dfi_oom
+
+    inc     ebx
+    cmp     ebx, 2
+    jl      .dfi_alloc_rk
+
+    ; Scrub 256 KiB staging region back to zero
+    cld
+    mov     rdi, [rel g_zero_stage]
+    xor     eax, eax
+    mov     ecx, (0x40000 / 8)
+    rep     stosq
+    sfence
+
+    lea     rdi, [rel m_df2r_ok1]
+    call    sys_write_str
+    mov     edi, r12d
+    call    sys_print_u64
+    lea     rdi, [rel m_df2r_ok2]
+    call    sys_write_str
+    mov     edi, r13d
+    call    sys_print_u64
+    lea     rdi, [rel m_df2r_ok3]
+    call    sys_write_str
+    mov     rdi, [rel g_df2_far_alloc_bytes]
+    shr     rdi, 20
+    call    sys_print_u64
+    lea     rdi, [rel m_df2r_ok4]
+    call    sys_write_str
+.dfi_ok:
+    xor     eax, eax
+    jmp     .dfi_ret
+
+.dfi_oom:
+    ; Roll back any partial per-rank allocation and scrub staging
+    xor     ebx, ebx
+.dfi_free_rk:
+    lea     rcx, [rel g_df2_far_va]
+    mov     rax, [rcx + rbx*8]
+    test    rax, rax
+    jz      .dfi_free_nxt
+    mov     edi, ebx
+    call    gpu_set_active
+    lea     rcx, [rel g_df2_far_va]
+    mov     rdi, [rcx + rbx*8]
+    mov     qword [rcx + rbx*8], 0
+    mov     rsi, [rel g_df2_far_alloc_bytes]
+    lea     rcx, [rel g_df2_far_hmem]
+    mov     edx, [rcx + rbx*4]
+    mov     dword [rcx + rbx*4], 0
+    call    gpu_free
+.dfi_free_nxt:
+    inc     ebx
+    cmp     ebx, 2
+    jl      .dfi_free_rk
+    cld
+    mov     rdi, [rel g_zero_stage]
+    xor     eax, eax
+    mov     ecx, (0x40000 / 8)
+    rep     stosq
+    sfence
+    lea     rdi, [rel m_df2r_oom1]
+    call    sys_write_str
+    mov     rdi, [rel g_df2_far_alloc_bytes]
+    shr     rdi, 20
+    call    sys_print_u64
+    lea     rdi, [rel m_df2r_oom2]
+    call    sys_write_str
+.dfi_err:
+    mov     rax, -1
+.dfi_ret:
+    add     rsp, 32
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; q38_df2_far_reset() - Set far_pos[C] & far_cpos[NC] = -1 and ws_far_nfar[4] = 0
+;   on BOTH GPUs. Preserves zeroed invariant of g_zero_stage! No-op when off.
+q38_df2_far_reset:
+    cmp     dword [rel g_df2_ret_cap], 0
+    je      .dfr_noop
+    cmp     qword [rel g_df2_far_va], 0
+    je      .dfr_noop
+    push    rbx
+    push    r12
+    push    r13
+
+    mov     r12, [rel g_df2_far_pos_bytes]      ; 68 KiB (16k) or 136 KiB (32k)
+    cld
+    mov     rdi, [rel g_zero_stage]
+    mov     rax, -1
+    mov     rcx, r12
+    shr     rcx, 3
+    rep     stosq
+    ; 16 B zero tail right after pos+cpos for ws_far_nfar[4]
+    xor     eax, eax
+    mov     [rdi], rax
+    mov     [rdi + 8], rax
+    sfence
+
+    xor     ebx, ebx
+.dfr_rk:
+    mov     edi, ebx
+    call    gpu_set_active
+    lea     rcx, [rel g_df2_far_va]
+    mov     r13, [rcx + rbx*8]
+    mov     rdi, r13
+    add     rdi, [rel g_df2_far_off_pos]
+    mov     rsi, [rel g_zero_stage]
+    mov     rdx, r12
+    call    gpu_dma_copy
+    mov     rdi, r13
+    add     rdi, [rel g_df2_far_off_wsn]
+    mov     rsi, [rel g_zero_stage]
+    add     rsi, r12
+    mov     edx, 16
+    call    gpu_dma_copy
+    inc     ebx
+    cmp     ebx, 2
+    jl      .dfr_rk
+
+    ; Scrub staging back to 0 so q38_engine_reset's zeroed-stage invariant holds
+    cld
+    mov     rdi, [rel g_zero_stage]
+    xor     eax, eax
+    mov     rcx, r12
+    shr     rcx, 3
+    rep     stosq
+    sfence
+
+    pop     r13
+    pop     r12
+    pop     rbx
+.dfr_noop:
+    ret
+
+; q38_df2_far_sync_base_rope() -> rax = 0 OK / -1 DMA err
+;   Computes 64-pair cos/sin(base_pos * g_df2_inv_freq) ONCE per draft step
+;   when g_df2_ctx_len > 2048 and DMAs 512 B to both GPUs' far_rope_base_cs.
+q38_df2_far_sync_base_rope:
+    cmp     qword [rel g_df2_far_va], 0
+    je      .fsb_ok
+    mov     eax, [rel g_df2_ctx_len]
+    cmp     eax, 2048
+    jbe     .fsb_ok
+
+    push    rbx
+    push    r12
+    push    r13
+    sub     rsp, 32                             ; 16B aligned before calls!
+
+    cmp     dword [rel g_vis_active], 0
+    je      .fsb_pos_ok
+    add     eax, [rel g_vis_rope_delta]
+    jns     .fsb_pos_ok
+    xor     eax, eax
+.fsb_pos_ok:
+    sub     eax, 2048                           ; signed base_pos = q_rope_pos - 2048
+    cvtsi2sd xmm1, eax
+    movsd   [rsp + 8], xmm1
+
+    mov     r12, [rel g_dev + G_CTRL_VA]
+    add     r12, CTRL_DF2_FAR_ROPE_OFF
+    mov     r13, [rel g_dev + G_STRIDE + G_CTRL_VA]
+    add     r13, CTRL_DF2_FAR_ROPE_OFF
+    lea     rdx, [rel g_df2_inv_freq]
+    xor     ecx, ecx
+.fsb_lp:
+    movsd   xmm0, [rsp + 8]
+    mulsd   xmm0, [rdx + rcx*8]
+    movsd   [rsp + 0], xmm0
+    fld     qword [rsp + 0]
+    fsincos
+    fstp    dword [rsp + 16]
+    fstp    dword [rsp + 20]
+    mov     r8d, [rsp + 16]
+    mov     r9d, [rsp + 20]
+    mov     [r12 + rcx*4],       r8d
+    mov     [r12 + rcx*4 + 256], r9d
+    mov     [r13 + rcx*4],       r8d
+    mov     [r13 + rcx*4 + 256], r9d
+    inc     ecx
+    cmp     ecx, 64
+    jl      .fsb_lp
+    sfence
+
+    xor     edi, edi
+    call    gpu_set_active
+    mov     rdi, [rel g_df2_far_va]
+    add     rdi, [rel g_df2_far_off_bcs]
+    mov     rsi, r12
+    mov     edx, 512
+    call    gpu_dma_copy
+    test    rax, rax
+    js      .fsb_err
+
+    mov     edi, 1
+    call    gpu_set_active
+    mov     rdi, [rel g_df2_far_va + 8]
+    add     rdi, [rel g_df2_far_off_bcs]
+    mov     rsi, r13
+    mov     edx, 512
+    call    gpu_dma_copy
+    test    rax, rax
+    js      .fsb_err
+
+    add     rsp, 32
+    pop     r13
+    pop     r12
+    pop     rbx
+.fsb_ok:
+    xor     eax, eax
+    ret
+.fsb_err:
+    add     rsp, 32
+    pop     r13
+    pop     r12
+    pop     rbx
+    mov     rax, -1
+    ret
+
+; emit_df2_far_phase2a() - Called from emit_df2_phase2a (r12=dev, r13=rank)
+emit_df2_far_phase2a:
+    push    rbx
+    lea     r9, [rel g_df2_far_va]
+    mov     rbx, [r9 + r13*8]                   ; base far_va for this rank
+    test    rbx, rbx
+    jz      .efp_ret
+
+    ; 1. k_df2_far_store_int8_sm70: archive pre-RoPE k_norm + raw V
+    EMIT_Q  k_df2_far_store_int8_sm70, 20, 8, 32, 48, 0x400
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + DF2_CTX_5LKV_OFF]
+    mov     [rdx + 0x160], r8                   ; fused_kv_va
+    lea     r9, [rel df2_gpu_knorm_5l]
+    mov     r8, [r9 + r13*8]
+    mov     [rdx + 0x168], r8                   ; knorm_5l_va
+    mov     [rdx + 0x170], rbx                  ; far_k_q_va (+0)
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_vq]
+    mov     [rdx + 0x178], r8                   ; far_v_q_va
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_ks]
+    mov     [rdx + 0x180], r8                   ; far_k_s_va
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_vs]
+    mov     [rdx + 0x188], r8                   ; far_v_s_va
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_pos]
+    mov     [rdx + 0x190], r8                   ; far_pos_va
+    lea     r8, [rcx + ACT_STATE_OFF]
+    mov     [rdx + 0x198], r8                   ; state_va ([+48]=n_ctx, [+52]=pos0)
+    mov     eax, [rel g_df2_ret_cap]
+    mov     [rdx + 0x1a0], eax                  ; cap
+    mov     dword [rdx + 0x1a4], 0              ; n_ctx_imm
+    mov     dword [rdx + 0x1a8], 0              ; pos0_imm
+
+    ; 2. k_df2_far_update_ksum_sm70: recompute <= 2 touched 16-tok chunk means
+    EMIT_Q  k_df2_far_update_ksum_sm70, 20, 2, 32, 48, 0x400
+    mov     [rdx + 0x160], rbx                  ; far_k_q_va
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_ks]
+    mov     [rdx + 0x168], r8                   ; far_k_s_va
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_ksum]
+    mov     [rdx + 0x170], r8                   ; far_ksum_va
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_pos]
+    mov     [rdx + 0x178], r8                   ; far_pos_va
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_cpos]
+    mov     [rdx + 0x180], r8                   ; far_cpos_va
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_STATE_OFF]
+    mov     [rdx + 0x188], r8                   ; state_va
+    mov     eax, [rel g_df2_ret_cap]
+    mov     [rdx + 0x190], eax                  ; cap
+    mov     dword [rdx + 0x194], 0
+    mov     dword [rdx + 0x198], 0
+.efp_ret:
+    pop     rbx
+    ret
+
+; emit_df2_far_layer_retrieve() - Called inside build_df2_graphs layer loop
+;   (r12=dev, r13=rank, r14d=layer 0..4, r15=df2_gpu_layers ptr; preserves rbx!)
+emit_df2_far_layer_retrieve:
+    push    rbx
+    lea     r9, [rel g_df2_far_va]
+    mov     rbx, [r9 + r13*8]
+    test    rbx, rbx
+    jz      .efl_ret
+
+    ; 1. k_df2_far_score_chunks_sm70: grid=(4, 32, 1), block=256, smem=0x800
+    EMIT_Q  k_df2_far_score_chunks_sm70, 4, 32, 256, 48, 0x800
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_wsc]
+    mov     [rdx + 0x160], r8                   ; out_scores_va [4, nc]
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + DF2_QKV_F32_OFF]
+    mov     [rdx + 0x168], r8                   ; qkv_f32_va (anchor row 0 raw Q)
+    mov     r8, [r15 + DF2_G_QNORM*8]
+    mov     [rdx + 0x170], r8                   ; q_norm_va [128]
+    mov     eax, [rel g_df2_ret_nc]
+    imul    rax, r14
+    shl     rax, 10                             ; l * nc * 1024 B
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_ksum]
+    add     r8, rax
+    mov     [rdx + 0x178], r8                   ; far_ksum_l_va
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_cpos]
+    mov     [rdx + 0x180], r8                   ; far_cpos_va
+    lea     r8, [rcx + ACT_STATE_OFF]
+    mov     [rdx + 0x188], r8                   ; state_va ([+44]=p0)
+    mov     eax, [rel g_df2_ret_nc]
+    mov     [rdx + 0x190], eax                  ; nc
+    mov     dword [rdx + 0x194], 0              ; p0_imm
+    mov     dword [rdx + 0x198], 32             ; grid_y
+
+    ; 2. k_df2_far_topk_chunks_sm70: grid=(4, 1, 1), block=256, smem=0x400
+    EMIT_Q  k_df2_far_topk_chunks_sm70, 4, 1, 256, 48, 0x400
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_wst]
+    mov     [rdx + 0x160], r8                   ; out_topidx_va [4, 32]
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_wsn]
+    mov     [rdx + 0x168], r8                   ; out_nfar_va [4]
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_wsc]
+    mov     [rdx + 0x170], r8                   ; scores_va
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_cpos]
+    mov     [rdx + 0x178], r8                   ; far_cpos_va
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_STATE_OFF]
+    mov     [rdx + 0x180], r8                   ; state_va ([+44]=p0)
+    mov     eax, [rel g_df2_ret_nc]
+    mov     [rdx + 0x188], eax                  ; nc
+    mov     dword [rdx + 0x18c], 32             ; k_ret = 32
+    mov     dword [rdx + 0x190], 0              ; p0_imm
+
+    ; 3. k_df2_far_gather_rope_sm70: grid=(4, 32, 1), block=256, smem=0x400
+    EMIT_Q  k_df2_far_gather_rope_sm70, 4, 32, 256, 48, 0x400
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_wsk]
+    mov     [rdx + 0x160], r8                   ; ws_far_k16_va
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_wsv]
+    mov     [rdx + 0x168], r8                   ; ws_far_v16_va
+    mov     eax, [rel g_df2_ret_cap]
+    imul    rax, r14
+    mov     rcx, rax
+    shl     rax, 9                              ; l * C * 512 B (int8 KV stride)
+    shl     rcx, 3                              ; l * C * 8 B   (fp16 scale stride)
+    lea     r8, [rbx + rax]
+    mov     [rdx + 0x170], r8                   ; far_k_q_l_va
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_vq]
+    add     r8, rax
+    mov     [rdx + 0x178], r8                   ; far_v_q_l_va
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_ks]
+    add     r8, rcx
+    mov     [rdx + 0x180], r8                   ; far_k_s_l_va
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_vs]
+    add     r8, rcx
+    mov     [rdx + 0x188], r8                   ; far_v_s_l_va
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_pos]
+    mov     [rdx + 0x190], r8                   ; far_pos_va
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_cpos]
+    mov     [rdx + 0x198], r8                   ; far_cpos_va
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_wst]
+    mov     [rdx + 0x1a0], r8                   ; topidx_va
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_wsn]
+    mov     [rdx + 0x1a8], r8                   ; nfar_va
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_bcs]
+    mov     [rdx + 0x1b0], r8                   ; rope_base_cs_va
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_dcos]
+    mov     [rdx + 0x1b8], r8                   ; rope_delta_cos_va
+    mov     r8, rbx
+    add     r8, [rel g_df2_far_off_dsin]
+    mov     [rdx + 0x1c0], r8                   ; rope_delta_sin_va
+.efl_ret:
+    pop     rbx
+    ret

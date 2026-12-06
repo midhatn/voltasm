@@ -21,7 +21,7 @@ default rel
 %include "nvrm_consts.inc"
 %include "async_ce_nvrm.inc"
 
-extern gpu_init, gpu_init_peer, gpu_set_active, gpu_get_fb_size, gpu_alloc
+extern gpu_init, gpu_init_peer, gpu_set_active, gpu_get_fb_size, gpu_alloc, gpu_free
 extern gpu_submit_compute, gpu_wait_u64, gpu_fill_qmd_base, gpu_dma_copy, g_gpu_poisoned
 extern sys_write_str, sys_print_u64, sys_print_hex64, sys_clock_ns, sys_mmap_anon, sys_openat_wr, sys_write_all, sys_close
 extern log_f64, exp_f64
@@ -105,6 +105,8 @@ extern k_delta128_commit_and_verify_sm70, k_delta128_flush_tail_sm70
 extern k_repack_q8_0_planar_sm70, k_df2_gemm_q8_0_q8_1_b8_sm70
 extern k_df2_ar_conv_res_norm_f32_sm70, k_df2_conv_prepare_q8_sm70
 extern k_df2_qk_norm_rope_ring_sm70
+extern k_df2_far_store_int8_sm70, k_df2_far_update_ksum_sm70
+extern k_df2_far_score_chunks_sm70, k_df2_far_topk_chunks_sm70, k_df2_far_gather_rope_sm70
 
 extern k_df2_swiglu_q8_1_sm70, k_df2_quant_f32_to_q8_1_sm70
 extern k_gdn_ab_f16_sk10_sm70, k_ab_gates_sk10_reduce_sm70, k_alpha_beta_b8_f16_sm70
@@ -168,6 +170,7 @@ global q38_df2_begin_decode
 global q38_df2_step
 global q38_df2_commit_meta
 global q38_df2_flush
+global q38_df2_far_reset, g_df2_ret_cap
 global g_df2_steps, g_df2_acc_total, g_df2_draft_ns, g_df2_verify_ns
 %ifdef DUMP_DF2_TAPS
 global g_tap_dump_va
@@ -487,6 +490,7 @@ global q38_print_profile
 %define CTRL_T20_ID_OFF       0x9400    ; [8, 20] u32 = 640 B merged target Top-20 canonical IDs
 %define CTRL_DF2_T16_VAL_OFF  0x9800    ; [7, 16] f32 = 448 B DFlash2 draft Top-16 logits
 %define CTRL_DF2_T16_ID_OFF   0x9C00    ; [7, 16] u32 = 448 B DFlash2 draft Top-16 canonical IDs
+%define CTRL_DF2_FAR_ROPE_OFF 0xA000    ; [2, 64] f32 = 512 B Far-KV base RoPE cos/sin(p0-2048)
 
 ; VRAM mirrors inside G_ACT_VA free gap (0x41E0000..0x4200000 = 128 KiB -> 900 GB/s HBM2 + L2!)
 %define ACT_DF2_RCOS_CTX_OFF  0x41E0100
@@ -2834,6 +2838,7 @@ q38_engine_reset:
     mov     qword [rel g_df2_verify_ns], 0
     call    q38_vision_restore_rope1d
     call    q38_loop_reset
+    call    q38_df2_far_reset
 
     pop     r13
     pop     r12
@@ -3810,6 +3815,11 @@ q38_engine_init:
     test    rax, rax
     js      .init_fail
 .no_df2_up:
+
+    ; Optional DFlash2 Pre-RoPE int8 Far-KV archive allocation (0 B when off; fail-closed on OOM)
+    call    q38_df2_far_init
+    test    rax, rax
+    js      .init_fail
 
     ; Zero PEER sync_flag & step_ctr (first 8 KiB) on both GPUs + all conv/ssm states!
     call    q38_engine_reset                    ; also leaves [g_zero_stage] zeroed!

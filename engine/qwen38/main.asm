@@ -32,7 +32,7 @@ extern g_kv_v_center_path, g_no_kv_v_center, g_kv_v_center_hash
 extern g_sampling_active, g_sampler_cfg, g_req_rng, g_presence_bitset
 extern g_cli_temp, g_cli_top_p, g_cli_top_k, g_cli_pres_pen, g_cli_seed, g_cli_has_seed
 extern g_df2_last_prob_n_comm, pr7_rng_seed, pr7_presence_reset, pr7_presence_mark
-extern g_frspec_m, g_sam_enabled, g_sam_min_len, g_spec_auto
+extern g_frspec_m, g_sam_enabled, g_sam_min_len, g_spec_auto, g_df2_ret_cap
 extern g_embed_host, g_embed_host_mode, g_host_reserve_mib, g_pc_evict_only, g_pc_min_tokens
 extern meminfo_read_avail_mib, mem_admit_host_mib
 extern g_sam_steps, g_sam_acc_total, g_sam_draft_toks, g_plain_steps
@@ -66,7 +66,7 @@ extern q38_dump_gdn_state
 %endif
 
 section .rodata
-m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--kv-q8|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-hgca] [--bench-v100]", 10, 0
+m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-hgca] [--bench-v100]", 10, 0
 m_fl_help:  db "--help", 0
 m_fl_h:     db "-h", 0
 m_def_p:    db "The capital of France is", 0
@@ -79,6 +79,7 @@ m_fl_bpp:   db "--bench-pp", 0
 m_fl_bit:   db "--bench-iters", 0
 m_fl_bwm:   db "--bench-warm", 0
 m_fl_df2:   db "--dflash2", 0
+m_fl_df2r:  db "--df2-retrieve", 0
 m_fl_flat:  db "--df2-flush-at", 0
 m_fl_rep:   db "--repeat", 0
 m_fl_t2:    db "--turn2", 0
@@ -167,6 +168,7 @@ m_vis_h4:   db ", merged=", 0
 m_vis_h5:   db ", rope_delta=", 0
 m_vis_min:  db "-", 0
 m_vis_end:  db ")", 10, 0
+m_val_16k:  db "16k", 0
 m_val_32k:  db "32k", 0
 m_val_64k:  db "64k", 0
 m_val_off:  db "off", 0
@@ -288,6 +290,7 @@ _start:
     mov     dword [rel g_max_seq], 4096
     mov     dword [rel g_rope_fp64], 0
     mov     dword [rel g_frspec_m], 0
+    mov     dword [rel g_df2_ret_cap], 0
     mov     dword [rel g_sam_enabled], 0
     mov     dword [rel g_sam_min_len], 10
     mov     dword [rel g_spec_auto], 0
@@ -456,12 +459,50 @@ _start:
     lea     rsi, [rel m_fl_df2]
     call    str_eq
     test    rax, rax
-    jz      .chk_flat
+    jz      .chk_df2r
     inc     rbx
     cmp     rbx, r12
     jge     .usage
     mov     rax, [r13 + rbx*8]
     mov     [rel cfg_df2_path], rax
+    jmp     .arg_next
+.chk_df2r:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_df2r]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_flat
+    ; Optional argument: bare --df2-retrieve defaults to 32k; else 32k|16k|off
+    lea     rcx, [rbx + 1]
+    cmp     rcx, r12
+    jge     .df2r_def32
+    mov     rdi, [r13 + rcx*8]
+    cmp     byte [rdi], '-'
+    je      .df2r_def32
+    mov     rbx, rcx
+    push    rdi
+    lea     rsi, [rel m_val_32k]
+    call    str_eq
+    pop     rdi
+    test    rax, rax
+    jnz     .df2r_def32
+    push    rdi
+    lea     rsi, [rel m_val_16k]
+    call    str_eq
+    pop     rdi
+    test    rax, rax
+    jz      .df2r_off
+    mov     dword [rel g_df2_ret_cap], 16384
+    jmp     .arg_next
+.df2r_off:
+    lea     rsi, [rel m_val_off]
+    call    str_eq
+    test    rax, rax
+    jz      .usage
+    mov     dword [rel g_df2_ret_cap], 0
+    jmp     .arg_next
+.df2r_def32:
+    mov     dword [rel g_df2_ret_cap], 32768
     jmp     .arg_next
 .chk_flat:
     mov     rdi, r14
@@ -1882,12 +1923,18 @@ _start:
     pop     rax
 .pp_no_dump:
 %endif
-    ; DFlash2 W=2048 sliding-window prefill ingest: ONLY ingest final <= 2048 prompt tokens!
+    ; DFlash2 prefill ingest: final <= C prompt tokens (2048 default, 16384/32768 w/ --df2-retrieve)
     cmp     qword [rel cfg_df2_path], 0
     je      .pp_nodf2
     push    rax
+    mov     r8d, 2048
+    mov     ecx, [rel g_df2_ret_cap]
+    test    ecx, ecx
+    jz      .wcap_ok
+    mov     r8d, ecx
+.wcap_ok:
     mov     rcx, r12
-    sub     rcx, 2048                           ; win_lo = L - 2048
+    sub     rcx, r8                             ; win_lo = L - win_cap
     jns     .wlo_ok
     xor     ecx, ecx
 .wlo_ok:
