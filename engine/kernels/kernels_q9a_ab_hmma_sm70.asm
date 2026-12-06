@@ -26,7 +26,6 @@
 ;        c0[0x198] u64 state_va   ([+16] = B)
 ; ============================================================================
 
-global k_dq_q8_0_pair_f16
 global k_alpha_beta_hmma_sm70
 
 %macro AB_HMMA_RC4 5
@@ -95,97 +94,6 @@ global k_alpha_beta_hmma_sm70
     S_STG_E             R26, 128, R16, CTRL_RD(5, 2)         ; sa[t, vh+32]
     S_NOP               CTRL_WAIT(32, 1)
 %endmacro
-
-; ============================================================================
-; 1. k_dq_q8_0_pair_f16 (960 SBs = 480 alpha + 480 beta -> wf16_va[48, 5120])
-;    grid=(240,1,1), block=128, regs=48 (max GP reg = R39 <= 45!)
-; ============================================================================
-align 256
-k_dq_q8_0_pair_f16:
-    S_S2R               R0, SR_TID_X,   CTRL_WR(0, 1)
-    S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)
-    S_S2R               R2, SR_LANEID,  CTRL_WR(2, 1)
-    S_MOV_C0            R4, 0x160, CTRL_ALU(1)              ; wf16_va
-    S_MOV_C0            R5, 0x164, CTRL_ALU(1)
-    S_MOV_C0            R6, 0x168, CTRL_ALU(1)              ; w_alpha_va
-    S_MOV_C0            R7, 0x16c, CTRL_ALU(1)
-    S_MOV_C0            R8, 0x170, CTRL_ALU(1)              ; w_beta_va
-    S_MOV_C0            R9, 0x174, CTRL_ALU(6)
-
-    S_SHF_R_U32_I       R3, R0, 5, CTRL_WAIT(7, 6)          ; warp_id (0..3)
-    S_IMAD_I            R13, R1, 4, R3, CTRL_ALU(6)         ; dst_sb (0..959)
-    S_ISETP_U32_I       CMP_LT, P0, R13, 480, CTRL_ALU(1)
-    S_IADD3_I           R15, R13, -480, RZ, CTRL_YLD(13)
-    S_SEL_R             R6,  R6,  R8,  P0, CTRL_ALU(1)
-    S_SEL_R             R7,  R7,  R9,  P0, CTRL_ALU(1)
-    S_SEL_R             R15, R13, R15, P0, CTRL_ALU(6)      ; src_sb (0..479)
-
-    S_SHF_R_U32_I       R10, R2, 2, CTRL_ALU(1)             ; sub (0..7)
-    S_LOP3_I            R11, R2, 3, LOP3_AND, CTRL_ALU(6)
-    S_SHL_I             R11, R11, 3, CTRL_ALU(1)            ; j8 (0,8,16,24)
-    S_IMAD_I            R12, R15, 8, R10, CTRL_ALU(1)       ; src_blk_idx
-    S_IMAD_I            R18, R13, 8, R10, CTRL_ALU(6)       ; dst_blk_idx
-    S_IMAD_WIDE_U32_I   R6, R12, 34, R6, CTRL_ALU(6)        ; &src_blk
-    S_LDG_E_U16_EF      R14, R6, 0, CTRL_WR(0, 1)           ; d_f16
-    S_IMAD_WIDE_U32_I   R16, R11, 1, R6, CTRL_ALU(6)        ; &src_blk + j8
-    S_LDG_E_U16_EF      R20, R16, 2, CTRL_WR(1, 1)          ; q0,q1
-    S_LDG_E_U16_EF      R21, R16, 4, CTRL_WR(1, 1)          ; q2,q3
-    S_LDG_E_U16_EF      R22, R16, 6, CTRL_WR(1, 1)          ; q4,q5
-    S_LDG_E_U16_EF      R23, R16, 8, CTRL_WR(1, 2)          ; q6,q7
-
-    S_IMAD_I            R19, R18, 32, R11, CTRL_ALU(6)
-    S_IMAD_WIDE_U32_I   R4, R19, 2, R4, CTRL_ALU(2)         ; dst_ptr (16B aligned!)
-
-    S_F16_TO_F32_H0     R14, R14, CTRL_WAIT(1, 4)
-
-    S_LOP3_I            R24, R20, 0xff, LOP3_AND, CTRL_WAIT(2, 1)
-    S_SHF_R_U32_I       R25, R20, 8, CTRL_ALU(1)
-    S_LOP3_I            R26, R21, 0xff, LOP3_AND, CTRL_ALU(1)
-    S_SHF_R_U32_I       R27, R21, 8, CTRL_ALU(6)
-    S_LOP3_I            R24, R24, 0x80, LOP3_XOR, CTRL_ALU(1)
-    S_LOP3_I            R25, R25, 0x80, LOP3_XOR, CTRL_ALU(1)
-    S_LOP3_I            R26, R26, 0x80, LOP3_XOR, CTRL_ALU(1)
-    S_LOP3_I            R27, R27, 0x80, LOP3_XOR, CTRL_ALU(6)
-    S_LOP3_I            R24, R24, F32_MAGIC_U32, LOP3_OR, CTRL_ALU(1)
-    S_LOP3_I            R25, R25, F32_MAGIC_U32, LOP3_OR, CTRL_ALU(1)
-    S_LOP3_I            R26, R26, F32_MAGIC_U32, LOP3_OR, CTRL_ALU(1)
-    S_LOP3_I            R27, R27, F32_MAGIC_U32, LOP3_OR, CTRL_ALU(6)
-    S_FADD_I            R24, R24, F32_NEG_MAGIC_P128, CTRL_ALU(1)
-    S_FADD_I            R25, R25, F32_NEG_MAGIC_P128, CTRL_ALU(1)
-    S_FADD_I            R26, R26, F32_NEG_MAGIC_P128, CTRL_ALU(1)
-    S_FADD_I            R27, R27, F32_NEG_MAGIC_P128, CTRL_ALU(6)
-    S_FMUL_R            R24, R24, R14, CTRL_ALU(1)
-    S_FMUL_R            R25, R25, R14, CTRL_ALU(1)
-    S_FMUL_R            R26, R26, R14, CTRL_ALU(1)
-    S_FMUL_R            R27, R27, R14, CTRL_ALU(6)
-    DQ_PACK4_F16        R24, R25, R26, R27, R36, R37
-
-    S_LOP3_I            R24, R22, 0xff, LOP3_AND, CTRL_ALU(1)
-    S_SHF_R_U32_I       R25, R22, 8, CTRL_ALU(1)
-    S_LOP3_I            R26, R23, 0xff, LOP3_AND, CTRL_ALU(1)
-    S_SHF_R_U32_I       R27, R23, 8, CTRL_ALU(6)
-    S_LOP3_I            R24, R24, 0x80, LOP3_XOR, CTRL_ALU(1)
-    S_LOP3_I            R25, R25, 0x80, LOP3_XOR, CTRL_ALU(1)
-    S_LOP3_I            R26, R26, 0x80, LOP3_XOR, CTRL_ALU(1)
-    S_LOP3_I            R27, R27, 0x80, LOP3_XOR, CTRL_ALU(6)
-    S_LOP3_I            R24, R24, F32_MAGIC_U32, LOP3_OR, CTRL_ALU(1)
-    S_LOP3_I            R25, R25, F32_MAGIC_U32, LOP3_OR, CTRL_ALU(1)
-    S_LOP3_I            R26, R26, F32_MAGIC_U32, LOP3_OR, CTRL_ALU(1)
-    S_LOP3_I            R27, R27, F32_MAGIC_U32, LOP3_OR, CTRL_ALU(6)
-    S_FADD_I            R24, R24, F32_NEG_MAGIC_P128, CTRL_ALU(1)
-    S_FADD_I            R25, R25, F32_NEG_MAGIC_P128, CTRL_ALU(1)
-    S_FADD_I            R26, R26, F32_NEG_MAGIC_P128, CTRL_ALU(1)
-    S_FADD_I            R27, R27, F32_NEG_MAGIC_P128, CTRL_ALU(6)
-    S_FMUL_R            R24, R24, R14, CTRL_ALU(1)
-    S_FMUL_R            R25, R25, R14, CTRL_ALU(1)
-    S_FMUL_R            R26, R26, R14, CTRL_ALU(1)
-    S_FMUL_R            R27, R27, R14, CTRL_ALU(6)
-    DQ_PACK4_F16        R24, R25, R26, R27, R38, R39
-
-    S_STG_E_128         R4, 0, R36, CTRL_RD(4, 2)
-    S_EXIT              PRED_PT, CTRL_WAIT(16, 5)
-    S_END_KERNEL
-    S_Q4K_PAD_256
 
 ; ============================================================================
 ; 2. k_alpha_beta_hmma_sm70 (FP16 L2-hot W[48, 5120] + 1.0x-X[B, 5120]!)

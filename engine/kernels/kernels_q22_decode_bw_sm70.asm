@@ -33,6 +33,178 @@
 %define LOP3_AB_OR_C            0xea
 %endif
 
+%ifndef F32_NEG_MAGIC_P128
+%define F32_NEG_MAGIC_P128      0xcb000080
+%endif
+
+; Shared compact-planar / RD32 helper constants & macros (hoisted from retired compact-planar module)
+%define Q21_F32_8               0x41000000  ; 8.0f
+%define Q21_F32_16              0x41800000  ; 16.0f
+%define Q21_F32_32              0x42000000  ; 32.0f
+%define Q21_F32_64              0x42800000  ; 64.0f
+%define Q21_F16X2_ONE           0x3c003c00  ; {1.0h, 1.0h}
+%define Q21_F16X2_NEG_1P5       0xbe00be00  ; {-1.5h, -1.5h}
+
+; 4-step Volta HMMA.884.F32.F32.ROW.COL macro
+%macro Q21_HMMA_RC4 5
+    S_HMMA_884_F32_RC 0, (%1+0), %2, %3, (%1+0), ((%4) | CTRL_REUSE_AB)
+    S_HMMA_884_F32_RC 1, (%1+2), %2, %3, (%1+2), (CTRL_ALU(2) | CTRL_REUSE_AB)
+    S_HMMA_884_F32_RC 2, (%1+4), %2, %3, (%1+4), (CTRL_ALU(2) | CTRL_REUSE_AB)
+    S_HMMA_884_F32_RC 3, (%1+6), %2, %3, (%1+6), (%5)
+%endmacro
+
+; 8-warp K-reduction & output epilogue (256 threads = exact 8x32 outputs, 0 loop, bounds-guarded!)
+%macro Q21_BN8_8W_KRED_EPILOGUE 1
+    S_NOP               CTRL_YLD(15)
+    S_NOP               CTRL_ALU(10)
+
+    S_SHF_R_U32_I       R10, R57, 5,  CTRL_ALU(1)           ; warp_id (0..7)
+    S_LOP3_I            R11, R58, 1,  LOP3_AND, CTRL_ALU(1)
+    S_SHF_R_U32_I       R12, R58, 4,  CTRL_ALU(1)
+    S_LOP3_I            R13, R58, 12, LOP3_AND, CTRL_ALU(1)
+    S_LOP3_I            R14, R58, 2,  LOP3_AND, CTRL_ALU(6)
+    S_IMAD_I            R11, R12, 4,  R11, CTRL_ALU(1)
+    S_IMAD_I            R13, R13, 2,  R14, CTRL_ALU(6)
+    ; 144B/tok (36 floats = +4 banks/tok) & 1152B/warp (9216B total <= 0x5000) -> 0-way STS.64 AND 0-way LDS!
+    S_IMAD_I            R15, R10, 1152, RZ, CTRL_ALU(1)     ; warp_id * 1152 (0..8064)
+    S_IMAD_I            R11, R11, 144,  RZ, CTRL_ALU(1)     ; tok_base * 144
+    S_SHL_I             R13, R13, 2,  CTRL_ALU(6)           ; m_base * 4
+    S_IADD3_R           R15, R15, R11, RZ, CTRL_ALU(6)
+    S_IADD3_R           R15, R15, R13, RZ, CTRL_ALU(6)
+    S_STS_64            R15, 0,   R0, CTRL_RD(5, 1)
+    S_STS_64            R15, 16,  R4, CTRL_RD(5, 1)
+    S_STS_64            R15, 288, R2, CTRL_RD(5, 1)
+    S_STS_64            R15, 304, R6, CTRL_RD(5, 2)
+    S_BAR_SYNC          CTRL_WAIT(32, 6)
+
+    S_S2R               R8,  SR_CTAID_X, CTRL_WR(0, 1)
+    S_S2R               R9,  SR_CTAID_Y, CTRL_WR(1, 1)
+    S_MOV_C0            R16, 0x160, CTRL_ALU(1)             ; out_va lo
+    S_MOV_C0            R17, 0x164, CTRL_ALU(1)             ; out_va hi
+    S_MOV_C0            R18, 0x178, CTRL_ALU(1)             ; state_va lo
+    S_MOV_C0            R19, 0x17c, CTRL_ALU(1)             ; state_va hi
+    S_MOV_C0            R20, 0x180, CTRL_ALU(1)             ; M
+    S_MOV_C0            R21, 0x188, CTRL_ALU(1)             ; out_stride
+    S_MOV_C0            R22, 0x18c, CTRL_ALU(1)             ; out_flag
+    S_MOV_C0            R23, 0x190, CTRL_ALU(1)             ; split_k
+    S_MOV_C0            R24, 0x198, CTRL_ALU(6)             ; B_imm
+
+    S_LOP3_R            R25, R18, R19, LOP3_OR, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_NE, P2, R25, 0, CTRL_YLD(13)
+    S_LDG_E             R24, R18, 16, CTRL_WR(2, 2), PRED_P2
+
+    S_ISETP_U32_I       CMP_NE, P3, R21, 0, CTRL_WAIT_YLD(7, 13)
+    S_SEL_R             R21, R21, R20, P3, CTRL_ALU(6)      ; out_stride = (out_stride!=0) ? out_stride : M
+    S_ISETP_U32_I       CMP_LE, P2, R24, 8, CTRL_YLD(13)
+    S_SEL_I             R24, R24, 8, P2, CTRL_ALU(6)        ; clamp B <= 8
+
+    ; tok = R10 (0..7), m_l = R58 (0..31); if tok >= B or m >= M exit!
+    S_ISETP_U32_R       CMP_GE, P2, R10, R24, CTRL_YLD(13)
+    S_EXIT              PRED_P2, CTRL_ALU(4)
+
+    S_IMAD_I            R26, R8, 32, R58, CTRL_ALU(6)       ; global m = bm*32 + m_l
+    S_ISETP_U32_R       CMP_GE, P2, R26, R20, CTRL_YLD(13)
+    S_EXIT              PRED_P2, CTRL_ALU(4)
+
+    S_SHL_I             R27, R58, 2, CTRL_ALU(6)            ; m_l * 4
+    S_IMAD_I            R27, R10, 144, R27, CTRL_ALU(6)     ; tok * 144 + m_l * 4 (0-way LDS!)
+    S_LDS               R30, R27, 0x0000, CTRL_WR(0, 1)
+    S_LDS               R31, R27, 0x0480, CTRL_WR(0, 1)
+    S_LDS               R32, R27, 0x0900, CTRL_WR(0, 1)
+    S_LDS               R33, R27, 0x0d80, CTRL_WR(0, 1)
+    S_LDS               R34, R27, 0x1200, CTRL_WR(1, 1)
+    S_LDS               R35, R27, 0x1680, CTRL_WR(1, 1)
+    S_LDS               R38, R27, 0x1b00, CTRL_WR(1, 1)
+    S_LDS               R39, R27, 0x1f80, CTRL_WR(1, 2)
+    S_FADD_R            R30, R30, R31, CTRL_WAIT(1, 1)
+    S_FADD_R            R32, R32, R33, CTRL_ALU(1)
+    S_FADD_R            R34, R34, R35, CTRL_WAIT(2, 1)
+    S_FADD_R            R38, R38, R39, CTRL_ALU(6)
+    S_FADD_R            R30, R30, R32, CTRL_ALU(1)
+    S_FADD_R            R34, R34, R38, CTRL_ALU(6)
+    S_FADD_R            R30, R30, R34, CTRL_ALU(6)
+
+    S_ISETP_U32_I       CMP_GT, P4, R23, 1, CTRL_YLD(13)
+    S_BRA               .%1_p_dir, PRED_NP4, CTRL_ALU(5)
+    S_IMAD_R            R31, R24, R21, RZ, CTRL_ALU(6)
+    S_IMAD_R            R31, R9,  R31, R26, CTRL_ALU(6)
+    S_IMAD_R            R31, R10, R21, R31, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R36, R31, 4, R16, CTRL_ALU(6)
+    S_STG_E             R36, 0, R30, CTRL_RD(5, 2)
+    S_NOP               CTRL_WAIT(32, 1)
+    S_EXIT              PRED_PT, CTRL_ALU(5)
+
+.%1_p_dir:
+    S_IMAD_R            R31, R10, R21, R26, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_EQ, P4, R22, 2, CTRL_YLD(13)
+    S_BRA               .%1_p_f16, PRED_P4, CTRL_ALU(5)
+    S_IMAD_WIDE_U32_I   R36, R31, 4, R16, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_NE, P5, R22, 0, CTRL_YLD(13)
+    S_LDG_E             R32, R36, 0, CTRL_WR(2, 2), PRED_P5
+    S_NOP               CTRL_WAIT(4, 1)
+    S_FADD_R            R30, R30, R32, CTRL_ALU(6), PRED_P5
+    S_STG_E             R36, 0, R30, CTRL_RD(5, 2)
+    S_NOP               CTRL_WAIT(32, 1)
+    S_EXIT              PRED_PT, CTRL_ALU(5)
+
+.%1_p_f16:
+    S_IMAD_WIDE_U32_I   R36, R31, 2, R16, CTRL_ALU(6)
+    S_F2F_F16_F32       R30, R30, CTRL_WR(3, 4)
+    S_STG_E_U16         R36, 0, R30, CTRL_RD_WAIT(5, 8, 2)
+    S_NOP               CTRL_WAIT(32, 1)
+    S_EXIT              PRED_PT, CTRL_ALU(5)
+    S_END_KERNEL
+    S_PAD_256
+%endmacro
+
+; Shared Q4_K / Q5_K raw header unpack helper -> R24 = {fp16(mult*dsc), fp16((mult/2)*dsc - dm)}
+; Inputs: R16={d, dmin}, R17=sc[0..3], R18=sc[4..7], R19=sc[8..11], R3=sub (0..7)
+; args: %1=mult_f32_imm (Q21_F32_32 or Q21_F32_16), %2=half_f32_imm (Q21_F32_16 or Q21_F32_8)
+; Clobbers R28..R37, P2. Writes R24! Uses XU bars 2, 3 (waited before returning!).
+%macro Q21_REPACK_Q45K_HDR_TO_R24 2
+    S_LOP3_I            R28, R3, 3, LOP3_AND, CTRL_ALU(1)   ; j2 = sub & 3 (0..3)
+    S_ISETP_U32_I       CMP_GE, P2, R3, 4, CTRL_ALU(1)      ; P2 = (sub >= 4)
+    S_MOV_I             R29, 3, CTRL_ALU(6)
+    S_ISUB_R            R28, R29, R28, CTRL_ALU(4)          ; 3 - j2
+    S_SHF_R_U32_2R      R28, RZ, 29, R28, CTRL_ALU(4)       ; sh = (3 - j2) * 8 (24, 16, 8, 0)
+
+    ; Extract byte j2 from R17 (b0), R18 (b4), R19 (b8)
+    S_SHF_L_U32_R       R29, R17, R28, RZ, CTRL_ALU(1)
+    S_SHF_L_U32_R       R30, R18, R28, RZ, CTRL_ALU(1)
+    S_SHF_L_U32_R       R31, R19, R28, RZ, CTRL_ALU(4)
+    S_SHF_R_U32_I       R29, R29, 24, CTRL_ALU(1)           ; b0 = sc[j2]
+    S_SHF_R_U32_I       R30, R30, 24, CTRL_ALU(1)           ; b4 = sc[j2+4]
+    S_SHF_R_U32_I       R31, R31, 24, CTRL_ALU(4)           ; b8 = sc[j2+8]
+
+    ; Compute sub<4 (R32=sc, R33=m) and sub>=4 (R34=sc, R35=m)
+    S_LOP3_I            R32, R29, 63, LOP3_AND, CTRL_ALU(1) ; b0 & 63
+    S_LOP3_I            R33, R30, 63, LOP3_AND, CTRL_ALU(1) ; b4 & 63
+    S_SHF_R_U32_I       R34, R29, 2,  CTRL_ALU(1)           ; (b0 >> 6) << 4 at bits 4..5
+    S_SHF_R_U32_I       R35, R30, 2,  CTRL_ALU(1)           ; (b4 >> 6) << 4 at bits 4..5
+    S_LOP3_I            R36, R31, 15, LOP3_AND, CTRL_ALU(1) ; b8 & 15
+    S_SHF_R_U32_I       R37, R31, 4,  CTRL_ALU(4)           ; b8 >> 4
+    S_LOP3_3I           R34, R34, 48, R36, LOP3_AB_OR_C, CTRL_ALU(1) ; hi sc_u
+    S_LOP3_3I           R35, R35, 48, R37, LOP3_AB_OR_C, CTRL_ALU(4) ; hi m_u
+    S_SEL_R             R32, R34, R32, P2, CTRL_ALU(1)      ; sc_u (0..63)
+    S_SEL_R             R33, R35, R33, P2, CTRL_ALU(4)      ; m_u  (0..63)
+
+    ; Exact FP32 d, dmin, sc, m -> scM = mult*dsc, cb = (mult/2)*dsc - dm
+    S_F16_TO_F32_H0     R34, R16, CTRL_ALU(1)               ; d_f32 (9c HADD2.F32)
+    S_F16_TO_F32_H1     R35, R16, CTRL_ALU(1)               ; dmin_f32 (9c HADD2.F32)
+    S_LOP3_I            R32, R32, F32_MAGIC_U32, LOP3_OR, CTRL_ALU(1)
+    S_LOP3_I            R33, R33, F32_MAGIC_U32, LOP3_OR, CTRL_ALU(6) ; >=6c INT->FP32!
+    S_FADD_I            R32, R32, F32_NEG_MAGIC_U32, CTRL_ALU(1) ; sc_f32
+    S_FADD_I            R33, R33, F32_NEG_MAGIC_U32, CTRL_ALU(6) ; m_f32 (d/dmin >=14c!)
+    S_FMUL_R            R32, R34, R32, CTRL_ALU(1)          ; dsc = d * sc
+    S_FMUL_R            R33, R35, R33, CTRL_ALU(6)          ; dm  = dmin * m
+    S_MOV_I             R36, %2, CTRL_ALU(1)                ; half_mult (16.0f or 8.0f)
+    S_FMUL_I            R34, R32, %1, CTRL_ALU(5)           ; scM = mult * dsc (R36>=6c!)
+    S_FFMA_NEGC_R       R35, R32, R36, R33, CTRL_ALU(6)     ; cb  = (mult/2)*dsc - dm
+    S_F2F_F16_F32       R34, R34, CTRL_WR(2, 1)             ; scM_f16 (bar 2)
+    S_F2F_F16_F32       R35, R35, CTRL_WR(3, 4)             ; cb_f16  (bar 3)
+    S_PRMT_I            R24, R34, 0x5410, R35, CTRL_WAIT(12, 6) ; hdr = {scM, cb}
+%endmacro
+
 %define Q22_F32_256             0x43800000  ; 256.0f
 %define Q22_F32_NEG_MAGIC_P32   0xcb000020  ; -(2^23 + 32) -> exact (ls - 32)
 %define Q22_F16X2_POS4          0x44004400  ; {+4.0h, +4.0h} (1 ULP = 1/256!)

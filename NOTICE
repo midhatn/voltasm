@@ -39,12 +39,12 @@ File-Level Attribution
        engine/driver/nvrm.asm (Volta SM70 & dual-GPU extensions)
        engine/driver/nvrm_consts.inc (Volta 580.x ABI & class constants)
        engine/driver/async_ce_nvrm.inc
-   - Pure-NASM Volta SM70 SASS macro-assembler and all 238 hand-assembled
-     Qwen3.8-27B SM70 SASS kernels across 32 kernel modules:
+   - Pure-NASM Volta SM70 SASS macro-assembler and all 183 hand-assembled
+     Qwen3.8-27B SM70 SASS kernels across 29 kernel modules:
        engine/kernels/sass_sm70.inc
        engine/kernels/hmma_64x64_sm70.inc
        engine/kernels/kernels_all_q38.asm
-       engine/kernels/kernels_*_sm70.asm (32 modules, 238 kernels, 170,928 slots)
+       engine/kernels/kernels_*_sm70.asm (29 modules, 183 kernels, 129,280 slots)
    - Qwen3.8-27B TP=2 QMDv02_02 graph engine, V100-FP6-Diamond safetensors loader,
      HF BPE tokenizer, GGUF loaders, lossless DFlash2 + FR-Spec + M8-SAM + Top7LmsCtrl
      runtime, probabilistic sampling, Warm-URC DFlash2 ring, async wire-TTFT,

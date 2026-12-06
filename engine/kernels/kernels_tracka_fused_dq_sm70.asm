@@ -43,12 +43,8 @@
 global k_repack_q5k_4k_f32_sm70
 global k_repack_q5k_q6fmt_4k_f32_sm70
 global k_repack_q6k_4k_f32_sm70
-global k_repack_q5k_4k_f16_sm70
-global k_gemm_q5k_4k_f32_128x128_4w_sm70
 global k_gemm_q5k_4k_f32_streamk_sm70
-global k_gemm_q6k_4k_f32_128x128_4w_sm70
 global k_gemm_q6k_4k_f32_streamk_sm70
-global k_gemm_q5k_4k_f16_streamk_sm70
 
 ; ============================================================================
 ; SECTION 1: ONE-SHOT GPU LOAD-TIME REPACK KERNELS
@@ -358,7 +354,6 @@ align 256
 
 TA_DEFINE_REPACK_Q5K k_repack_q5k_4k_f32_sm70, 1
 TA_DEFINE_REPACK_Q5K k_repack_q5k_q6fmt_4k_f32_sm70, 2
-TA_DEFINE_REPACK_Q5K k_repack_q5k_4k_f16_sm70, 0
 
 ; Helper: decode one Q6_K row (m0 or m1) -> Wa, Wb, Wc + sc_s (64*d*sc)
 ; args: sb_reg, wa, wb, wc, sc_out_reg
@@ -2120,222 +2115,6 @@ k_repack_q6k_4k_f32_sm70:
 %endmacro
 
 ; ============================================================================
-; SECTION 4: FUSED 128x128_4w GEMM KERNEL GENERATOR
-;   100% ABI-compatible with k_gemm_f16_128x128_4w_sm70!
-;   grid = (ceil(B/128), M/128, 1) with swizzle_xy=1, block=128, regs=255, smem=0x8000
-; ============================================================================
-; args: sym_name, fmt_tag (Q5F32 / Q6F32), fmt_id (0 / 1)
-%macro TA_DEFINE_GEMM_4W 3
-align 256
-%1:
-    S_S2R               R128, SR_TID_X,   CTRL_WR(0, 1)
-    S_S2R               R129, SR_CTAID_X, CTRL_WR(1, 1)
-    S_S2R               R130, SR_CTAID_Y, CTRL_WR(2, 1)
-    S_S2R               R131, SR_LANEID,  CTRL_WR(3, 1)
-
-    %assign _ai 0
-    %rep 128
-        S_MOV_I         _ai, F32_ZERO, CTRL_ALU(1)
-        %assign _ai (_ai + 1)
-    %endrep
-
-    S_MOV_C0            R132, 0x178, CTRL_ALU(1)
-    S_MOV_C0            R133, 0x17c, CTRL_ALU(1)
-    S_MOV_C0            R143, 0x184, CTRL_ALU(1)
-    S_MOV_C0            R140, 0x194, CTRL_ALU(6)
-    S_LDG_E             R134, R132, 16, CTRL_WR(4, 1)
-    S_MOV_I             R244, 1, CTRL_ALU(1)
-    S_MOV_I             R226, F32_ONE, CTRL_ALU(1)
-    S_ISETP_U32_I       CMP_NE, P1, R140, 0, CTRL_YLD(13)
-
-    S_MOV_R             R140, R129, CTRL_WAIT(15, 6)
-    S_SEL_R             R129, R130, R140, P1, CTRL_ALU(1)
-    S_SEL_R             R130, R140, R130, P1, CTRL_ALU(6)
-
-    S_SHF_R_U32_I       R141, R128, 1, CTRL_ALU(1)
-    S_LOP3_I            R142, R128, 1, LOP3_AND, CTRL_ALU(6)
-%if %3 == 0
-    S_ISETP_U32_I       CMP_EQ, P5, R142, 0, CTRL_ALU(1)
-%endif
-
-    S_IMAD_I            R146, R130, 128, R141, CTRL_ALU(6)
-    S_IADD3_I           R148, R146, 64, RZ, CTRL_ALU(6)
-
-    S_IADD3_I           R149, R130, 1, RZ, CTRL_ALU(6)
-    S_SHL_I             R149, R149, 7, CTRL_ALU(6)
-    S_ISETP_U32_R       CMP_LT, P0, R146, R134, CTRL_WAIT(16, 1)
-    S_ISETP_U32_R       CMP_LT, P2, R148, R134, CTRL_ALU(1)
-    S_ISETP_U32_R       CMP_LE, P6, R149, R134, CTRL_YLD(13)
-
-    ; Single 64-bit W_4K tile pointer: W_4k_va + (bm * (K>>5)) * 4096 + tid * 32
-    S_MOV_C0            R224, 0x168, CTRL_ALU(1)
-    S_MOV_C0            R225, 0x16c, CTRL_ALU(1)
-    S_SHF_R_U32_I       R149, R143, 5, CTRL_ALU(6)
-    S_IMAD_R            R149, R129, R149, RZ, CTRL_ALU(6)
-    S_IMAD_WIDE_U32_I   R224, R149, 4096, R224, CTRL_ALU(6)
-    S_IMAD_WIDE_U32_I   R224, R128, 32,   R224, CTRL_ALU(1)
-
-    ; X pointers
-    S_MOV_C0            R228, 0x170, CTRL_ALU(1)
-    S_MOV_C0            R229, 0x174, CTRL_ALU(1)
-    S_SHL_I             R149, R142, 4, CTRL_ALU(6)
-    S_IMAD_R            R150, R146, R143, R149, CTRL_ALU(1)
-    S_IMAD_R            R151, R148, R143, R149, CTRL_ALU(6)
-    S_IMAD_WIDE_U32_I   R230, R151, 2, R228, CTRL_ALU(1)
-    S_IMAD_WIDE_U32_I   R228, R150, 2, R228, CTRL_ALU(1)
-
-    ; 0-way bank-conflict swizzle (R232..R241)
-    S_SHF_R_U32_I       R152, R141, 1, CTRL_ALU(1)
-    S_SHF_R_U32_I       R154, R141, 2, CTRL_ALU(1)
-    S_SHL_I             R153, R142, 1, CTRL_ALU(6)
-    S_LOP3_I            R154, R154, 2, LOP3_AND, CTRL_ALU(6)
-    S_LOP3_R            R152, R152, R154, LOP3_XOR, CTRL_ALU(6)
-    S_LOP3_I            R152, R152, 3, LOP3_AND, CTRL_ALU(6)
-    S_LOP3_R            R152, R153, R152, LOP3_XOR, CTRL_ALU(6)
-    S_SHL_I             R152, R152, 4, CTRL_ALU(6)
-    S_IMAD_I            R232, R141, 64, R152, CTRL_ALU(6)
-    S_LOP3_I            R233, R232, 16, LOP3_XOR, CTRL_ALU(1)
-
-    S_SHF_R_U32_I       R154, R128, 5, CTRL_ALU(6)
-    S_LOP3_I            R155, R154, 1, LOP3_AND, CTRL_ALU(1)
-    S_SHF_R_U32_I       R156, R154, 1, CTRL_ALU(6)
-
-    S_LOP3_I            R157, R131, 3, LOP3_AND, CTRL_ALU(1)
-    S_SHF_R_U32_I       R158, R131, 2, CTRL_ALU(1)
-    S_SHF_R_U32_I       R159, R131, 3, CTRL_ALU(1)
-    S_SHF_R_U32_I       R160, R131, 4, CTRL_ALU(6)
-    S_LOP3_I            R158, R158, 1, LOP3_AND, CTRL_ALU(1)
-    S_LOP3_I            R159, R159, 1, LOP3_AND, CTRL_ALU(1)
-    S_LOP3_I            R160, R160, 1, LOP3_AND, CTRL_ALU(6)
-
-    S_IMAD_I            R161, R160, 4, R157, CTRL_ALU(1)
-    S_IMAD_I            R162, R160, 4, R157, CTRL_ALU(6)
-    S_IMAD_I            R161, R158, 8, R161, CTRL_ALU(1)
-    S_IMAD_I            R162, R159, 8, R162, CTRL_ALU(6)
-
-    S_SHF_R_U32_I       R163, R161, 1, CTRL_ALU(1)
-    S_SHF_R_U32_I       R164, R161, 2, CTRL_ALU(6)
-    S_LOP3_I            R164, R164, 2, LOP3_AND, CTRL_ALU(6)
-    S_LOP3_R            R163, R163, R164, LOP3_XOR, CTRL_ALU(6)
-    S_LOP3_I            R163, R163, 3, LOP3_AND, CTRL_ALU(6)
-    S_SHL_I             R163, R163, 4, CTRL_ALU(6)
-    S_IMAD_I            R163, R161, 64, R163, CTRL_ALU(6)
-    S_IMAD_I            R234, R156, 0x1000, R163, CTRL_ALU(6)
-    S_IADD3_I           R234, R234, 0x2000, RZ, CTRL_ALU(6)
-    S_LOP3_I            R235, R234, 16, LOP3_XOR, CTRL_ALU(1)
-    S_LOP3_I            R236, R234, 32, LOP3_XOR, CTRL_ALU(1)
-    S_LOP3_I            R237, R234, 48, LOP3_XOR, CTRL_ALU(1)
-
-    S_SHF_R_U32_I       R163, R162, 1, CTRL_ALU(1)
-    S_SHF_R_U32_I       R164, R162, 2, CTRL_ALU(6)
-    S_LOP3_I            R164, R164, 2, LOP3_AND, CTRL_ALU(6)
-    S_LOP3_R            R163, R163, R164, LOP3_XOR, CTRL_ALU(6)
-    S_LOP3_I            R163, R163, 3, LOP3_AND, CTRL_ALU(6)
-    S_SHL_I             R163, R163, 4, CTRL_ALU(6)
-    S_IMAD_I            R163, R162, 64, R163, CTRL_ALU(6)
-    S_IMAD_I            R238, R155, 0x1000, R163, CTRL_ALU(6)
-    S_LOP3_I            R239, R238, 16, LOP3_XOR, CTRL_ALU(1)
-    S_LOP3_I            R240, R238, 32, LOP3_XOR, CTRL_ALU(1)
-    S_LOP3_I            R241, R238, 48, LOP3_XOR, CTRL_ALU(1)
-
-    S_SHF_R_U32_I       R242, R143, 5, CTRL_ALU(6)
-    S_IADD3_I           R242, R242, -1, RZ, CTRL_ALU(1)
-    S_MOV_I             R243, 0, CTRL_ALU(6)
-
-    TA_PROLOGUE_STAGE0  %3
-
-    S_ISETP_U32_R       CMP_LT, P3, R243, R242, CTRL_YLD(13)
-    S_BRA               .g4w_tail, PRED_NP3, CTRL_ALU(5)
-
-.g4w_lp:
-    TA_BK32_STAGE_MAIN  %2, .g4w_zero_x, .g4w_s3
-    S_IADD3_I           R243, R243, 1, RZ, CTRL_ALU(6)
-    S_ISETP_U32_R       CMP_LT, P3, R243, R242, CTRL_YLD(13)
-    S_BRA               .g4w_lp, PRED_P3, CTRL_ALU(5)
-
-.g4w_tail:
-    Q5_BK32_STAGE       0, tail
-
-    S_S2R               R128, SR_TID_X,   CTRL_WR(0, 1)
-    S_S2R               R129, SR_CTAID_X, CTRL_WR(1, 1)
-    S_S2R               R130, SR_CTAID_Y, CTRL_WR(2, 1)
-    S_S2R               R131, SR_LANEID,  CTRL_WR(3, 1)
-
-    S_MOV_C0            R136, 0x160, CTRL_ALU(1)
-    S_MOV_C0            R137, 0x164, CTRL_ALU(1)
-    S_MOV_C0            R138, 0x178, CTRL_ALU(1)
-    S_MOV_C0            R139, 0x17c, CTRL_ALU(1)
-    S_MOV_C0            R140, 0x180, CTRL_ALU(1)
-    S_MOV_C0            R141, 0x18c, CTRL_ALU(1)
-    S_MOV_C0            R147, 0x190, CTRL_ALU(1)
-    S_MOV_C0            R148, 0x194, CTRL_ALU(6)
-    S_LDG_E             R142, R138, 16, CTRL_WR(4, 1)
-
-    S_ISETP_U32_I       CMP_NE, P4, R147, 0, CTRL_ALU(1)
-    S_ISETP_U32_I       CMP_EQ, P5, R141, 1, CTRL_ALU(1)
-    S_ISETP_U32_I       CMP_EQ, P6, R141, 2, CTRL_ALU(1)
-    S_ISETP_U32_I       CMP_NE, P1, R148, 0, CTRL_YLD(13)
-    S_SEL_R             R140, R147, R140, P4, CTRL_ALU(1)
-
-    S_MOV_R             R149, R129, CTRL_WAIT(15, 6)
-    S_SEL_R             R129, R130, R149, P1, CTRL_ALU(1)
-    S_SEL_R             R130, R149, R130, P1, CTRL_ALU(6)
-
-    S_SHF_R_U32_I       R132, R128, 5, CTRL_ALU(6)
-    S_LOP3_I            R133, R132, 1, LOP3_AND, CTRL_ALU(1)
-    S_SHF_R_U32_I       R132, R132, 1, CTRL_ALU(6)
-
-    S_LOP3_I            R134, R131, 1, LOP3_AND, CTRL_ALU(1)
-    S_LOP3_I            R135, R131, 2, LOP3_AND, CTRL_ALU(1)
-    S_SHF_R_U32_I       R143, R131, 2, CTRL_ALU(1)
-    S_SHF_R_U32_I       R144, R131, 3, CTRL_ALU(1)
-    S_SHF_R_U32_I       R145, R131, 4, CTRL_ALU(6)
-    S_LOP3_I            R143, R143, 1, LOP3_AND, CTRL_ALU(1)
-    S_LOP3_I            R144, R144, 1, LOP3_AND, CTRL_ALU(1)
-    S_LOP3_I            R145, R145, 1, LOP3_AND, CTRL_ALU(6)
-
-    S_IMAD_I            R134, R145, 4, R134, CTRL_ALU(1)
-    S_IMAD_I            R135, R144, 8, R135, CTRL_ALU(6)
-    S_IMAD_I            R134, R143, 8, R134, CTRL_ALU(6)
-
-    S_IMAD_I            R146, R130, 128, R134, CTRL_ALU(1)
-    S_IMAD_I            R145, R129, 128, R135, CTRL_ALU(6)
-    S_IMAD_I            R146, R132, 64, R146, CTRL_ALU(1)
-    S_IMAD_I            R145, R133, 64, R145, CTRL_ALU(6)
-    S_BRA               .g4w_ep_f16, PRED_P6, CTRL_ALU(5)
-    S_IMAD_WIDE_U32_I   R136, R145, 4, R136, CTRL_WAIT(16, 6)
-
-    EMIT_4W_EP_ROW %1_r0, 0,   0,  8, 16, 24
-    EMIT_4W_EP_ROW %1_r1, 2,   2, 10, 18, 26
-    EMIT_4W_EP_ROW %1_r2, 16, 32, 40, 48, 56
-    EMIT_4W_EP_ROW %1_r3, 18, 34, 42, 50, 58
-    EMIT_4W_EP_ROW %1_r4, 32, 64, 72, 80, 88
-    EMIT_4W_EP_ROW %1_r5, 34, 66, 74, 82, 90
-    EMIT_4W_EP_ROW %1_r6, 48, 96, 104, 112, 120
-    EMIT_4W_EP_ROW %1_r7, 50, 98, 106, 114, 122
-
-    S_EXIT              PRED_PT, CTRL_WAIT(32, 5)
-
-.g4w_ep_f16:
-    S_IMAD_WIDE_U32_I   R136, R145, 2, R136, CTRL_WAIT(16, 6)
-
-    EMIT_4W_EP_ROW_F16  0,   0,  8, 16, 24
-    EMIT_4W_EP_ROW_F16  2,   2, 10, 18, 26
-    EMIT_4W_EP_ROW_F16  16, 32, 40, 48, 56
-    EMIT_4W_EP_ROW_F16  18, 34, 42, 50, 58
-    EMIT_4W_EP_ROW_F16  32, 64, 72, 80, 88
-    EMIT_4W_EP_ROW_F16  34, 66, 74, 82, 90
-    EMIT_4W_EP_ROW_F16  48, 96, 104, 112, 120
-    EMIT_4W_EP_ROW_F16  50, 98, 106, 114, 122
-
-    S_EXIT              PRED_PT, CTRL_WAIT(32, 5)
-
-    TA_EMIT_OOL_ZERO_X  .g4w_zero_x, .g4w_s3
-    S_END_KERNEL
-    S_Q4K_PAD_256
-%endmacro
-
-; ============================================================================
 ; SECTION 5: FUSED STREAM-K 160-CTA GEMM KERNEL GENERATOR
 ;   100% ABI-compatible with k_gemm_f16_128x128_4w_streamk_sm70 + k_streamk_fixup_sm70!
 ;   grid = (160, 1, 1), block = 128, regs = 255 (max_R = R250), smem = 0x8000
@@ -2608,9 +2387,6 @@ align 256
 ; ============================================================================
 ; SECTION 6: INSTANTIATE ALL 5 FUSED GEMM KERNELS
 ; ============================================================================
-TA_DEFINE_GEMM_4W k_gemm_q5k_4k_f32_128x128_4w_sm70, Q5F32, 0
 TA_DEFINE_GEMM_SK k_gemm_q5k_4k_f32_streamk_sm70,    Q5F32, 0
-TA_DEFINE_GEMM_4W k_gemm_q6k_4k_f32_128x128_4w_sm70, Q6F32, 1
 TA_DEFINE_GEMM_SK k_gemm_q6k_4k_f32_streamk_sm70,    Q6F32, 1
-TA_DEFINE_GEMM_SK k_gemm_q5k_4k_f16_streamk_sm70,    Q5F16, 2
 

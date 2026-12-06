@@ -14,11 +14,9 @@ KERNEL_SRCS := \
 	engine/kernels/hmma_64x64_sm70.inc \
 	engine/kernels/kernels_dequant_sm70.asm \
 	engine/kernels/kernels_gemm_f16_sm70.asm \
-	engine/kernels/kernels_gemm_f16_128x128_sm70.asm \
 	engine/kernels/kernels_gemm_f16_128x128_4w_sm70.asm \
 	engine/kernels/kernels_qwen38_sm70.asm \
 	engine/kernels/kernels_nvlink_q38_sm70.asm \
-	engine/kernels/kernels_q3_conv_ab_sm70.asm \
 	engine/kernels/kernels_q4_gdn_wy_sm70.asm \
 	engine/kernels/kernels_q6_streamk_sm70.asm \
 	engine/kernels/kernels_q8_fa2_256_sm70.asm \
@@ -34,7 +32,6 @@ KERNEL_SRCS := \
 	engine/kernels/kernels_q19_decode_rocket_sm70.asm \
 	engine/kernels/kernels_q20_h884_sm70.asm \
 	engine/kernels/kernels_q20_gdn_f16_sm70.asm \
-	engine/kernels/kernels_q21_compact_decode_sm70.asm \
 	engine/kernels/kernels_q22_decode_bw_sm70.asm \
 	engine/kernels/kernels_q23_m6lite_sm70.asm \
 	engine/kernels/kernels_diamond_vfp6_sm70.asm \
@@ -187,7 +184,7 @@ help:
 	@echo "  make verify-static Assert 0 INTERP, 0 DYNAMIC, GNU_STACK RW, stripped static ELFs & --help"
 	@echo "  make test          Run all unit, emulator, QMD, sandbox, runtime, auditor tests, .sass examples & provenance"
 	@echo "  make emu-ci        Zero-GPU SM70 SASS emulator, Ampere QMD v3.0, sandbox, sampler & upgrade tests (82 tests, -W error)"
-	@echo "  make audit-cpu     Zero-CUDA 170,928-slot SM70 round-trip + all 3 CFG hazard auditors"
+	@echo "  make audit-cpu     Zero-CUDA 129,280-slot SM70 round-trip + all 3 CFG hazard auditors"
 	@echo "  make audit         CUDA 12.x nvdisasm independent differential oracle audit (fail-closed)"
 	@echo "  make hygiene       Verify LICENSE/NOTICE, zero leaked paths/IPs, valid doc links"
 	@echo "  make clean         Remove build/ directory and ./voltasm"
