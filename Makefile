@@ -56,7 +56,7 @@ COMMON_OBJS := \
 	$(BUILD)/pretok.o \
 	$(BUILD)/math.o
 
-.PHONY: all prof examples verify-static test audit-cpu audit hygiene clean help
+.PHONY: all prof examples verify-static test emu-ci audit-cpu audit hygiene clean help
 
 all: voltasm
 
@@ -137,7 +137,7 @@ verify-static: voltasm $(BUILD)/voltasm-prof $(BUILD)/test_hello $(BUILD)/test_n
 	./$(BUILD)/voltasm-prof --help | grep -q '^Usage: voltasm '
 
 test: $(BUILD)/kernels_all_q38.o voltasm | $(BUILD)
-	PYTHONPATH=toolchain $(PYTHON) -B -m unittest discover -s tests -v
+	PYTHONPATH=toolchain:tools $(PYTHON) -B -m unittest discover -s tests -v
 	$(PYTHON) -B toolchain/sass.py asm --arch SM86 examples/hello.sass -o $(BUILD)/hello_sm86.bin
 	$(PYTHON) -B toolchain/sass.py dis --arch SM86 $(BUILD)/hello_sm86.bin > $(BUILD)/hello_sm86.dis.sass
 	$(PYTHON) -B toolchain/sass.py verify --arch SM86 $(BUILD)/hello_sm86.bin
@@ -148,6 +148,12 @@ test: $(BUILD)/kernels_all_q38.o voltasm | $(BUILD)
 	$(PYTHON) -B toolchain/sass.py dis --arch SM70 $(BUILD)/hmma_884_sm70.bin > $(BUILD)/hmma_884_sm70.dis.sass
 	$(PYTHON) -B toolchain/sass.py verify --arch SM70 $(BUILD)/hmma_884_sm70.bin
 	$(PYTHON) -B tests/check_provenance.py $(BUILD)/kernels_all_q38.o
+
+emu-ci: $(BUILD)/kernels_all_q38.o
+	PYTHONPATH=toolchain:tools $(PYTHON) -B -W error -m unittest -v \
+		tests/test_emu_sm70.py \
+		tests/test_qmd_ampere.py \
+		tests/test_sandbox_guard.py
 
 audit-cpu: $(BUILD)/kernels_all_q38.o voltasm
 	$(PYTHON) -B toolchain/sass.py verify --arch SM70 $(BUILD)/kernels_all_q38.o
@@ -176,8 +182,9 @@ help:
 	@echo "  make prof          Build QMDv02_02 hardware profiler ELF (build/voltasm-prof)"
 	@echo "  make examples      Build bare-metal NVRM/NVLink smoke ELFs (test_hello, test_nvlink)"
 	@echo "  make verify-static Assert 0 INTERP, 0 DYNAMIC, GNU_STACK RW, stripped static ELFs & --help"
-	@echo "  make test          Run unit tests, tokenizer truncation test, auditor tests, .sass examples, provenance"
-	@echo "  make audit-cpu     Zero-CUDA 168,944-slot SM70 round-trip + all 3 CFG hazard auditors"
+	@echo "  make test          Run all unit, emulator, QMD, sandbox, runtime, auditor tests, .sass examples & provenance"
+	@echo "  make emu-ci        Zero-GPU SM70 SASS emulator oracle, Ampere QMD v3.0 & Linux sandbox guard (-W error)"
+	@echo "  make audit-cpu     Zero-CUDA 168,960-slot SM70 round-trip + all 3 CFG hazard auditors"
 	@echo "  make audit         CUDA 12.x nvdisasm independent differential oracle audit (fail-closed)"
 	@echo "  make hygiene       Verify LICENSE/NOTICE, zero leaked paths/IPs, valid doc links"
 	@echo "  make clean         Remove build/ directory and ./voltasm"

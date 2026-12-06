@@ -30,8 +30,11 @@ jobs:
       - name: Verify pure static ELF invariants (0 INTERP, 0 DYNAMIC, GNU_STACK RW) & ./voltasm --help
         run: make verify-static
 
-      - name: Run unit tests, server/URC/HGCA/batch/tokenizer/auditor tests, .sass examples & provenance gate
+      - name: Run unit tests, emulator/QMD/sandbox/server/URC/HGCA/batch/tokenizer/auditor tests, .sass examples & provenance gate
         run: make test
+
+      - name: Run zero-GPU SM70 SASS emulator oracle, Ampere QMD v3.0 & sandbox guard suite (-W error)
+        run: make emu-ci
 
       - name: Run full 168,960-slot SM70 round-trip & 3-layer CFG hazard audit (CPU-only)
         run: make audit-cpu

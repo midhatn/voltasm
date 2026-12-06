@@ -44,7 +44,7 @@ File-Level Attribution
        engine/kernels/sass_sm70.inc
        engine/kernels/hmma_64x64_sm70.inc
        engine/kernels/kernels_all_q38.asm
-       engine/kernels/kernels_*_sm70.asm (31 modules, 231 kernels, 168,944 slots)
+       engine/kernels/kernels_*_sm70.asm (31 modules, 231 kernels, 168,960 slots)
    - Qwen3.8-27B TP=2 QMDv02_02 graph engine, V100-FP6-Diamond safetensors loader,
      HF BPE tokenizer, GGUF loaders, lossless DFlash2 + FR-Spec + M8-SAM + Top7LmsCtrl
      runtime, 4-pillar Pure-SASS Vision engine, pure-NASM OpenAI HTTP/SSE server,
@@ -97,6 +97,21 @@ File-Level Attribution
    - Project Diamond-Loop `.dloop` v3 runtime and converter (`tools/diamond_loop/`)
      implement full 682-key compatibility with `sliderforthewin/Looped-Qwen3.8-27B`
      (Jason Titus, MIT License) and `v3.1`/`v4.1` wide-open-channel loop adapters.
+
+4. Clean-Room Python Implementations Inspired by MisaZhu/ewokos, NVIDIA open-gpu-doc & OE4T/linux-nvgpu
+   (Authored by Midhat Nashar under MIT License; zero vendored Apache-2.0 source code):
+   - toolchain/emu_sm70.py, tests/test_emu_sm70.py
+     Inspired by the independent-decoder and per-lane safety-trap design of
+     MisaZhu/ewokos.hardwares (nvidia/orin.nano/system/libs/nvcompiler/tests/host/nv_emu.c,
+     MIT License, commit 3af01f1).
+   - toolchain/qmd_ampere.py, tests/test_qmd_ampere.py, docs/AMPERE_SM80_SM86_PORTING.md
+     Bit positions verified against NVIDIA/open-gpu-doc (clc3c0qmd.h, clc7c0qmd.h,
+     clc7c0.h, MIT License), OE4T/linux-nvgpu (hw_gr_ga10b.h, MIT License), and
+     MisaZhu/ewokos.projects (kuda/libs/kuda/src/qmd.c, Apache-2.0, commit 10ad462).
+   - tools/sandbox_guard.py, tests/test_sandbox_guard.py
+     Clean-room Linux-native realization of microkernel fault-containment patterns
+     from MisaZhu/ewokos (core.c, vfsd/driver_async.c, cap.c, Apache-2.0, commit
+     c409974) using native Linux pidfd_open, prctl, RLIMIT, and Landlock syscalls.
 
 Upstream MIT License Text (alesha-pro/llm.asm)
 ----------------------------------------------
