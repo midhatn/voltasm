@@ -47,6 +47,7 @@ extern g_vis_rope_delta, g_vis_last_ns, g_vis_last_hits, g_vis_last_patches, g_v
 extern q38_vision_prepare_images, q38_vision_encode_all, q38_vision_setup_mrope
 extern g_batch_max, g_bench_batch, g_hgca_enabled, g_hgca_threads, g_bench_hgca
 extern g_tp_asym_mode, q38_run_bench_batch, q38_run_bench_hgca
+extern g_bench_jspec, q38_run_bench_joint_spec
 extern g_loop_path, g_loop_t, g_loop_cd_mode, g_loop_omega
 extern g_loop_echolock, g_loop_riccati, g_loop_chase, g_bench_loop
 extern g_loop_active, q38_loop_reset_seq, q38_loop_reset_seq_empty
@@ -66,7 +67,7 @@ extern q38_dump_gdn_state
 %endif
 
 section .rodata
-m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-hgca] [--bench-v100]", 10, 0
+m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
 m_fl_help:  db "--help", 0
 m_fl_h:     db "-h", 0
 m_def_p:    db "The capital of France is", 0
@@ -122,6 +123,8 @@ m_fl_mbmb:  db "--max-body-mb", 0
 m_fl_pfx:   db "--prefix-cache", 0
 m_fl_bmax:  db "--batch-max", 0
 m_fl_bbat:  db "--bench-batch", 0
+m_fl_bjsp:  db "--bench-joint-spec", 0
+m_err_js_ret: db "[ERR] --bench-joint-spec is incompatible with --df2-retrieve (Phase-1 uses single shared far-KV ring)", 10, 0
 m_fl_hgca:  db "--hgca", 0
 m_fl_hthr:  db "--hgca-threads", 0
 m_fl_bhgc:  db "--bench-hgca", 0
@@ -316,6 +319,7 @@ _start:
     mov     dword [rel g_pfx_budget_mib], 0
     mov     dword [rel g_batch_max], 1
     mov     dword [rel g_bench_batch], 0
+    mov     dword [rel g_bench_jspec], 0
     mov     dword [rel g_hgca_enabled], 0
     mov     dword [rel g_hgca_threads], 0
     mov     dword [rel g_bench_hgca], 0
@@ -989,8 +993,41 @@ _start:
     lea     rsi, [rel m_fl_bbat]
     call    str_eq
     test    rax, rax
-    jz      .chk_hgca
+    jz      .chk_bjsp
     mov     dword [rel g_bench_batch], 1
+    jmp     .arg_next
+.chk_bjsp:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_bjsp]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_hgca
+    mov     dword [rel g_bench_jspec], 2
+    lea     rcx, [rbx + 1]
+    cmp     rcx, r12
+    jge     .arg_next
+    mov     rdi, [r13 + rcx*8]
+    movzx   eax, byte [rdi]
+    cmp     eax, '-'
+    je      .arg_next
+    cmp     eax, '0'
+    jb      .bjsp_non_dig
+    cmp     eax, '9'
+    ja      .bjsp_non_dig
+    cmp     byte [rdi + 1], 0
+    jne     .usage
+    sub     eax, '0'
+    cmp     eax, 2
+    jb      .usage
+    cmp     eax, 4
+    ja      .usage
+    mov     rbx, rcx
+    mov     [rel g_bench_jspec], eax
+    jmp     .arg_next
+.bjsp_non_dig:
+    mov     rax, [rel cfg_model]
+    or      rax, [rel g_vfp6_dir]
+    jnz     .usage
     jmp     .arg_next
 .chk_hgca:
     mov     rdi, r14
@@ -1395,6 +1432,15 @@ _start:
     call    sys_write_str
     jmp     .die
 .fp4_loop_ok:
+    ; Reject incompatible --bench-joint-spec + --df2-retrieve cleanly before loading weights
+    cmp     dword [rel g_bench_jspec], 0
+    je      .js_ret_ok
+    cmp     dword [rel g_df2_ret_cap], 0
+    je      .js_ret_ok
+    lea     rdi, [rel m_err_js_ret]
+    call    sys_write_str
+    jmp     .die
+.js_ret_ok:
     ; 1. Auto-detect Diamond .safetensors dir/file vs GGUF (zero GGUF regression!)
     cmp     qword [rel g_vfp6_dir], 0
     jne     .load_diamond
@@ -1547,8 +1593,20 @@ _start:
     jmp     .exit_ok
 .chk_bench_batch_mode:
     cmp     dword [rel g_bench_batch], 0
-    je      .chk_bench_hgca_mode
+    je      .chk_bench_jspec_mode
     call    q38_run_bench_batch
+    push    rax
+    call    q38_pr4_shutdown
+    pop     rax
+    test    eax, eax
+    js      .die
+    jmp     .exit_ok
+.chk_bench_jspec_mode:
+    cmp     dword [rel g_bench_jspec], 0
+    je      .chk_bench_hgca_mode
+    mov     edi, [rel cfg_n_gen]
+    mov     rsi, [rel cfg_has_tok]
+    call    q38_run_bench_joint_spec
     push    rax
     call    q38_pr4_shutdown
     pop     rax
