@@ -221,6 +221,36 @@ def _f64_to_f32_rnd(s: float, rnd: int) -> int:
     return u
 
 
+def _f64_to_f16_rnd(s: float, rnd: int) -> int:
+    """Round an exact FP64 value to IEEE-754 FP16 bits (0=RN,1=RM,2=RP,3=RZ)."""
+    if math.isnan(s):
+        return 0x7E00
+    if math.isinf(s):
+        return 0xFC00 if s < 0 else 0x7C00
+    if s == 0.0:
+        return 0x8000 if math.copysign(1.0, s) < 0.0 else 0x0000
+    u = f32_to_u16(s)
+    if rnd == 0:
+        return u
+    r = u16_to_f32(u)
+    if r == s:
+        return u
+    if rnd == 1:  # RM (-inf)
+        if r > s:
+            if u == 0x0000:
+                return 0x8001
+            return (u + 1) if (u & 0x8000) else (u - 1)
+    elif rnd == 2:  # RP (+inf)
+        if r < s:
+            if u == 0x8000:
+                return 0x0001
+            return (u - 1) if (u & 0x8000) else (u + 1)
+    elif rnd == 3:  # RZ (toward zero)
+        if abs(r) > abs(s):
+            return u - 1
+    return u
+
+
 def _f32_add_rnd(a: float, b: float, rnd: int) -> int:
     """FP32 addition with optional IEEE-754 rounding mode (0=RN,1=RM,2=RP,3=RZ)."""
     s = a + b
@@ -848,31 +878,41 @@ def decode_word(word: int, pc: int) -> DecodedInstr:
     if op9 == 0x030:
         f32_unpack = _bits(word, 78, 79)
         op_name = "HADD2.F32" if f32_unpack else "HADD2"
+        b_opnd = s1 if form in (1, 4, 5) else s2
+        b_swiz = 0 if b_opnd.kind == K_IMM else _bits(word, 60, 62)
         return DecodedInstr(
             pc, word, op_name, guard, guard_inv, dst=dst,
-            srcs=(s0, s1), imm_a=_bits(word, 74, 76), imm_b=_bits(word, 60, 62),
+            srcs=(s0, b_opnd), imm_a=_bits(word, 74, 76), imm_b=b_swiz,
             imm_c=_bits(word, 77, 78), ctrl=ctrl,
         )
     if op9 == 0x032:
+        b_opnd = s1 if form in (1, 4, 5) else s2
+        b_swiz = 0 if b_opnd.kind == K_IMM else _bits(word, 60, 62)
         return DecodedInstr(
             pc, word, "HMUL2", guard, guard_inv, dst=dst,
-            srcs=(s0, s1), imm_a=_bits(word, 74, 76), imm_b=_bits(word, 60, 62),
+            srcs=(s0, b_opnd), imm_a=_bits(word, 74, 76), imm_b=b_swiz,
             imm_c=_bits(word, 77, 78), ctrl=ctrl,
         )
     if op9 == 0x031:
-        # On SM70 HFMA2, bits [75:74] are s0 half-swizzle, NOT s2 neg/abs.
-        # Register-form s2 (Rc at [71:64]) uses bit 84 (neg) and bit 83 (abs).
+        # On SM70 HFMA2, bits [75:74] are s0 half-swizzle, NOT reg[71:64] neg/abs.
+        # The register at [71:64] (s2 in forms 1/4/5, s1 in forms 2/3) uses bit 84 (neg)
+        # and bit 83 (abs), while imm32 operands own bits [63:32] (no [61:60] swizzle).
+        rc_neg = bool(_bits(word, 84, 85))
+        rc_abs = bool(_bits(word, 83, 84))
         if form in (1, 4, 5):
-            s2_neg = bool(_bits(word, 84, 85))
-            s2_abs = bool(_bits(word, 83, 84))
+            s1_h = s1
+            s1_swiz = 0 if s1_h.kind == K_IMM else _bits(word, 60, 62)
+            s2_h = Operand(s2.kind, s2.reg, s2.imm, rc_neg, rc_abs)
+            s2_swiz = 0
         else:
-            s2_neg = s2.neg
-            s2_abs = s2.abs
-        s2_h = Operand(s2.kind, s2.reg, s2.imm, s2_neg, s2_abs)
+            s1_h = Operand(s1.kind, s1.reg, s1.imm, rc_neg, rc_abs)
+            s1_swiz = 0
+            s2_h = s2
+            s2_swiz = 0 if s2_h.kind == K_IMM else _bits(word, 60, 62)
         return DecodedInstr(
             pc, word, "HFMA2", guard, guard_inv, dst=dst,
-            srcs=(s0, s1, s2_h), imm_a=_bits(word, 74, 76), imm_b=_bits(word, 60, 62),
-            imm_c=_bits(word, 77, 78), ctrl=ctrl,
+            srcs=(s0, s1_h, s2_h), imm_a=_bits(word, 74, 76), imm_b=s1_swiz,
+            imm_c=_bits(word, 77, 78) | (s2_swiz << 1), ctrl=ctrl,
         )
 
     raise DecodeError(f"pc={pc:#x}: unsupported SM70 opcode op12={op12:#05x} word={word:#034x}")
@@ -1243,8 +1283,14 @@ class Sm70Emulator:
 
     @staticmethod
     def _check_align(reg: int, align: int, ctx: str) -> None:
-        if reg != REG_RZ and (reg % align) != 0:
+        if reg == REG_RZ:
+            return
+        if (reg % align) != 0:
             raise MisalignedRegError(f"{ctx}: register R{reg} must be {align}-aligned")
+        if reg + align > REG_RZ:
+            raise MisalignedRegError(
+                f"{ctx}: {align}-register bundle R{reg}..R{reg + align - 1} exceeds R254"
+            )
 
     @staticmethod
     def _read_r(lane: _Lane, reg: int, ctx: str) -> int:
@@ -1338,10 +1384,16 @@ class Sm70Emulator:
         lane_b: Dict[int, Tuple[float, float, float, float]] = {}
         lane_c: Dict[int, Tuple[int, int]] = {}
         for l in group:
-            ra0 = self._read_r(l, a_reg, ctx)
-            ra1 = self._read_r(l, a_reg + 1, ctx)
-            rb0 = self._read_r(l, b_reg, ctx)
-            rb1 = self._read_r(l, b_reg + 1, ctx)
+            if a_reg == REG_RZ:
+                ra0, ra1 = 0, 0
+            else:
+                ra0 = self._read_r(l, a_reg, ctx)
+                ra1 = self._read_r(l, a_reg + 1, ctx)
+            if b_reg == REG_RZ:
+                rb0, rb1 = 0, 0
+            else:
+                rb0 = self._read_r(l, b_reg, ctx)
+                rb1 = self._read_r(l, b_reg + 1, ctx)
             lane_a[l.lane_id] = (
                 u16_to_f32(ra0 & 0xFFFF), u16_to_f32(ra0 >> 16),
                 u16_to_f32(ra1 & 0xFFFF), u16_to_f32(ra1 >> 16),
@@ -1410,8 +1462,9 @@ class Sm70Emulator:
                     n0 = (t & 2) + ((step >> 1) * 4)
                     out0 = f32_to_u32(u32_to_f32(c0) + dot[m][n0])
                     out1 = f32_to_u32(u32_to_f32(c1) + dot[m][n0 + 1])
-                    self._write_r(lane, d_reg, out0)
-                    self._write_r(lane, d_reg + 1, out1)
+                    if d_reg != REG_RZ:
+                        self._write_r(lane, d_reg, out0)
+                        self._write_r(lane, d_reg + 1, out1)
                 else:
                     m = t
                     n0 = step * 4
@@ -1419,8 +1472,9 @@ class Sm70Emulator:
                     d1 = f32_to_u16(u16_to_f32(c0 >> 16) + dot[m][n0 + 1])
                     d2 = f32_to_u16(u16_to_f32(c1 & 0xFFFF) + dot[m][n0 + 2])
                     d3 = f32_to_u16(u16_to_f32(c1 >> 16) + dot[m][n0 + 3])
-                    self._write_r(lane, d_reg, d0 | (d1 << 16))
-                    self._write_r(lane, d_reg + 1, d2 | (d3 << 16))
+                    if d_reg != REG_RZ:
+                        self._write_r(lane, d_reg, d0 | (d1 << 16))
+                        self._write_r(lane, d_reg + 1, d2 | (d3 << 16))
         stats.hmma_steps += 1
 
     # --- Convergence & Single Warp Step ---
@@ -1912,6 +1966,8 @@ class Sm70Emulator:
             return struct.pack("<I", self._read_r(lane, data_reg, ctx))
         if size_code == 5:
             self._check_align(data_reg, 2, ctx)
+            if data_reg == REG_RZ:
+                return b"\x00" * 8
             return struct.pack(
                 "<II",
                 self._read_r(lane, data_reg, ctx),
@@ -1919,6 +1975,8 @@ class Sm70Emulator:
             )
         if size_code == 6:
             self._check_align(data_reg, 4, ctx)
+            if data_reg == REG_RZ:
+                return b"\x00" * 16
             return struct.pack(
                 "<IIII",
                 self._read_r(lane, data_reg, ctx),
@@ -2445,9 +2503,10 @@ class Sm70Emulator:
             b_u = self._eval_u32(l, ins.srcs[1], ctx)
             a0, a1 = _unpack_h2(a_u, ins.imm_a, ins.srcs[0])
             b0, b1 = _unpack_h2(b_u, ins.imm_b, ins.srcs[1])
+            sat = bool(ins.imm_c & 1)
             if op == "HADD2.F32":
                 fv = a0 + b0
-                if ins.imm_c:  # .SAT
+                if sat:  # .SAT
                     fv = 0.0 if (math.isnan(fv) or fv < 0.0) else (1.0 if fv > 1.0 else fv)
                 self._write_r(l, ins.dst, f32_to_u32(fv))
                 l.pc += 16
@@ -2458,9 +2517,9 @@ class Sm70Emulator:
                 v0, v1 = a0 * b0, a1 * b1
             else:
                 c_u = self._eval_u32(l, ins.srcs[2], ctx)
-                c0, c1 = _unpack_h2(c_u, 0, ins.srcs[2])
+                c0, c1 = _unpack_h2(c_u, (ins.imm_c >> 1) & 3, ins.srcs[2])
                 v0, v1 = a0 * b0 + c0, a1 * b1 + c1
-            if ins.imm_c:  # .SAT
+            if sat:  # .SAT
                 v0 = 0.0 if (math.isnan(v0) or v0 < 0.0) else (1.0 if v0 > 1.0 else v0)
                 v1 = 0.0 if (math.isnan(v1) or v1 < 0.0) else (1.0 if v1 > 1.0 else v1)
             self._write_r(l, ins.dst, f32_to_u16(v0) | (f32_to_u16(v1) << 16))
@@ -2471,7 +2530,7 @@ class Sm70Emulator:
             val = self._eval_f32(l, ins.srcs[0], ctx)
             if ins.imm_c:
                 val = 0.0 if (math.isnan(val) or val < 0.0) else (1.0 if val > 1.0 else val)
-            self._write_r(l, ins.dst, f32_to_u16(val))
+            self._write_r(l, ins.dst, _f64_to_f16_rnd(val, ins.imm_a))
             l.pc += 16
             return
 

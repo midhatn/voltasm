@@ -8,23 +8,24 @@ zero-libc, zero-CUDA static ELF64 executable (`nasm` + `ld` only) and passes str
 
 Adds a zero-dependency CPU functional Volta `SM70` SASS warp emulator, a bit-exact
 Ampere `SM80`/`SM86`/`SM87` QMD v3.00 + PTIMER profiling toolkit, and a native Linux
-worker sandbox guard (`50` new tests -> `118` total CI tests, `0` skipped on CPU CI,
-`168,960 / 168,960` SM70 slots cross-decoded against `toolchain/codec.py` with `0` diffs),
-preserving `voltasm`'s sole MIT license.
+worker sandbox guard (`53` new tests with `0` skipped on `make emu-ci` -> `121` total CI tests,
+`118` run / `3` optional skipped on zero-CUDA stdlib `make test`, `168,960 / 168,960` SM70 slots
+cross-decoded across all fields against `toolchain/codec.py` with `0` diffs), preserving
+`voltasm`'s sole MIT license.
 
 ### Added
-- **Zero-GPU Functional Volta `SM70` 32-Lane SASS Warp Emulator (`toolchain/emu_sm70.py`, `tests/test_emu_sm70.py`, `20` tests):**
-  - Independent 128-bit Volta `SM70` binary decoder and ELF64 `.rodata` kernel loader decoding all `231` production kernels (`168,960 / 168,960` instruction slots) with `0` control-word, guard-predicate, or opcode diffs against `toolchain/codec.py`.
+- **Zero-GPU Functional Volta `SM70` 32-Lane SASS Warp Emulator (`toolchain/emu_sm70.py`, `tests/test_emu_sm70.py`, `21` tests):**
+  - Independent 128-bit Volta `SM70` binary decoder and ELF64 `.rodata` kernel loader decoding all `231` production kernels (`168,960 / 168,960` instruction slots) plus all `168` `SM70` ISA forms with `0` control-word, guard-predicate, opcode, operand, or modifier diffs against `toolchain/codec.py`.
   - Executes 32-lane Volta warps (`HMMA.884.F32.F32` & `HMMA.884.F16.F16` across all four `ROW`/`COL` layouts, `BAR.SYNC`, ITS `BSSY`/`BSYNC`/`WARPSYNC`, FP64 pipeline, non-FTZ FP16x2 subnormals, `IDP4A`, `ATOMG`, `SHFL`, 32-bank SMEM conflict counter) with dynamic scoreboard RAW/WAR/bar-6 checking and adversarial uninit/OOB/alignment/deadlock safety traps.
   - Verified end-to-end on CPU against all `3` `.sass` examples (`hello.sass`, `hmma_884_sm70.sass`, `nvlink_add1_sm70.sass`) and `5` real NASM-assembled production kernels (`k_mrope_3d_interleaved_sm70`, `k_rmsnorm_swiglu_heads_f16_q38`, `k_vit_bias_gelu_tanh_sm70`, `k_gemm_f16_64x64_sm70`, `k_dq_q4_k_f16`).
-- **Ampere `SM80`/`SM86`/`SM87` QMD v3.00, Zero-Stall PTIMER Profiling & Porting Guide (`toolchain/qmd_ampere.py`, `tests/test_qmd_ampere.py` [`18` tests], `docs/AMPERE_SM80_SM86_PORTING.md`):**
+- **Ampere `SM80`/`SM86`/`SM87` QMD v3.00, Zero-Stall PTIMER Profiling & Porting Guide (`toolchain/qmd_ampere.py`, `tests/test_qmd_ampere.py` [`19` tests], `docs/AMPERE_SM80_SM86_PORTING.md`):**
   - Bit-exact `NVC7C0_QMDV03_00` (`SM80`/`SM86`/`SM87`) and `NVC3C0_QMDV02_02` (`SM70`, cross-checked against `engine/driver/nvrm_consts.inc`) pack/unpack builders with zero-bit-overlap verification and 100-case randomized round-trip fuzzing.
   - Enforces the Ampere hardware top-2 GPR reservation (`reg_count >= max_gpr + 3`), implements `gv100_get_hw_smem_sizes` `(kb // 4) + 1` SMEM carveout encoding, dual `release0` (16B PTIMER) + `release1` (semaphore) profiling ring decoding, `warp_esr[15:0]` integer enum triage, and minimal NVK `0xC7C0` compute pushbuffer construction.
-- **Native Linux Worker Isolation & Circuit-Breaker Guard (`tools/sandbox_guard.py`, `tests/test_sandbox_guard.py`, `12` tests):**
+- **Native Linux Worker Isolation & Circuit-Breaker Guard (`tools/sandbox_guard.py`, `tests/test_sandbox_guard.py`, `13` tests):**
   - Generation-pinned `{pid, pidfd, boot_uuid, starttime}` worker ownership registry with hijack rejection, crash hot-swap, orphan SHM reclamation, PID-reuse immunity, and hard DoS caps.
   - Contention-tested (`72` threads) `CLOSED`/`OPEN`/`HALF_OPEN` circuit-breaker health pool and declarative `cap_policy.json` subprocess enforcer (`PR_SET_NO_NEW_PRIVS`, `RLIMIT_*`, environment allowlist scrubbing, SHA-256 binary pinning, and live Linux Landlock LSM path confinement).
 - **CI & Attribution Wiring (`Makefile`, `.github/workflows/ci.yml`, `NOTICE`, `THIRD_PARTY_LICENSES.md`):**
-  - Added `make emu-ci` (running all `50` new tests under `python3 -B -W error` in zero-CUDA GitHub Actions CI) and extended `make test` `PYTHONPATH` to `toolchain:tools` (`118` discovered tests).
+  - Added `make emu-ci` (running all `53` new tests under `python3 -B -W error` in zero-CUDA GitHub Actions CI) and extended `make test` `PYTHONPATH` to `toolchain:tools` (`121` discovered tests).
   - Documented clean-room architectural provenance (`MisaZhu/ewokos`, `NVIDIA/open-gpu-doc`, `OE4T/linux-nvgpu`) in `NOTICE` and `THIRD_PARTY_LICENSES.md` with zero vendored Apache-2.0 code.
 
 ## v0.7.1 — Project Diamond-Loop Adversarial Hardening (Vision Splice, Dynamic `loop_t`, Causal `LoopCD`, Live `K6` Riccati & Zero-Leakage Eval)

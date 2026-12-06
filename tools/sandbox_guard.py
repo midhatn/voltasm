@@ -789,7 +789,7 @@ class WorkerHealthPool:
                     # Probe raised a non-timeout error (e.g. BrokenPipeError): do NOT close circuit!
                     s.stalled = True
                     s.next_probe_at = now + s.cooldown_s
-            else:
+            elif ok:
                 s.consecutive_stalls = 0
 
     def execute(
@@ -902,7 +902,7 @@ class CapPolicy:
         if unknown:
             raise PolicyValidationError(f"unknown cap_policy keys: {sorted(unknown)}")
         ver = data.get("schema_version", CAP_POLICY_SCHEMA_VERSION)
-        if ver != CAP_POLICY_SCHEMA_VERSION:
+        if isinstance(ver, bool) or ver != CAP_POLICY_SCHEMA_VERSION:
             raise PolicyValidationError(f"unsupported schema_version={ver}")
         name = data.get("name")
         if not isinstance(name, str) or not name.strip():
@@ -1033,7 +1033,10 @@ class CapPolicy:
             if found is None:
                 raise CapabilityEnforcementError(f"executable not found: {raw_str!r}")
             candidate = Path(found)
-        resolved = candidate.resolve(strict=True)
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError as exc:
+            raise CapabilityEnforcementError(f"executable not found: {raw_str!r}") from exc
         if self.pinned_executable_sha256 is None:
             return resolved
         h = hashlib.sha256()
@@ -1173,7 +1176,27 @@ def run_sandboxed_subprocess(
                 pass
         stdout, stderr = proc.communicate()
         if handle is not None and handle.shm_paths:
-            handle.reclaim_shm()
+            reclaimed = handle.reclaim_shm()
+            if registry is not None:
+                with registry._lock:
+                    registry.reclaimed_shm_count += len(reclaimed)
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+        raise
     finally:
         if registry is not None and handle is not None:
             registry.unregister(handle.slot_name, generation=handle.generation)
