@@ -5,16 +5,16 @@ and three-layer static hazard auditor targeting NVIDIA Volta (`SM70` / `GV100`) 
 Ampere (`SM86`).
 
 - **Zero external packages:** pure Python 3 stdlib (`nasm` and GNU `binutils` only when auditing `.o` ELF images).
-- **Zero CUDA required for CI:** `toolchain/sass.py`, `toolchain/audit_sass_sm70.py --disasm builtin`, and `toolchain/check_raw_sm70.py --disasm builtin` verify all **`216` kernels / `160,432` instruction slots / `2,566,912` bytes** directly on CPU.
+- **Zero CUDA required for CI:** `toolchain/sass.py`, `toolchain/audit_sass_sm70.py --disasm builtin`, and `toolchain/check_raw_sm70.py --disasm builtin` verify all **`231` kernels / `168,960` instruction slots / `2,703,360` bytes** directly on CPU.
 - **Optional independent NVIDIA oracle:** pass `--nvdisasm /path/to/cuda-12.x/bin/nvdisasm` (or `--disasm nvdisasm`) to require byte-exact agreement against NVIDIA's CUDA `12.x` `nvdisasm -b SM70 -hex` (note: CUDA `13.x` dropped `SM70` support from `nvdisasm`).
 
 ## ISA Coverage (Pinned in [`PROVENANCE.json`](PROVENANCE.json))
 
 | Architecture | Forms | Notes |
 |---|---:|---|
-| **Volta `SM70`** | **167** | `91` shared + `76` SM70-only (`HMMA.884.F32.F32`, `HMMA.884.F16.F16`, `.SYS`/`.GPU`/`.EF`/`.CONSTANT`/`.STRONG` LSU, `MEMBAR.ALL.{SYS,GPU}`, `ERRBAR`, `CCTL.IVALL`, `WARPSYNC`, `BAR.SYNC.DEFER_BLOCKING`, `CS2R SRZ`/`SR_GLOBALTIMERLO`, `P2R`/`R2P`, `IADD3` carry/neg, `ATOMG.E.ADD.STRONG.GPU`, `SHFL.IDX`/`PRMT`, `F2I.TRUNC.NTZ`, FP64 `I2F.F64.U32`/`DMUL`/`FRND.F64`/`DADD`/`DFMA`/`F2F.F32.F64`) |
+| **Volta `SM70`** | **168** | `91` shared + `77` SM70-only (`HMMA.884.F32.F32`, `HMMA.884.F16.F16`, `.SYS`/`.GPU`/`.EF`/`.CONSTANT`/`.STRONG` LSU, `MEMBAR.ALL.{SYS,GPU}`, `ERRBAR`, `CCTL.IVALL`, `WARPSYNC`, `BAR.SYNC.DEFER_BLOCKING`, `CS2R SRZ`/`SR_GLOBALTIMERLO`, `P2R`/`R2P`, `IADD3` carry/neg, `ATOMG.E.ADD.STRONG.GPU`, `SHFL.IDX`/`PRMT`, `F2I.TRUNC.NTZ`, FP64 `I2F.F64.U32`/`DMUL`/`FRND.F64`/`DADD`/`DFMA`/`F2F.F32.F64`) |
 | Ampere `SM86` | 117 | `91` shared + `26` Ampere (`IMMA.16832`, `HMMA.16816`, `LDSM`, `I2FP`, `I2IP`, `F2FP`, `IMNMX`, `.64` global addressing) |
-| **Total unique forms** | **197** | Enforced by `tests/check_provenance.py` (`isa.py` SHA-256 pinned) |
+| **Total unique forms** | **198** | Enforced by `tests/check_provenance.py` (`isa.py` SHA-256 pinned) |
 
 ## Files
 
@@ -27,7 +27,9 @@ Ampere (`SM86`).
 | [`sass.py`](sass.py) | CLI entrypoint (`asm`, `dis`, `verify`, `--arch SM70|SM86`, `--nvdisasm`, `--json`) |
 | [`audit_sass_sm70.py`](audit_sass_sm70.py) | Volta `.rodata` linked-ELF completeness, opcode/stall legality, XU barrier reuse, `HADD2.F32 <8c`, `IADD3->FP32 <5c`, and `IMAD.WIDE->LDG/STG <4c` auditor (`--disasm {auto,nvdisasm,builtin}`) |
 | [`check_raw_sm70.py`](check_raw_sm70.py) | Volta full-CFG fixed-latency RAW auditor (`4c/6c/9c/12c` incl. FP64 `DMUL`/`DADD`/`DFMA`) and full-CFG fixpoint MIO `LDG`/`LDS`/`STG`/`STS` address & source WAR auditor (`--disasm {auto,nvdisasm,builtin}`) |
-| [`PROVENANCE.json`](PROVENANCE.json) | Machine-verified counts and SHA-256 hashes for `isa.py` and the 216-kernel `.rodata` image |
+| [`emu_sm70.py`](emu_sm70.py) | Zero-GPU 32-lane Volta `SM70` functional SASS warp emulator, independent decoder & ELF64 `.rodata` loader |
+| [`qmd_ampere.py`](qmd_ampere.py) | Bit-exact Ampere `NVC7C0_QMDV03_00` (`SM80`/`SM86`/`SM87`) & Volta `NVC3C0_QMDV02_02` builder, PTIMER ring, `warp_esr` enum & NVK pushbuffer helpers |
+| [`PROVENANCE.json`](PROVENANCE.json) | Machine-verified counts and SHA-256 hashes for `isa.py` and the 231-kernel `.rodata` image |
 
 ## CLI Usage
 
