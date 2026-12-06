@@ -35,6 +35,10 @@ extern g_vis_rope_delta, g_vis_last_ns, g_vis_last_hits, g_vis_last_patches, g_v
 extern q38_vision_prepare_images, q38_vision_encode_all, q38_vision_setup_mrope
 extern g_batch_max, g_bench_batch, g_hgca_enabled, g_hgca_threads, g_bench_hgca
 extern g_tp_asym_mode, q38_run_bench_batch, q38_run_bench_hgca
+extern g_loop_path, g_loop_t, g_loop_cd_mode, g_loop_omega
+extern g_loop_echolock, g_loop_riccati, g_loop_chase, g_bench_loop
+extern g_loop_active, q38_loop_reset_seq, q38_loop_on_token
+extern q38_loop_print_stats, q38_run_bench_loop
 %ifdef PROFILE_QMD
 extern q38_print_profile
 %endif
@@ -49,7 +53,7 @@ extern q38_dump_gdn_state
 %endif
 
 section .rodata
-m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--serve [host:port]] [--prefix-cache [MiB]] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--kv-q8|--kv-fp16] [--max-seq N] [--rope-fp64] [--embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-hgca]", 10, 0
+m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--serve [host:port]] [--prefix-cache [MiB]] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--kv-q8|--kv-fp16] [--max-seq N] [--rope-fp64] [--embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-hgca]", 10, 0
 m_fl_help:  db "--help", 0
 m_fl_h:     db "-h", 0
 m_def_p:    db "The capital of France is", 0
@@ -99,6 +103,18 @@ m_fl_hgca:  db "--hgca", 0
 m_fl_hthr:  db "--hgca-threads", 0
 m_fl_bhgc:  db "--bench-hgca", 0
 m_fl_tpa:   db "--tp-asym", 0
+m_fl_ladp:  db "--loop-adapter", 0
+m_fl_lt:    db "--loop-t", 0
+m_fl_lpas:  db "--loop-passes", 0
+m_fl_lcd:   db "--loop-cd", 0
+m_fl_lomg:  db "--loop-omega", 0
+m_fl_lech:  db "--loop-echolock", 0
+m_fl_lric:  db "--loop-riccati", 0
+m_fl_lchs:  db "--loop-chase", 0
+m_fl_blp:   db "--bench-loop", 0
+m_val_on:   db "on", 0
+m_val_hid:  db "hidden", 0
+m_val_log:  db "logits", 0
 m_def_srv:  db "127.0.0.1:8080", 0
 m_err_mmov: db "[ERR] Multimodal prompt exceeds --max-seq limit or failed to encode", 10, 0
 m_vis_x:    db "X", 0
@@ -889,6 +905,173 @@ _start:
     mov     dword [rel g_tp_asym_mode], 0
     jmp     .arg_next
 .chk_extra_fl:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_ladp]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_lt
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rax, [r13 + rbx*8]
+    mov     [rel g_loop_path], rax
+    jmp     .arg_next
+.chk_lt:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_lt]
+    call    str_eq
+    test    rax, rax
+    jnz     .do_lt
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_lpas]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_lcd
+.do_lt:
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_u64
+    cmp     rax, 1
+    jb      .usage
+    cmp     rax, 4
+    ja      .usage
+    mov     [rel g_loop_t], eax
+    jmp     .arg_next
+.chk_lcd:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_lcd]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_lomg
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    push    rdi
+    lea     rsi, [rel m_val_off]
+    call    str_eq
+    pop     rdi
+    test    rax, rax
+    jz      .lcd_hid
+    mov     dword [rel g_loop_cd_mode], 0
+    jmp     .arg_next
+.lcd_hid:
+    push    rdi
+    lea     rsi, [rel m_val_hid]
+    call    str_eq
+    pop     rdi
+    test    rax, rax
+    jz      .lcd_log
+    mov     dword [rel g_loop_cd_mode], 1
+    jmp     .arg_next
+.lcd_log:
+    lea     rsi, [rel m_val_log]
+    call    str_eq
+    test    rax, rax
+    jz      .usage
+    mov     dword [rel g_loop_cd_mode], 2
+    jmp     .arg_next
+.chk_lomg:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_lomg]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_lech
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_f32_arg
+    test    edx, edx
+    jz      .usage
+    movss   [rel g_loop_omega], xmm0
+    jmp     .arg_next
+.chk_lech:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_lech]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_lric
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    push    rdi
+    lea     rsi, [rel m_val_on]
+    call    str_eq
+    pop     rdi
+    test    rax, rax
+    jz      .lech_off
+    mov     dword [rel g_loop_echolock], 1
+    jmp     .arg_next
+.lech_off:
+    lea     rsi, [rel m_val_off]
+    call    str_eq
+    test    rax, rax
+    jz      .usage
+    mov     dword [rel g_loop_echolock], 0
+    jmp     .arg_next
+.chk_lric:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_lric]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_lchs
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    push    rdi
+    lea     rsi, [rel m_val_on]
+    call    str_eq
+    pop     rdi
+    test    rax, rax
+    jz      .lric_off
+    mov     dword [rel g_loop_riccati], 1
+    jmp     .arg_next
+.lric_off:
+    lea     rsi, [rel m_val_off]
+    call    str_eq
+    test    rax, rax
+    jz      .usage
+    mov     dword [rel g_loop_riccati], 0
+    jmp     .arg_next
+.chk_lchs:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_lchs]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_blp
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    push    rdi
+    lea     rsi, [rel m_val_on]
+    call    str_eq
+    pop     rdi
+    test    rax, rax
+    jz      .lchs_off
+    mov     dword [rel g_loop_chase], 1
+    jmp     .arg_next
+.lchs_off:
+    lea     rsi, [rel m_val_off]
+    call    str_eq
+    test    rax, rax
+    jz      .usage
+    mov     dword [rel g_loop_chase], 0
+    jmp     .arg_next
+.chk_blp:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_blp]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_extra_fl2
+    mov     dword [rel g_bench_loop], 1
+    jmp     .arg_next
+.chk_extra_fl2:
 %ifdef DUMP_DF2_TAPS
     mov     rdi, r14
     lea     rsi, [rel m_fl_dump]
@@ -1036,8 +1219,19 @@ _start:
     call    sys_exit_group
 .chk_bench_hgca_mode:
     cmp     dword [rel g_bench_hgca], 0
-    je      .no_pr4_modes
+    je      .chk_bench_loop_mode
     call    q38_run_bench_hgca
+    push    rax
+    call    q38_pr4_shutdown
+    pop     rax
+    test    eax, eax
+    js      .die
+    xor     edi, edi
+    call    sys_exit_group
+.chk_bench_loop_mode:
+    cmp     dword [rel g_bench_loop], 0
+    je      .no_pr4_modes
+    call    q38_run_bench_loop
     push    rax
     call    q38_pr4_shutdown
     pop     rax
@@ -1196,6 +1390,9 @@ _start:
 .rep_vis_ok:
     mov     r12, rax
 .rep_no_rst:
+    lea     rdi, [rel prompt_buf]
+    mov     esi, r12d
+    call    q38_loop_reset_seq
     cmp     dword [rel g_vis_n_images], 0
     je      .rep_no_vis
     call    q38_vision_encode_all
@@ -1389,6 +1586,8 @@ _start:
     je      .gen_lp_end
 
     mov     edi, r14d
+    call    q38_loop_on_token
+    mov     edi, r14d
     call    q38_sam_step_anchor
     mov     edi, ebx
     mov     esi, r14d
@@ -1447,6 +1646,8 @@ _start:
     push    r9
     push    r10
     mov     edi, r14d
+    call    q38_loop_on_token
+    mov     edi, r14d
     cmp     qword [rel cfg_has_tok], 0
     je      .skip_tws_2
     call    tok_write_stdout
@@ -1462,6 +1663,15 @@ _start:
     lea     rax, [rel g_ctx]
     cmp     r14, [rax + CTX_EOS_1]
     je      .df2_acc_done
+    cmp     dword [rel g_loop_active], 0
+    je      .df2_no_thk_brk
+    cmp     dword [rel g_loop_cd_mode], 0
+    je      .df2_no_thk_brk
+    cmp     r14d, [rel gg_tok_think_open]
+    je      .df2_acc_done
+    cmp     r14d, [rel gg_tok_think_close]
+    je      .df2_acc_done
+.df2_no_thk_brk:
     lea     rax, [rcx + 1]
     cmp     rax, r9
     jge     .df2_acc_done
@@ -1546,6 +1756,8 @@ _start:
     mov     eax, [rel g_max_seq]
     cmp     rbx, rax
     jge     .gen_lp_end
+    mov     edi, r14d
+    call    q38_loop_on_token
     ; Forward next 1 token at pos = rbx
     mov     [rel one_tok], r14d
     lea     rdi, [rel one_tok]
@@ -1731,6 +1943,8 @@ _start:
     lea     r12, [rax + 1]
     jmp     .turn_entry
 .turn_all_done:
+    call    q38_loop_print_stats
+    call    q38_pr4_shutdown
 %ifdef DUMP_GDN_STATE
     mov     rdi, [rel cfg_dst_path]
     test    rdi, rdi
@@ -2340,6 +2554,70 @@ vis_encode_plain_seg:
     pop     rbp
     pop     rbx
     ret
+
+; parse_f32_arg(rdi = cstr) -> xmm0 = f32, edx = 1 if valid else 0
+parse_f32_arg:
+    push    rbx
+    xorpd   xmm0, xmm0
+    xor     ebx, ebx
+    xor     edx, edx
+    movzx   eax, byte [rdi]
+    cmp     al, '-'
+    jne     .pf_int
+    mov     ebx, 1
+    inc     rdi
+.pf_int:
+    movzx   eax, byte [rdi]
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      .pf_dot
+    inc     edx
+    mulsd   xmm0, [rel pf_d_10]
+    cvtsi2sd xmm1, eax
+    addsd   xmm0, xmm1
+    inc     rdi
+    jmp     .pf_int
+.pf_dot:
+    cmp     byte [rdi], '.'
+    jne     .pf_fin
+    inc     rdi
+    movsd   xmm2, [rel pf_d_01]
+.pf_frac:
+    movzx   eax, byte [rdi]
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      .pf_fin
+    inc     edx
+    cvtsi2sd xmm1, eax
+    mulsd   xmm1, xmm2
+    addsd   xmm0, xmm1
+    mulsd   xmm2, [rel pf_d_01]
+    inc     rdi
+    jmp     .pf_frac
+.pf_fin:
+    cmp     byte [rdi], 0
+    jne     .pf_bad
+    test    edx, edx
+    jz      .pf_bad
+    test    ebx, ebx
+    jz      .pf_ok
+    xorpd   xmm1, xmm1
+    subsd   xmm1, xmm0
+    movsd   xmm0, xmm1
+.pf_ok:
+    cvtsd2ss xmm0, xmm0
+    mov     edx, 1
+    pop     rbx
+    ret
+.pf_bad:
+    xor     edx, edx
+    pop     rbx
+    ret
+section .rodata
+align 8
+pf_d_10:    dq 10.0
+pf_d_01:    dq 0.1
+section .text
 
 %include "hf_tokenizer.inc"
 %include "http_openai.inc"

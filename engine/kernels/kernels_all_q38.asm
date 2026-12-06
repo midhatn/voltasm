@@ -54,6 +54,7 @@ sass_kernels_start:
 %include "kernels_top7_sm70.asm"
 %include "kernels_vision_sm70.asm"
 %include "kernels_q26_bn16_bn32_sm70.asm"
+%include "kernels_q28_loop_adapter_sm70.asm"
 
 S_PAD_256
 sass_kernels_end:

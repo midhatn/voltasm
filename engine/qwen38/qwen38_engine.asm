@@ -805,14 +805,15 @@ emit_qmd:
     mov     r15d, r8d                           ; block_x
     mov     ebp, r9d                            ; regs
 
-    ; Allocate QMD slot
+    ; Allocate QMD slot (g_building_b8 >= 6 uses isolated g_loop_qmd_va!)
+    mov     ecx, [rel g_building_b8]
+    cmp     ecx, 6
+    jae     .eq_loop_alloc
     mov     eax, [r12 + G_NQMD]
     mov     ebx, eax
     inc     dword [r12 + G_NQMD]
     shl     rbx, 10                             ; * 0x400
     add     rbx, [r12 + G_QMD_VA]               ; rbx = qmd_ptr
-
-    mov     ecx, [rel g_building_b8]
     cmp     eax, [r12 + G_CUR_GSTART]
     je      .eq_is_first
     push    rcx
@@ -823,6 +824,56 @@ emit_qmd:
     or      dword [rcx + QMD_DEP0_CTRL_OFF], QMD_DW4_DEP_LINK
     pop     rcx
     jmp     .eq_upd_last
+.eq_loop_alloc:
+    lea     rax, [rel g_dev]
+    cmp     r12, rax
+    sete    al
+    xor     al, 1
+    movzx   r10d, al                            ; r10 = rank (0 or 1)
+    mov     eax, [g_loop_nqmd + r10*4]
+    mov     ebx, eax
+    inc     dword [g_loop_nqmd + r10*4]
+    shl     rbx, 10
+    add     rbx, [g_loop_qmd_va + r10*8]
+    cmp     eax, [g_loop_cur_gstart + r10*4]
+    je      .eq_lp_first
+    push    rcx
+    lea     rcx, [rbx - QSLOT_STRIDE]
+    mov     rax, rbx
+    shr     rax, 8
+    mov     [rcx + QMD_DEP0_PTR_OFF], eax
+    or      dword [rcx + QMD_DEP0_CTRL_OFF], QMD_DW4_DEP_LINK
+    pop     rcx
+    jmp     .eq_lp_last
+.eq_lp_first:
+    cmp     ecx, 6
+    je      .eq_f6
+    cmp     ecx, 7
+    je      .eq_f7
+    cmp     ecx, 8
+    je      .eq_f8
+    mov     [g_loop_bench_first + r10*8], rbx
+    jmp     .eq_lp_last
+.eq_f6: mov [g_loop_main_first + r10*8], rbx
+    jmp .eq_lp_last
+.eq_f7: mov [g_loop_spec_first + r10*8], rbx
+    jmp .eq_lp_last
+.eq_f8: mov [g_loop_commit_first + r10*8], rbx
+.eq_lp_last:
+    cmp     ecx, 6
+    je      .eq_l6
+    cmp     ecx, 7
+    je      .eq_l7
+    cmp     ecx, 8
+    je      .eq_l8
+    mov     [g_loop_bench_last + r10*8], rbx
+    jmp     .eq_chained
+.eq_l6: mov [g_loop_main_last + r10*8], rbx
+    jmp .eq_chained
+.eq_l7: mov [g_loop_spec_last + r10*8], rbx
+    jmp .eq_chained
+.eq_l8: mov [g_loop_commit_last + r10*8], rbx
+    jmp .eq_chained
 .eq_is_first:
     cmp     ecx, 0
     je      .eq_f0
@@ -936,6 +987,10 @@ add_patch:
     mov     [rdx + 8], esi
     ret
 .ap_b8:
+    cmp     dword [rel g_building_b8], 6
+    je      .ap_lp_main
+    cmp     dword [rel g_building_b8], 7
+    je      .ap_lp_spec
     cmp     dword [rel g_building_b8], 2
     je      .ap_spec
     mov     eax, [r12 + G_B8_NPATCH]
@@ -957,6 +1012,30 @@ add_patch:
     add     rcx, rax
     shl     rcx, 4
     lea     rdx, [rel g_spec_patch_arr]
+    add     rdx, rcx
+    mov     [rdx], rdi
+    mov     [rdx + 8], esi
+    ret
+.ap_lp_main:
+    mov     eax, [g_loop_main_npatch + r13*4]
+    inc     dword [g_loop_main_npatch + r13*4]
+    mov     rcx, r13
+    shl     rcx, 11
+    add     rcx, rax
+    shl     rcx, 4
+    lea     rdx, [rel g_loop_main_patch_arr]
+    add     rdx, rcx
+    mov     [rdx], rdi
+    mov     [rdx + 8], esi
+    ret
+.ap_lp_spec:
+    mov     eax, [g_loop_spec_npatch + r13*4]
+    inc     dword [g_loop_spec_npatch + r13*4]
+    mov     rcx, r13
+    shl     rcx, 11
+    add     rcx, rax
+    shl     rcx, 4
+    lea     rdx, [rel g_loop_spec_patch_arr]
     add     rdx, rcx
     mov     [rdx], rdi
     mov     [rdx + 8], esi
@@ -2727,6 +2806,7 @@ q38_engine_reset:
     mov     qword [rel g_df2_draft_ns], 0
     mov     qword [rel g_df2_verify_ns], 0
     call    q38_vision_restore_rope1d
+    call    q38_loop_reset
 
     pop     r13
     pop     r12
@@ -6658,6 +6738,9 @@ q38_engine_init:
     call    q38_vision_init
     test    rax, rax
     js      .init_fail
+    call    q38_loop_init
+    test    rax, rax
+    js      .init_fail
     call    q38_pr4_init
     test    rax, rax
     js      .init_fail
@@ -6725,6 +6808,49 @@ q38_forward_batch:
     mov     r14, rdi                            ; tok_ids_ptr
     mov     r15d, esi                           ; B
     mov     ebp, edx                            ; start_pos
+
+    ; Project Diamond-Loop: when adapter active & effective T >= 2, route via looped B<=8 graph!
+    cmp     dword [rel g_loop_active], 0
+    je      .fb_no_loop
+    call    q38_loop_effective_t
+    cmp     eax, 2
+    jl      .fb_no_loop
+    cmp     r15d, 8
+    jg      .fb_loop_chunk
+    mov     rdi, r14
+    mov     esi, r15d
+    mov     edx, ebp
+    call    q38_loop_forward_batch
+    jmp     .fb_ret
+.fb_loop_chunk:
+    xor     ebx, ebx
+    xor     r12d, r12d
+.fb_lp_chk:
+    mov     eax, r15d
+    sub     eax, ebx
+    jle     .fb_lp_dn
+    cmp     eax, 8
+    jle     .fb_lp_ok
+    mov     eax, 8
+.fb_lp_ok:
+    push    rax
+    lea     rdi, [r14 + rbx*4]
+    mov     esi, eax
+    lea     edx, [ebp + ebx]
+    call    q38_loop_forward_batch
+    mov     r12d, eax
+    pop     rcx
+    test    r12d, r12d
+    js      .fb_lp_err
+    add     ebx, ecx
+    jmp     .fb_lp_chk
+.fb_lp_dn:
+    mov     eax, r12d
+    jmp     .fb_ret
+.fb_lp_err:
+    mov     eax, -1
+    jmp     .fb_ret
+.fb_no_loop:
     ; Under --kv-q8 with B > 8: route through B<=8 Q8_0_64 KV graph whenever pos > g_kv_fp16_valid_end
     ; (e.g. --turn2 after B<=8 decode!) OR pos+B > MAX_SEQ (4096), so FP16 prefill NEVER reads stale G_KV_VA!
     cmp     dword [rel g_kv_q8], 0
@@ -7854,4 +7980,6 @@ q38_dump_gdn_state:
 %include "prefix_cache_x86.inc"
 %include "hgca_avx2.inc"
 %include "parallel_batch_runtime.inc"
+%include "loop_runtime.inc"
+%include "loop_engine.inc"
 %include "pr4_scale_runtime.inc"

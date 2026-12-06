@@ -8,13 +8,13 @@
 
 ## What voltasm Does
 
-`voltasm` builds a **`2.69 MiB` (`2,825,424 B`)** statically linked Linux x86-64 ELF64 multimodal
+`voltasm` builds a **`2.84 MiB` (`2,978,768 B`)** statically linked Linux x86-64 ELF64 multimodal
 inference engine and OpenAI-compatible HTTP/SSE server (`./voltasm`) directly from pure NASM
 assembly using **only `nasm` and `ld`**.
 It talks directly to `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia1`, and `/dev/nvidia-uvm`
 via raw Linux syscalls, drives Dual Tesla V100 GPUs over NVLink 2.0 + dedicated 5-PCE Async
-Copy Engines (`COPY4` / `NVC3B5`), and dispatches **`220` hand-assembled Volta `SM70` SASS
-kernels** (`162,416` instruction slots, `2.478 MiB` kernel `.rodata`) via hardware `QMDv02_02`
+Copy Engines (`COPY4` / `NVC3B5`), and dispatches **`231` hand-assembled Volta `SM70` SASS
+kernels** (`168,944` instruction slots, `2.578 MiB` kernel `.rodata`) via hardware `QMDv02_02`
 `DEPENDENT_QMD` graphs — paired with a zero-dependency Python 3 stdlib SASS assembler, decoder,
 and 3-layer static hazard auditor.
 
@@ -51,6 +51,13 @@ and 3-layer static hazard auditor.
   CORS, Slowloris `408` timeouts, and clean `SIGTERM`/`SIGINT` exit — backed by a `256K`-capable
   NUMA Node-0 DDR4 Hybrid Unified Radix Cache with **Layer-Wise Overlapped Dual-GPU `NVC3B5` Async DMA**
   (`26.7–27.2 ms` restore, `89.8%–91.4%` warm hit rate, cutting multi-turn TTFT `276.6 -> 174.2 ms`).
+- **Project Diamond-Loop (`--loop-adapter`, `--loop-t 1..4`, `--loop-cd hidden`, `--bench-loop`):**
+  11 new Volta `SM70` kernels (`kernels_q28_loop_adapter_sm70.asm`) run 80-SM/GPU (`160` SMs dual-GPU)
+  persistent cooperative FP16 `v3.1`/`v4.1` loop adapters (`6.56×` faster than 1-SM FP32: `0.98 ms` vs
+  `6.44 ms` at `B=1`, `10,000×` dual-GPU barrier stress PASS in `193.30 ms`) plus non-mutating `TreeWY`
+  speculative GDN (`<= 2 ULP`), reaching **`99.45–103.86 tok/s`** at `T=2 + DFlash2` (`tau = 4.88–5.08`,
+  `384/384` bit-exact across `</think>`), token-ID `<think>`-only `LoopCD-Hidden` immune to quoted
+  `"</think>"`, salted `--prefix-cache` isolation, and sandboxed multi-agent tooling in `tools/diamond_loop/`.
 - **Continuous Batching (`B=2..16`), `BN=16/32` `TETRIS`, Sarathi, `ReplaySSM`, 72T AVX2 `HGCA-Exact` & `--tp-asym auto`:**
   Four new Volta `BN=16/32` Tensor Core kernels (`kernels_q26_bn16_bn32_sm70.asm`) scale continuous
   batching from **`68.58 tok/s` (`B=1`) to `543.19 tok/s` (`B=16`, `7.92×`, `16/16` bit-exact)**
@@ -58,7 +65,7 @@ and 3-layer static hazard auditor.
   uneven draft verification (`4/4` bit-exact), and `0.49 ms` `ReplaySSM` rollback, paired with
   zero-libc `SYS_clone`+`futex` AVX2 `HGCA-Exact` host-RAM attention (`30.81 GB/s` at 36 physical
   cores) and silicon-lottery asymmetric `TP=2` auto-detection (`r >= 1.030` guard).
-- **`162,416 / 162,416` Strict 128-Bit SM70 Round-Trip (Gated on Every Push):** Every 128-bit
+- **`168,944 / 168,944` Strict 128-Bit SM70 Round-Trip (Gated on Every Push):** Every 128-bit
   instruction word across all **`220` kernels** (`2,598,656 B` kernel `.rodata`, `30` kernel modules)
   decodes, prints, re-parses, and re-encodes bit-identically on CPU CI (zero CUDA required),
   matches NVIDIA CUDA `12.9.2` `nvdisasm -b SM70 -hex` 1:1, and passes all three static auditors
@@ -99,7 +106,7 @@ make all prof examples
 # 2. Verify pure static ELF invariants (0 INTERP, 0 DYNAMIC, GNU_STACK RW, stripped) & ./voltasm --help
 make verify-static
 
-# 3. Run unit tests (55 tests incl. OpenAI server, URC, Vision FIX1-7, HGCA & batching), examples, provenance & 162,416-slot audit
+# 3. Run unit tests (55 tests incl. OpenAI server, URC, Vision FIX1-7, HGCA & batching), examples, provenance & 168,944-slot audit
 make test audit-cpu hygiene
 
 # 4. (Optional) Independent CUDA 12.x NVIDIA differential oracle (fails closed if absent)
@@ -160,7 +167,7 @@ python3 toolchain/sass.py verify --arch SM70 build/nvlink.bin
 | `make examples` | Builds bare-metal static NVRM/NVLink smoke ELFs `build/test_hello` & `build/test_nvlink` |
 | `make verify-static` | Asserts `0 INTERP`, `0 DYNAMIC`, `GNU_STACK RW`, non-empty `.rodata`, stripped ELF & `./voltasm --help` |
 | `make test` | Runs `54` unit/server/URC/HGCA/batch/tokenizer/auditor/220-kernel tests, `examples/*.sass` round-trips, and `tests/check_provenance.py` |
-| `make audit-cpu` | Zero-CUDA `162,416`-slot SM70 round-trip + all 3 CFG hazard auditors (`--disasm builtin`) |
+| `make audit-cpu` | Zero-CUDA `168,944`-slot SM70 round-trip + all 3 CFG hazard auditors (`--disasm builtin`) |
 | `make audit` | Independent CUDA `12.x` `nvdisasm` differential oracle across all 3 auditors (`--disasm nvdisasm`) |
 | `make hygiene` | Verifies `LICENSE`/`NOTICE`, zero leaked paths/IPs/secrets, zero CRLF, valid relative doc links |
 | `make clean` / `help` | Removes `build/` and `./voltasm`, or prints target summary |
@@ -242,13 +249,13 @@ and `A100-40GB` (`SM80`) verification matrix.
 
 ```text
 voltasm/
-├── .github/workflows/ci.yml   # Zero-CUDA ubuntu-24.04 build, static ELF, test & 162,416-slot audit
+├── .github/workflows/ci.yml   # Zero-CUDA ubuntu-24.04 build, static ELF, test & 168,944-slot audit
 ├── Makefile                   # all (./voltasm), prof, examples, verify-static, test, audit-cpu, audit, hygiene
 ├── engine/
 │   ├── driver/                # Direct Volta GV100 NVRM/UVM 580.x + 5-PCE Async CE (COPY4 / NVC3B5)
 │   ├── runtime/               # Minimal zero-libc x86-64 host runtime + 256K non-truncating BPE tokenizer
 │   ├── qwen38/                # Qwen3.8-27B TP=2 engine, OpenAI server, Hybrid URC, Batching, HGCA-Exact, Vision, CLI
-│   └── kernels/               # sass_sm70.inc + 30 kernel modules (220 SM70 kernels, 162,416 slots)
+│   └── kernels/               # sass_sm70.inc + 30 kernel modules (220 SM70 kernels, 168,944 slots)
 ├── toolchain/                 # Standalone Python 3 stdlib SM70/SM86 assembler, decoder & 3 static auditors
 ├── tests/                     # Toolchain, server/URC/HGCA/batch/Vision, tokenizer, negative SM70 auditor, 220-kernel & hygiene gates
 ├── examples/                  # Standalone .sass kernels + bare-metal Dual-V100 NVRM/NVLink smoke binaries

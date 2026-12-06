@@ -43,8 +43,8 @@
 ; Prefix cache dual-port ping-pong staging: 2 x 3 MiB = 6 MiB/rank
 ;   Half 0: +0x000000 (3 MiB: holds 2.81 MiB conv OR 1.5 MiB SSM layer OR 2 MiB FP16/1.06 MiB Q8 KV block!)
 ;   Half 1: +0x300000 (3 MiB: second ping-pong half for true CPU<->PCIe overlap!)
-%define PFX_STAGE_HALF_BYTES    0x300000
-%define PFX_STAGE_TOTAL_BYTES   0x600000
+%define PFX_STAGE_HALF_BYTES    0x400000
+%define PFX_STAGE_TOTAL_BYTES   0x800000
 
 ; Per-slot free tail inside each 80 MiB ST_TOTAL_BYTES slab (0x4DD0000..0x4FFFFFF = 2.18 MiB FREE!)
 %define ST_SLOT_SYNC_OFF        0x4E00000   ; 4 x 16 KiB = 64 KiB private per-slot/per-subchunk GDN sync_va
@@ -292,6 +292,7 @@ q38_pr4_init:
 
 q38_pr4_shutdown:
     push    rbx
+    call    q38_loop_shutdown
     cmp     dword [rel g_hgca_pool_inited], 0
     je      .pr4s_no_hgca
     call    q38_hgca_destroy_pool
@@ -396,7 +397,7 @@ pr4_pfx_ce_submit_kv_blk:
     ; --- Q8_0_64 KV: 16 layers x 4 sub-tensors (K_q8 32K, K_sc 2K, V_q8 32K, V_sc 2K) ---
 .pkb_q8_lp:
     cmp     r15d, 16
-    jae     .pkb_emit_rel
+    jae     .pkb_q8_extra
     mov     r8, r15
     imul    r8, [rel g_kv_q8_layer_bytes]
     add     r8, [r13 + G_KV_Q8_VA]          ; layer base (K_q8[0])
@@ -473,10 +474,93 @@ pr4_pfx_ce_submit_kv_blk:
     inc     r15d
     jmp     .pkb_q8_lp
 
+.pkb_q8_extra:
+    cmp     dword [rel g_loop_active], 0
+    je      .pkb_emit_rel
+    call    q38_loop_effective_t
+    cmp     eax, 2
+    jl      .pkb_emit_rel
+    dec     eax
+    shl     eax, 2
+    mov     [rsp + 28], eax
+    xor     r15d, r15d
+.pkb_q8e_lp:
+    cmp     r15d, [rsp + 28]
+    jae     .pkb_emit_rel
+    mov     eax, [rsp + 0]
+    lea     r8, [rel g_loop_kv_q8_va]
+    mov     r8, [r8 + rax*8]
+    mov     rax, r15
+    imul    rax, [rel g_kv_q8_layer_bytes]
+    add     r8, rax
+    mov     eax, [rel g_max_seq]
+    mov     r9, rax
+    shl     r9, 9
+    mov     r10, rax
+    shl     r10, 5
+    mov     r11d, [rsp + 16]
+    mov     rax, r11
+    shl     rax, 15
+    lea     rdx, [r8 + rax]
+    mov     rsi, r14
+    cmp     dword [rsp + 24], 0
+    jne     .pkb_q8e_1
+    xchg    rsi, rdx
+.pkb_q8e_1:
+    mov     rdi, rbp
+    mov     ecx, 32768
+    call    ace_pb_emit_dma_1d_bare
+    mov     rbp, rax
+    add     r14, 32768
+    add     r8, r9
+    mov     rax, r11
+    shl     rax, 11
+    lea     rdx, [r8 + rax]
+    mov     rsi, r14
+    cmp     dword [rsp + 24], 0
+    jne     .pkb_q8e_2
+    xchg    rsi, rdx
+.pkb_q8e_2:
+    mov     rdi, rbp
+    mov     ecx, 2048
+    call    ace_pb_emit_dma_1d_bare
+    mov     rbp, rax
+    add     r14, 2048
+    add     r8, r10
+    mov     rax, r11
+    shl     rax, 15
+    lea     rdx, [r8 + rax]
+    mov     rsi, r14
+    cmp     dword [rsp + 24], 0
+    jne     .pkb_q8e_3
+    xchg    rsi, rdx
+.pkb_q8e_3:
+    mov     rdi, rbp
+    mov     ecx, 32768
+    call    ace_pb_emit_dma_1d_bare
+    mov     rbp, rax
+    add     r14, 32768
+    add     r8, r9
+    mov     rax, r11
+    shl     rax, 11
+    lea     rdx, [r8 + rax]
+    mov     rsi, r14
+    cmp     dword [rsp + 24], 0
+    jne     .pkb_q8e_4
+    xchg    rsi, rdx
+.pkb_q8e_4:
+    mov     rdi, rbp
+    mov     ecx, 2048
+    call    ace_pb_emit_dma_1d_bare
+    mov     rbp, rax
+    add     r14, 2048
+    inc     r15d
+    jmp     .pkb_q8e_lp
+
     ; --- FP16 KV: 16 layers x 2 sub-tensors (K 64 KiB + V 64 KiB = 128 KiB/layer) ---
 .pkb_fp16_lp:
     cmp     r15d, 16
-    jae     .pkb_emit_rel
+    jae     .pkb_fp16_extra
     mov     r8, r15
     imul    r8, KV_LAYER_BYTES
     add     r8, [r13 + G_KV_VA]             ; K layer base
@@ -511,6 +595,59 @@ pr4_pfx_ce_submit_kv_blk:
 
     inc     r15d
     jmp     .pkb_fp16_lp
+
+.pkb_fp16_extra:
+    cmp     dword [rel g_loop_active], 0
+    je      .pkb_emit_rel
+    call    q38_loop_effective_t
+    cmp     eax, 2
+    jl      .pkb_emit_rel
+    dec     eax
+    shl     eax, 2
+    mov     [rsp + 28], eax
+    xor     r15d, r15d
+.pkb_f16e_lp:
+    cmp     r15d, [rsp + 28]
+    jae     .pkb_emit_rel
+    mov     eax, r15d
+    shr     eax, 2
+    mov     ecx, r15d
+    and     ecx, 3
+    imul    rax, LOOP_KV_PASS_STRIDE
+    mov     edx, [rsp + 0]
+    lea     r8, [rel g_loop_kv_va]
+    add     rax, [r8 + rdx*8]
+    imul    rcx, KV_LAYER_BYTES
+    lea     r8, [rax + rcx]
+    mov     eax, [rsp + 16]
+    shl     rax, 16
+    lea     rdx, [r8 + rax]
+    mov     rsi, r14
+    cmp     dword [rsp + 24], 0
+    jne     .pkb_f16e_k
+    xchg    rsi, rdx
+.pkb_f16e_k:
+    mov     rdi, rbp
+    mov     ecx, 65536
+    call    ace_pb_emit_dma_1d_bare
+    mov     rbp, rax
+    add     r14, 65536
+    mov     eax, [rsp + 16]
+    shl     rax, 16
+    lea     rdx, [r8 + LOOP_KV_V_OFF]
+    add     rdx, rax
+    mov     rsi, r14
+    cmp     dword [rsp + 24], 0
+    jne     .pkb_f16e_v
+    xchg    rsi, rdx
+.pkb_f16e_v:
+    mov     rdi, rbp
+    mov     ecx, 65536
+    call    ace_pb_emit_dma_1d_bare
+    mov     rbp, rax
+    add     r14, 65536
+    inc     r15d
+    jmp     .pkb_f16e_lp
 
 .pkb_emit_rel:
     mov     ecx, [rsp + 0]                  ; rank
@@ -561,12 +698,26 @@ q38_pfx_init_engine:
     mov     eax, [rel g_pfx_budget_mib]
     shl     rax, 20
     mov     [rsp + PFX_CFG_RAM_BUDGET], rax
-    mov     qword [rsp + PFX_CFG_GDN_BYTES], 0x4B00000 ; 75.00 MiB/rank (conv 3M + ssm 72M)
-    mov     eax, 1114112                    ; Q8_0_64: 16L * 64tok * 1088B
+    mov     rax, 0x4B00000
+    mov     ecx, 16
+    cmp     dword [rel g_loop_active], 0
+    je      .pie_sz_ok
+    mov     edx, [rel g_loop_eff_t]
+    cmp     edx, 2
+    jl      .pie_sz_ok
+    dec     edx
+    imul    r8, rdx, (12 * ST_CONV_LAYER + 12 * ST_SSM_LAYER)
+    add     rax, r8
+    shl     edx, 2
+    add     ecx, edx
+.pie_sz_ok:
+    mov     [rsp + PFX_CFG_GDN_BYTES], rax
+    mov     eax, 69632
     cmp     dword [rel g_kv_q8], 0
     jne     .pie_kv_ok
-    mov     eax, 2097152                    ; FP16: 16L * 64tok * 2048B
+    mov     eax, 131072
 .pie_kv_ok:
+    imul    eax, ecx
     mov     [rsp + PFX_CFG_KV_BLK_BYTES], eax
     mov     dword [rsp + PFX_CFG_BLK_TOKS], 64
     mov     dword [rsp + PFX_CFG_MAX_BLKS_SLOT], 4096
@@ -703,11 +854,13 @@ q38_pfx_lookup_and_restore:
     cmp     esi, 2
     jb      .plr_miss
 
-    ; Set active namespace salt (e.g., vision SHA-256 hash or 0 for text)
+    ; Set active namespace salt (vision hash + Project Diamond-Loop T/adapter/LoopCD salt!)
     push    rdi
     push    rsi
+    mov     rdi, rdx
+    call    q38_loop_mix_ns_salt
+    mov     rsi, rax
     lea     rdi, [rel g_pfx_ctx]
-    mov     rsi, rdx
     call    pfx_set_namespace_salt
     pop     rsi
     pop     rdi
@@ -805,7 +958,7 @@ q38_pfx_lookup_and_restore:
     xor     r13d, r13d                      ; L = 0..47
 .plr_ssm_lp:
     cmp     r13d, GDN_LAYERS
-    jae     .plr_kv_phase
+    jae     .plr_ep_start
 
     lea     eax, [r13d + 1]
     and     eax, 1
@@ -875,6 +1028,117 @@ q38_pfx_lookup_and_restore:
 
     inc     r13d
     jmp     .plr_ssm_lp
+
+    ; --- Phase 2b: Restore Extra-Pass Loop GDN Conv + SSM States (if effective T >= 2) ---
+.plr_ep_start:
+    cmp     dword [rel g_loop_active], 0
+    je      .plr_kv_phase
+    call    q38_loop_effective_t
+    cmp     eax, 2
+    jl      .plr_kv_phase
+    dec     eax
+    mov     r14d, eax
+    xor     r13d, r13d
+.plr_ep_lp:
+    cmp     r13d, r14d
+    jae     .plr_kv_phase
+    imul    r15, r13, (12 * ST_CONV_LAYER + 12 * ST_SSM_LAYER)
+    add     r15, 0x4B00000
+    imul    rbp, r13, LOOP_ST_PASS_STRIDE
+    mov     rdi, [rel g_pfx_stage_va]
+    mov     rsi, [rsp + 16]
+    add     rsi, r15
+    mov     rdx, (12 * ST_CONV_LAYER)
+    call    pfx_memcpy_nt
+    mov     rdi, [rel g_pfx_stage_va + 8]
+    mov     rsi, [rsp + 24]
+    add     rsi, r15
+    mov     rdx, (12 * ST_CONV_LAYER)
+    call    pfx_memcpy_nt
+    sfence
+    xor     edi, edi
+    mov     rsi, [rel g_pfx_stage_va]
+    mov     rdx, [rel g_loop_st_va]
+    add     rdx, rbp
+    mov     ecx, (12 * ST_CONV_LAYER)
+    call    pr4_pfx_ce_submit_1d
+    mov     [rsp + 32], rax
+    mov     edi, 1
+    mov     rsi, [rel g_pfx_stage_va + 8]
+    mov     rdx, [rel g_loop_st_va + 8]
+    add     rdx, rbp
+    mov     ecx, (12 * ST_CONV_LAYER)
+    call    pr4_pfx_ce_submit_1d
+    mov     [rsp + 40], rax
+    xor     edi, edi
+    mov     rsi, [rsp + 32]
+    call    pr4_pfx_ce_wait
+    test    rax, rax
+    js      .plr_dma_err
+    mov     edi, 1
+    mov     rsi, [rsp + 40]
+    call    pr4_pfx_ce_wait
+    test    rax, rax
+    js      .plr_dma_err
+    add     r15, (12 * ST_CONV_LAYER)
+    xor     ebx, ebx
+.plr_essm_lp:
+    cmp     ebx, 12
+    jae     .plr_ep_nx
+    mov     r10, rbx
+    imul    r10, ST_SSM_LAYER
+    mov     rdi, [rel g_pfx_stage_va]
+    mov     rsi, [rsp + 16]
+    add     rsi, r15
+    add     rsi, r10
+    mov     rdx, ST_SSM_LAYER
+    call    pfx_memcpy_nt
+    mov     r10, rbx
+    imul    r10, ST_SSM_LAYER
+    mov     rdi, [rel g_pfx_stage_va + 8]
+    mov     rsi, [rsp + 24]
+    add     rsi, r15
+    add     rsi, r10
+    mov     rdx, ST_SSM_LAYER
+    call    pfx_memcpy_nt
+    sfence
+    mov     r10, rbx
+    imul    r10, ST_SSM_LAYER
+    xor     edi, edi
+    mov     rsi, [rel g_pfx_stage_va]
+    mov     rdx, [rel g_loop_st_va]
+    add     rdx, rbp
+    add     rdx, LOOP_ST_SSM_OFF
+    add     rdx, r10
+    mov     ecx, ST_SSM_LAYER
+    call    pr4_pfx_ce_submit_1d
+    mov     [rsp + 32], rax
+    mov     r10, rbx
+    imul    r10, ST_SSM_LAYER
+    mov     edi, 1
+    mov     rsi, [rel g_pfx_stage_va + 8]
+    mov     rdx, [rel g_loop_st_va + 8]
+    add     rdx, rbp
+    add     rdx, LOOP_ST_SSM_OFF
+    add     rdx, r10
+    mov     ecx, ST_SSM_LAYER
+    call    pr4_pfx_ce_submit_1d
+    mov     [rsp + 40], rax
+    xor     edi, edi
+    mov     rsi, [rsp + 32]
+    call    pr4_pfx_ce_wait
+    test    rax, rax
+    js      .plr_dma_err
+    mov     edi, 1
+    mov     rsi, [rsp + 40]
+    call    pr4_pfx_ce_wait
+    test    rax, rax
+    js      .plr_dma_err
+    inc     ebx
+    jmp     .plr_essm_lp
+.plr_ep_nx:
+    inc     r13d
+    jmp     .plr_ep_lp
 
     ; --- Phase 3: Overlapped Batched 16-Layer KV Block H2D Restore ---
 .plr_kv_phase:
@@ -1089,10 +1353,12 @@ q38_pfx_save_checkpoint:
 .psc_cp0:
     mov     [rsp + 72], rax
 
-    ; Set namespace salt + current rope_delta
+    ; Set namespace salt (incl. Project Diamond-Loop salt!) + current rope_delta
     push    r8
+    mov     rdi, rdx
+    call    q38_loop_mix_ns_salt
+    mov     rsi, rax
     lea     rdi, [rel g_pfx_ctx]
-    mov     rsi, rdx
     call    pfx_set_namespace_salt
     lea     rdi, [rel g_pfx_ctx]
     mov     esi, [rel g_vis_rope_delta]
@@ -1265,6 +1531,127 @@ q38_pfx_save_checkpoint:
     cmp     r13d, GDN_LAYERS
     jb      .psc_ssm_lp
 
+    ; --- Phase 2b: Save Extra-Pass Loop GDN Conv + SSM States (if effective T >= 2) ---
+    cmp     dword [rel g_loop_active], 0
+    je      .psc_kv_start
+    call    q38_loop_effective_t
+    cmp     eax, 2
+    jl      .psc_kv_start
+    dec     eax
+    mov     r14d, eax
+    xor     r13d, r13d
+.psc_ep_lp:
+    cmp     r13d, r14d
+    jae     .psc_kv_start
+    imul    r15, r13, (12 * ST_CONV_LAYER + 12 * ST_SSM_LAYER)
+    add     r15, 0x4B00000
+    imul    rbp, r13, LOOP_ST_PASS_STRIDE
+    mov     r10, LOOP_ST_CONV0_OFF
+    cmp     dword [rel g_conv_parity], 0
+    je      .psc_ec_ok
+    mov     r10, LOOP_ST_CONV1_OFF
+.psc_ec_ok:
+    xor     edi, edi
+    mov     rsi, [rel g_loop_st_va]
+    add     rsi, rbp
+    add     rsi, r10
+    mov     rdx, [rel g_pfx_stage_va]
+    mov     ecx, (12 * ST_CONV_LAYER)
+    call    pr4_pfx_ce_submit_1d
+    mov     [rsp + 48], rax
+    mov     r10, LOOP_ST_CONV0_OFF
+    cmp     dword [rel g_conv_parity], 0
+    je      .psc_ec_ok1
+    mov     r10, LOOP_ST_CONV1_OFF
+.psc_ec_ok1:
+    mov     edi, 1
+    mov     rsi, [rel g_loop_st_va + 8]
+    add     rsi, rbp
+    add     rsi, r10
+    mov     rdx, [rel g_pfx_stage_va + 8]
+    mov     ecx, (12 * ST_CONV_LAYER)
+    call    pr4_pfx_ce_submit_1d
+    mov     [rsp + 56], rax
+    xor     edi, edi
+    mov     rsi, [rsp + 48]
+    call    pr4_pfx_ce_wait
+    test    rax, rax
+    js      .psc_dma_err
+    mov     edi, 1
+    mov     rsi, [rsp + 56]
+    call    pr4_pfx_ce_wait
+    test    rax, rax
+    js      .psc_dma_err
+    mov     rdi, [rsp + 32]
+    add     rdi, r15
+    mov     rsi, [rel g_pfx_stage_va]
+    mov     rdx, (12 * ST_CONV_LAYER)
+    call    pfx_memcpy_nt
+    mov     rdi, [rsp + 40]
+    add     rdi, r15
+    mov     rsi, [rel g_pfx_stage_va + 8]
+    mov     rdx, (12 * ST_CONV_LAYER)
+    call    pfx_memcpy_nt
+    add     r15, (12 * ST_CONV_LAYER)
+    xor     ebx, ebx
+.psc_essm_lp:
+    cmp     ebx, 12
+    jae     .psc_ep_nx
+    mov     r10, rbx
+    imul    r10, ST_SSM_LAYER
+    xor     edi, edi
+    mov     rsi, [rel g_loop_st_va]
+    add     rsi, rbp
+    add     rsi, LOOP_ST_SSM_OFF
+    add     rsi, r10
+    mov     rdx, [rel g_pfx_stage_va]
+    mov     ecx, ST_SSM_LAYER
+    call    pr4_pfx_ce_submit_1d
+    mov     [rsp + 48], rax
+    mov     r10, rbx
+    imul    r10, ST_SSM_LAYER
+    mov     edi, 1
+    mov     rsi, [rel g_loop_st_va + 8]
+    add     rsi, rbp
+    add     rsi, LOOP_ST_SSM_OFF
+    add     rsi, r10
+    mov     rdx, [rel g_pfx_stage_va + 8]
+    mov     ecx, ST_SSM_LAYER
+    call    pr4_pfx_ce_submit_1d
+    mov     [rsp + 56], rax
+    xor     edi, edi
+    mov     rsi, [rsp + 48]
+    call    pr4_pfx_ce_wait
+    test    rax, rax
+    js      .psc_dma_err
+    mov     edi, 1
+    mov     rsi, [rsp + 56]
+    call    pr4_pfx_ce_wait
+    test    rax, rax
+    js      .psc_dma_err
+    mov     r10, rbx
+    imul    r10, ST_SSM_LAYER
+    mov     rdi, [rsp + 32]
+    add     rdi, r15
+    add     rdi, r10
+    mov     rsi, [rel g_pfx_stage_va]
+    mov     rdx, ST_SSM_LAYER
+    call    pfx_memcpy_nt
+    mov     r10, rbx
+    imul    r10, ST_SSM_LAYER
+    mov     rdi, [rsp + 40]
+    add     rdi, r15
+    add     rdi, r10
+    mov     rsi, [rel g_pfx_stage_va + 8]
+    mov     rdx, ST_SSM_LAYER
+    call    pfx_memcpy_nt
+    inc     ebx
+    jmp     .psc_essm_lp
+.psc_ep_nx:
+    inc     r13d
+    jmp     .psc_ep_lp
+
+.psc_kv_start:
     ; --- Phase 3: Overlapped Batched 16-Layer KV Block D2H Save (only new blocks!) ---
     mov     r13d, [rsp + 20]                ; start_blk (skips COW-shared parent blocks!)
     cmp     r13d, [rsp + 12]

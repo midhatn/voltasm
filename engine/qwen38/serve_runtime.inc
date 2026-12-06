@@ -41,9 +41,12 @@ extern g_pfx_last_restore_ns, g_pfx_last_save_ns, g_pfx_last_cached_toks, g_pfx_
 extern q38_pfx_lookup_and_restore, q38_pfx_save_checkpoint, q38_pr4_shutdown
 extern g_vis_inited, g_vis_mem_ptrs, g_vis_mem_lens, g_vis_img_paths, g_vis_n_images
 extern q38_vision_clear_request, q38_vision_get_hash_salt, _vis_mmap_ro
+extern g_loop_active, g_loop_req_t_override, g_loop_cd_mode
+extern q38_loop_reset_seq, q38_loop_on_token
 
 section .rodata
 align 16
+m_srv_k_loopt: db "loop_t", 0
 srv_b64_lut:
     ; 128-byte ASCII -> 6-bit Base64 decode table (0xFF = invalid, 0xFE = '=' / whitespace)
     db 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFE,0xFE,0xFF,0xFF,0xFE,0xFF,0xFF ; 0..15
@@ -1788,8 +1791,38 @@ serve_handle_one_request:
     mov     qword [rsp + 64], 0
     mov     dword [rsp + 72], 0
     mov     dword [rsp + 76], 0             ; client_aborted = 0
+    mov     dword [rel g_loop_req_t_override], 0
     mov     qword [rel g_pfx_last_restore_ns], 0
     mov     qword [rel g_pfx_last_save_ns], 0
+
+    mov     rdi, [rel g_http_req + HREQ_RAW_BODY_PTR]
+    mov     ecx, [rel g_http_req + HREQ_RAW_BODY_LEN]
+    test    rdi, rdi
+    jz      .sho_no_loopt
+    test    ecx, ecx
+    jz      .sho_no_loopt
+    lea     rsi, [rdi + rcx]
+    lea     rdx, [rel m_srv_k_loopt]
+    lea     rcx, [rsp + 80]
+    lea     r8,  [rsp + 88]
+    call    srv_jp_find_key_cstr
+    test    rax, rax
+    jz      .sho_no_loopt
+    mov     rdi, [rsp + 80]
+    test    rdi, rdi
+    jz      .sho_no_loopt
+    mov     rsi, [rsp + 88]
+    lea     rdx, [rsp + 96]
+    call    _jp_parse_i64
+    test    eax, eax
+    jz      .sho_no_loopt
+    mov     rax, [rsp + 96]
+    cmp     rax, 1
+    jl      .sho_no_loopt
+    cmp     rax, 4
+    jg      .sho_no_loopt
+    mov     [rel g_loop_req_t_override], eax
+.sho_no_loopt:
 
     call    sys_clock_ns
     mov     [rsp + 32], rax                 ; t_req_start
@@ -1846,6 +1879,10 @@ serve_handle_one_request:
     jle     .sho_err503
     mov     r12, rax
     mov     [rsp + 8], r12d
+
+    lea     rdi, [rel prompt_buf]
+    mov     esi, r12d
+    call    q38_loop_reset_seq
 
     ; --- Step B: Hybrid DDR4 URC Prefix Cache Lookup + Overlapped NVC3B5 Restore ---
 .sho_pfx_lookup:
@@ -2084,6 +2121,8 @@ serve_handle_one_request:
     cmp     eax, [rsp + 16]
     jae     .sho_send_done
 
+    mov     edi, r14d
+    call    q38_loop_on_token
     ; Forward next token at pos = ebx
     mov     [rel one_tok], r14d
     lea     rdi, [rel one_tok]
@@ -2126,6 +2165,8 @@ serve_handle_one_request:
     cmp     eax, [rsp + 16]
     jae     .sho_send_done
 
+    mov     edi, r14d
+    call    q38_loop_on_token
     mov     edi, r14d
     call    q38_sam_step_anchor
     ; Exact ABI: q38_df2_begin_decode(edi = pos, esi = anchor_tok)
@@ -2181,6 +2222,8 @@ serve_handle_one_request:
     mov     ecx, [rsp + 20]
     mov     [rel srv_cur_compl_toks], ecx
     mov     edi, r14d
+    call    q38_loop_on_token
+    mov     edi, r14d
     mov     esi, [rsp + 0]
     mov     edx, [rsp + 4]
     call    srv_emit_token
@@ -2197,6 +2240,15 @@ serve_handle_one_request:
     mov     ecx, [rsp + 20]
     cmp     ecx, [rsp + 16]
     jae     .sho_df2_acc_dn
+    cmp     dword [rel g_loop_active], 0
+    je      .sho_df2_no_thk_brk
+    cmp     dword [rel g_loop_cd_mode], 0
+    je      .sho_df2_no_thk_brk
+    cmp     r14d, [rel gg_tok_think_open]
+    je      .sho_df2_acc_dn
+    cmp     r14d, [rel gg_tok_think_close]
+    je      .sho_df2_acc_dn
+.sho_df2_no_thk_brk:
     lea     eax, [r13d + 1]
     cmp     eax, ebp
     jge     .sho_df2_acc_dn
@@ -2346,6 +2398,7 @@ serve_handle_one_request:
     call    http_server_poll_once
 
 .sho_cleanup:
+    mov     dword [rel g_loop_req_t_override], 0
     call    srv_free_req_imgs
     add     rsp, 104
     pop     r15

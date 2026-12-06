@@ -1487,6 +1487,9 @@ g_vis_mem_ptrs: resq 64
 g_vis_mem_lens: resq 64
 g_vis_img_paths: resq 64
 g_vis_n_images: resd 1
+g_loop_active: resd 1
+g_loop_req_t_override: resd 1
+g_loop_cd_mode: resd 1
 
 section .text
 ; Minimal stubs for unused engine externs referenced by serve_runtime.inc
@@ -1518,6 +1521,8 @@ q38_df2_begin_decode:
 q38_df2_step:
 q38_df2_commit_meta:
 q38_df2_flush:
+q38_loop_reset_seq:
+q38_loop_on_token:
     xor eax, eax
     ret
 
