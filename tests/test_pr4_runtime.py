@@ -1522,8 +1522,14 @@ q38_df2_step:
 q38_df2_commit_meta:
 q38_df2_flush:
 q38_loop_reset_seq:
+q38_loop_reset_seq_empty:
+q38_loop_feed_tokens:
+q38_loop_ensure_compiled_t:
 q38_loop_on_token:
     xor eax, eax
+    ret
+q38_loop_clip_prefill_chunk:
+    mov eax, esi
     ret
 
 q38_vision_clear_request:

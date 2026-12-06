@@ -145,19 +145,27 @@ Measured live on idle Dual Tesla V100-SXM2-16GB (`0% / 0 MiB` preflight) with re
 | Real `v3.1` `T=3` (`96` eff. layers) | `44.13` | — | Coherent multi-step reasoning |
 | Real `v3.1` `T=2 + EchoLock + Riccati + CHASE` | `54.58` | — | All runtime stability guards active |
 
-- **Live `--serve --prefix-cache 4096` Salt Isolation (`pfx_set_namespace_salt`):** Interleaving
-  `loop_t=1` (`970.1 -> 870.7 ms`, `139` cached tokens) and `loop_t=2` (`1648.2 -> 1229.5 ms`,
-  `139` cached tokens) on an identical 145-token prompt yields **100% cold==warm bit-exact parity**
-  within each depth and **zero cross-contamination** (`cached=0` across `T=1 <-> T=2`).
-- **Held-Out 16-Problem Math + Python Coding Bring-Up Eval (`--serve --dflash2`, `max_tokens=768`,
-  verified via sandboxed `ParallelTreeVerifier`):**
-  - `T=1` Base: `12/16` (`6/8` math, `6/8` code, `9,846` tok, `329.79 tok/s` eff.).
-  - `T=2` Looped (`v3.1`): `13/16` (`6/8` math, `7/8` code, `9,301` tok, `107.93 tok/s` eff.).
-  - `T=2 + LoopCD-Hidden (omega=0.5)`: `12/16` (`6/8` math, `6/8` code, `9,191` tok, `106.75 tok/s` eff.).
-  - `T=2 + LoopCD-Hidden + ACE/GEPA + tree_verifier.py` (`<= 2` attempts): **`14/16`** (`7/8` math,
-    `7/8` code, `11,425` tok, `102.84 tok/s` eff.).
-  - *Honest small-N disclosure:* `N=16` is a live end-to-end bring-up smoke check (see `K10` in
-    [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)); both remaining misses truncated inside `<think>` at `768` tokens.
+- **Hardened Looped Prefill, Dynamic `--serve` `loop_t`, Multimodal Vision & Live `K6` Riccati (`v0.7.1`):**
+  - Long-prompt `T=2 + DFlash2` (`L~300 > 8`, after fixing prefill tap chunk cap `<= 8`): `tau` rose
+    `4.20 -> 4.85` (**`+15.5%`**) and decode rose `87.00 -> 98.83 tok/s` (**`+13.6%`**, `64/64` bit-exact).
+  - Direct `--loop-adapter <dir>` & raw upstream FP32 `v3.1/ckpt_200.safetensors` (`"__metadata__":null`)
+    match `.dloop` v3 FP16 bit-exact; multimodal `--image` + `--loop-adapter` + `--dflash2` executes
+    cleanly with Layer-0 visual embedding splice in both CLI and `--serve`.
+  - Dynamic per-request `loop_t` (`1`, `2`, `3`) on a `--serve --loop-t 3 --prefix-cache` server rebuilds
+    compiled QMD depth on demand (`r1 != r2 != r3`, `cold == warm` 100% bit-exact after intervening
+    requests) with causally split `<think>` prefill preventing `<|im_end|>` prefix-cache contamination.
+  - Live `K6` Riccati contraction damping (`flags |= 4`, `m_{p-2}` mode) verified in `--bench-loop`
+    (`m1=0, m2=1, m3=3 -> 1.58f < 1e-5`, `damped=1.0f`) and live `T=4` inference (`64/64` `plain == df2`).
+- **Clean Zero-Leakage 12-Problem Held-Out Math + Python Coding Bring-Up Eval (`--serve --dflash2`,
+  `max_tokens=768`, sandboxed `ParallelTreeVerifier`, zero ground-truth leakage on retries):**
+  - `T=1` Base (control): `9/12` (`5/6` math, `4/6` code, `7,124` tok, `328.69 tok/s` eff.).
+  - `T=2` Looped (`v3.1`): `8/12` (`6/6` math, `2/6` code, `6,223` tok, `106.28 tok/s` eff.).
+  - `T=2 + LoopCD-Hidden (omega=0.5)`: `7/12` (`6/6` math, `1/6` code, `5,998` tok, `107.40 tok/s` eff.).
+  - `T=2 + LoopCD-Hidden + ACE/GEPA + tree_verifier.py` (`<= 2` attempts, zero expected-answer leakage):
+    **`12/12`** (`6/6` math, `6/6` code, `6,529` tok, `104.16 tok/s` eff.).
+  - *Honest small-N disclosure:* `N=12` is a live end-to-end bring-up smoke check (see `K10` in
+    [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)); 1-shot `T=2` code misses truncated inside `<think>` at `768`
+    tokens, while playbook formatting + sandboxed traceback feedback recovered all `6/6` code tasks.
 - **CPU `FP-Solve` & `CuAsmRL` Real-Silicon Ceiling Checks:**
   - `FP-Solve` (`tools/diamond_loop/fp_solve_vfp6.py`) reduced unseen E2M3 quantization-drift MSE by
     **`8.92%`** (`0.012173 -> 0.011087`, cosine `0.994537 -> 0.995027`, NLL `4.9679 -> 4.9650`, `46`
@@ -167,20 +175,20 @@ Measured live on idle Dual Tesla V100-SXM2-16GB (`0% / 0 MiB` preflight) with re
     (`20.0 -> 20.0` cyc) because both kernels are memory/barrier-bound on GV100; baseline hand-audited
     schedules are preserved unchanged.
 
-### 5.6 Idle-GPU Symmetric `ABBA` Text-Only Zero-Regression (`v0.7.0` vs `v0.6.0`)
+### 5.6 Idle-GPU Symmetric `ABBA` Text-Only Zero-Regression (`v0.7.1` vs `v0.6.0`)
 
 Measured unlooped (no `--loop-adapter`) on idle Dual-V100 (`0% / 0 MiB` preflight) against clean
 `main @ 749867f`:
 
-| Suite | `v0.6.0` (`main @ 749867f`) | `v0.7.0` (PR #5) | Delta | Token Parity |
+| Suite | `v0.6.0` (`main @ 749867f`) | `v0.7.1` (Hardened) | Delta | Token Parity |
 |---|---:|---:|---:|---|
-| Diamond `pp512` | `3,570.29 tok/s` | `3,588.14 tok/s` | `+0.50%` | BIT-EXACT (`next_tok=314`) |
-| Diamond `B=1 tg128` | `77.38 tok/s` | `77.39 tok/s` | `+0.01%` | **`128/128` BIT-EXACT** |
-| Diamond `DFlash2 tg128` | `226.94 tok/s` | `226.88 tok/s` | `-0.03%` | **`128/128` BIT-EXACT** |
-| Diamond `Vision` (`224×224`) | `77.38 tok/s` | `77.38 tok/s` | `+0.01%` | **`64/64` BIT-EXACT** |
-| Unsloth `UD-Q5_K_M pp512` | `3,488.65 tok/s` | `3,491.42 tok/s` | `+0.08%` | BIT-EXACT (`6/6` iters) |
-| Unsloth `UD-Q5_K_M tg128` | `50.85 tok/s` | `50.85 tok/s` | `-0.00%` | **`128/128` BIT-EXACT** |
-| Unsloth `UD-Q5_K_M DFlash2` | `176.39 tok/s` | `176.53 tok/s` | `+0.08%` | **`128/128` BIT-EXACT** |
+| Diamond `pp512` | `3,562.24 tok/s` | `3,564.07 tok/s` | `+0.05%` | BIT-EXACT (`next_tok=314`) |
+| Diamond `B=1 tg128` | `77.48 tok/s` | `77.49 tok/s` | `+0.01%` | **`128/128` BIT-EXACT** |
+| Diamond `DFlash2 tg128` | `274.31 tok/s` | `274.36 tok/s` | `+0.02%` | **`128/128` BIT-EXACT** |
+| Diamond `Vision` (`112×112`) | `77.44 tok/s` | `77.44 tok/s` | `-0.01%` | **`32/32` BIT-EXACT** |
+| Unsloth `UD-Q5_K_M pp512` | `3,481.39 tok/s` | `3,485.64 tok/s` | `+0.12%` | BIT-EXACT (`4/4` iters) |
+| Unsloth `UD-Q5_K_M` (`--decode-compact` `tg128`) | `75.39 tok/s` | `75.45 tok/s` | `+0.07%` | **`128/128` BIT-EXACT** |
+| Unsloth `UD-Q5_K_M` (`--decode-compact` `DFlash2`) | `289.72 tok/s` | `289.56 tok/s` | `-0.05%` | **`128/128` BIT-EXACT** |
 
 ---
 

@@ -1,10 +1,10 @@
-# Kernel & Execution Graph Architecture (`220` SM70 Kernels)
+# Kernel & Execution Graph Architecture (`231` SM70 Kernels)
 
 `voltasm` executes **Qwen3.8-27B** (`64` transformer layers: `48` Gated DeltaNet linear-attention
 layers + `16` full gated attention layers, `D = 5120`, `F = 17408`, `V = 248,320`, plus the
 `27`-block Vision Transformer) across **Dual NVIDIA Tesla V100-SXM2-16GB (`TP=2`)** using
-**`220` hand-assembled Volta `SM70` kernels** (`168,944` instruction slots = `2,598,656` bytes of
-kernel `.rodata` across `30` kernel modules) orchestrated by a pure x86-64 NASM `QMDv02_02` graph
+**`231` hand-assembled Volta `SM70` kernels** (`168,960` instruction slots = `2,703,360` bytes of
+kernel `.rodata` across `31` kernel modules) orchestrated by a pure x86-64 NASM `QMDv02_02` graph
 runtime (`engine/qwen38/qwen38_engine.asm`).
 
 ---
@@ -26,7 +26,7 @@ runtime (`engine/qwen38/qwen38_engine.asm`).
    ├── Direct NVRM/UVM 580.x + NVLink 2.0 Driver (nvrm.asm, nvrm_consts.inc)
    │     ├── GPU 0 & GPU 1 VOLTA_COMPUTE_A (0xC3C0) QMDv02_02 DEPENDENT_QMD chains
    │     └── Dedicated 5-PCE Async Copy Engine COPY4 / NVC3B5 (async_ce_nvrm.inc)
-   └── 220 Hand-Assembled SM70 SASS Kernels (engine/kernels/kernels_all_q38.asm, 31 modules)
+   └── 231 Hand-Assembled SM70 SASS Kernels (engine/kernels/kernels_all_q38.asm, 31 modules)
 ```
 
 ---
@@ -177,4 +177,4 @@ Implemented in `engine/kernels/kernels_vision_sm70.asm` (`9` kernels),
 | `kernels_gemm_f16_128x128_4w_sm70.asm` | 1 | `128×128` 4-warp FP16 Tensor Core GEMM |
 | `kernels_q8_fa2_256_sm70.asm` | 1 | `256`-wide FlashAttention-2 kernel |
 | `kernels_q23_m6lite_sm70.asm` | 1 | 1-QMD fused 48-layer Gated DeltaNet decode micro-megakernel (`k_gdn_decode_fused_b8_sm70`) |
-| **Total** | **231** | **`168,944` 128-bit SM70 slots (`2,703,104 B` `.rodata`)** |
+| **Total** | **231** | **`168,960` 128-bit SM70 slots (`2,703,360 B` `.rodata`)** |

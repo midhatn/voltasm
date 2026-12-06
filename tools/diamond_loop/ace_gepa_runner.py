@@ -225,7 +225,15 @@ class ACEGEPARunner:
         if task.kind == "math":
             extracted = extract_final_number(answer_text)
             ok = check_math_answer(extracted, task.expected)
-            return ok, extracted, "" if ok else f"got={extracted!r} expected={task.expected!r}"
+            if ok:
+                return True, extracted, ""
+            # Never leak ground-truth task.expected into retry feedback!
+            err = (
+                f"extracted answer {extracted!r} failed verification; re-check arithmetic and final formatting"
+                if extracted
+                else "no final numeric answer could be extracted; end with \\boxed{...}"
+            )
+            return False, extracted, err
         code = extract_python_code(answer_text)
         res: VerificationResult = self.verifier.submit_python(
             branch_id=task.task_id,
@@ -234,7 +242,7 @@ class ACEGEPARunner:
             timeout_s=2.0,
         ).result()
         ok = bool(res.passed)
-        err = "" if ok else (res.stderr or res.stderr or res.status or "test_failed")[:200]
+        err = "" if ok else (res.stderr or res.stdout or res.status or "test_failed")[:200]
         return ok, code[:120], err
 
     def solve_task(

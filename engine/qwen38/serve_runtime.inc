@@ -42,7 +42,8 @@ extern q38_pfx_lookup_and_restore, q38_pfx_save_checkpoint, q38_pr4_shutdown
 extern g_vis_inited, g_vis_mem_ptrs, g_vis_mem_lens, g_vis_img_paths, g_vis_n_images
 extern q38_vision_clear_request, q38_vision_get_hash_salt, _vis_mmap_ro
 extern g_loop_active, g_loop_req_t_override, g_loop_cd_mode
-extern q38_loop_reset_seq, q38_loop_on_token
+extern q38_loop_reset_seq, q38_loop_reset_seq_empty, q38_loop_feed_tokens
+extern q38_loop_clip_prefill_chunk, q38_loop_ensure_compiled_t, q38_loop_on_token
 
 section .rodata
 align 16
@@ -1823,6 +1824,9 @@ serve_handle_one_request:
     jg      .sho_no_loopt
     mov     [rel g_loop_req_t_override], eax
 .sho_no_loopt:
+    call    q38_loop_ensure_compiled_t
+    test    eax, eax
+    js      .sho_err503
 
     call    sys_clock_ns
     mov     [rsp + 32], rax                 ; t_req_start
@@ -1879,10 +1883,6 @@ serve_handle_one_request:
     jle     .sho_err503
     mov     r12, rax
     mov     [rsp + 8], r12d
-
-    lea     rdi, [rel prompt_buf]
-    mov     esi, r12d
-    call    q38_loop_reset_seq
 
     ; --- Step B: Hybrid DDR4 URC Prefix Cache Lookup + Overlapped NVC3B5 Restore ---
 .sho_pfx_lookup:
@@ -1949,6 +1949,12 @@ serve_handle_one_request:
 .sho_df2_set:
     mov     [rsp + 60], eax
 
+    ; Unified causal loop state init (text + multimodal): sync <think> state up to restored_len!
+    call    q38_loop_reset_seq_empty
+    lea     rdi, [rel prompt_buf]
+    mov     esi, [rsp + 12]
+    call    q38_loop_feed_tokens
+
     ; Feed SAM suffix automaton with full prompt
     call    q38_sam_reset
     lea     rdi, [rel prompt_buf]
@@ -1993,6 +1999,9 @@ serve_handle_one_request:
 .sho_pp_cap8:
     mov     eax, 8
 .sho_pp_go:
+    lea     rdi, [prompt_buf + rbx*4]
+    mov     esi, eax
+    call    q38_loop_clip_prefill_chunk
     push    rax
     lea     rdi, [prompt_buf + rbx*4]
     mov     esi, eax
@@ -2244,9 +2253,19 @@ serve_handle_one_request:
     je      .sho_df2_no_thk_brk
     cmp     dword [rel g_loop_cd_mode], 0
     je      .sho_df2_no_thk_brk
-    cmp     r14d, [rel gg_tok_think_open]
+    mov     eax, [rel gg_tok_think_open]
+    test    eax, eax
+    jg      .sho_df2_to_ok
+    mov     eax, 248068
+.sho_df2_to_ok:
+    cmp     r14d, eax
     je      .sho_df2_acc_dn
-    cmp     r14d, [rel gg_tok_think_close]
+    mov     eax, [rel gg_tok_think_close]
+    test    eax, eax
+    jg      .sho_df2_tc_ok
+    mov     eax, 248069
+.sho_df2_tc_ok:
+    cmp     r14d, eax
     je      .sho_df2_acc_dn
 .sho_df2_no_thk_brk:
     lea     eax, [r13d + 1]

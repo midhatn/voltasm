@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-and-audit-cpu:
-    name: Zero-CUDA Build, Static ELF, Unit Tests & 162,416-Slot SM70 Audit
+    name: Zero-CUDA Build, Static ELF, Unit Tests & 168,960-Slot SM70 Audit
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -33,7 +33,7 @@ jobs:
       - name: Run unit tests, server/URC/HGCA/batch/tokenizer/auditor tests, .sass examples & provenance gate
         run: make test
 
-      - name: Run full 162,416-slot SM70 round-trip & 3-layer CFG hazard audit (CPU-only)
+      - name: Run full 168,960-slot SM70 round-trip & 3-layer CFG hazard audit (CPU-only)
         run: make audit-cpu
 
       - name: Run repository hygiene, attribution, and documentation link check

@@ -475,6 +475,9 @@ class TestPR5LoopCLI(unittest.TestCase):
             "--bench-loop",
         ):
             self.assertIn(flag, txt, f"Missing CLI flag {flag} in --help")
+        self.assertIn("--loop-adapter path.dloop|dir", txt)
+        self.assertIn("--loop-adapter path.dloop|dir", txt)
+        self.assertIn("--loop-adapter path.dloop|dir", txt)
         self.assertIsNone(re.search(r"\bQ[0-9]{2}\b", txt), "Opaque Q## label leaked into --help")
 
     def test_invalid_loop_cli_bounds_rejected(self):
