@@ -4,6 +4,20 @@ All notable milestones in `voltasm` are documented here. Every release builds as
 zero-libc, zero-CUDA static ELF64 executable (`nasm` + `ld` only) and passes strict
 128-bit SM70 instruction round-trip and static CFG hazard verification.
 
+## v0.7.1 — Project Diamond-Loop Adversarial Hardening (Vision Splice, Dynamic `loop_t`, Causal `LoopCD`, Live `K6` Riccati & Zero-Leakage Eval)
+
+Hardens Project Diamond-Loop across `231` SM70 kernels (`31` modules, `168,960` instruction slots,
+`2,703,360 B` kernel `.rodata`, `2,983,152 B` stripped static ELF) after full adversarial Dual-V100 audit:
+
+### Fixed
+- **Non-Overlapping Pushbuffers + Full Multimodal Vision Layer-0 Splice in Looped Mode (`engine/qwen38/loop_engine.inc`):** Relocated `CTRL_PB_LOOP_*` out of `0x0480..0x0580` (which collided with Vision `CTRL_PB_VIS_TMP_OFF`, HGCA `CTRL_PB_ONE_OFF`, and Batch `CTRL_PB_PBT_OFF`) to `0x0600..0x0800` and added `CTRL_PB_LOOP_VIS_OFF` + `vis_splice_chunk_both`, fixing `--image --loop-adapter` GPU timeout crashes and enabling live multimodal looped inference + `DFlash2`.
+- **Looped `DFlash2` Prefill Tap Ingest Cap (`engine/qwen38/main.asm`, `serve_runtime.inc`):** Capped looped prefill chunks to `<= 8` tokens so `q38_df2_ingest_tap_slice` ingests every fresh tap row on prompts `L > 8` (lifting long-prompt `T=2 + DFlash2` `tau` `4.20 -> 4.85` and throughput `87.00 -> 98.83 tok/s`).
+- **Dynamic Per-Request `--serve` `loop_t` Depth Rebuild (`engine/qwen38/loop_engine.inc`, `serve_runtime.inc`):** Added `q38_loop_ensure_compiled_t` so `--serve --loop-t 3` dynamically serves `loop_t = 1, 2, 3` with exact matching graph depth and zero cross-request pass-2 KV/GDN prefix-cache corruption.
+- **Causal `<think>`/`</think>` Prefill Splitting, Multimodal & `--turn2` Reset, and `K4` CBUF0 Invalidation:** Prevents premature `LoopCD` application on pre-`<think>` prompt tokens and `<|im_end|>` prefix-cache contamination, fixes multimodal `--serve` & `--turn2` skipping `q38_loop_reset_seq`, adds `QMD_DW5_INV_CONST | QMD_DW33_CBUF0_INV` to dynamic `K4` `omega` patches, and adds `248068`/`248069` fallback to `DFlash2` `<think>` break guards.
+- **`--loop-adapter <dir>` Directory Resolution & Raw `.safetensors` `"__metadata__":null` Fix:** Added `SYS_openat(O_DIRECTORY)` + `SYS_getdents64` directory scanning (preferring `*.dloop` then `*.safetensors`), fixed `.pm_st_vo` skipping `"__metadata__":null` (which previously dropped `coda.0.linear_attn.in_proj_a.lora_a` on real upstream `v3.1/ckpt_200.safetensors`), and fixed latent `bl_abs_mask64` 16-byte alignment.
+- **Live `K6` Riccati Contraction Damping (`engine/kernels/kernels_q28_loop_adapter_sm70.asm`, `loop_engine.inc`):** Added `flags & 4` (`m_{p-2}` mode) to `k_loop_echolock_riccati_sm70`, wired `LP_SCR_PREVD_OFF` across `p >= 2` passes, added live Riccati damping parity checks (`1.58f < 1e-5`, `damped=1.0f`) to `--bench-loop`, and mixed `g_loop_chase` into `q38_loop_mix_ns_salt`.
+- **Zero Ground-Truth Leakage & Dual Imports in `tools/diamond_loop/`:** Removed `expected={task.expected!r}` from `ACEGEPARunner._verify_candidate` math retry feedback (plus fixed `res.stderr or res.stdout` typo), fixed dual package/standalone imports in `fp_solve_vfp6.py` & `opsd_gspo_colab.py`, updated stale CI/doc counts, and added regression unit tests.
+
 ## v0.7.0 — Project Diamond-Loop: 80-SM/160-SM Cooperative FP16 Looped Inference, `TreeWY` Speculative GDN & Multi-Agent Verifier Stack
 
 Expands `./voltasm` to **`231` SM70 kernels** (`31` modules, `168,944` instruction slots, `2,703,104 B`

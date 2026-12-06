@@ -103,7 +103,10 @@ def export_checkpoint_to_dloop_v3(
     """Convert a trained ``.safetensors`` loop adapter to ``.dloop`` v3 FP16."""
     if torch is None:
         raise RuntimeError("PyTorch is required to convert safetensors checkpoints to .dloop v3.")
-    from .loop_adapter_vfp6 import export_loop_adapter_sm70, load_loop_adapter_safetensors
+    try:
+        from .loop_adapter_vfp6 import export_loop_adapter_sm70, load_loop_adapter_safetensors
+    except ImportError:
+        from loop_adapter_vfp6 import export_loop_adapter_sm70, load_loop_adapter_safetensors
 
     bundle, meta = load_loop_adapter_safetensors(
         src_safetensors, sibling_json_path=sibling_json

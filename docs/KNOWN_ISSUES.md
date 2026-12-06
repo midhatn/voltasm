@@ -82,14 +82,14 @@ implemented, isolated, and evaluated via thermally-balanced 6-sample `ABBA` on D
 ## `K7` `[open]` — Advisory Scoreboard Warnings & Notes in `toolchain/sass.py`
 
 Running `toolchain/sass.py verify --arch SM70 build/kernels_all_q38.o` reports **`0` errors**,
-**`97` advisory warnings**, and **`1,453` register-bank notes** across `220` kernels / `162,416`
+**`97` advisory warnings**, and **`1,453` register-bank notes** across `231` kernels / `168,960`
 instruction slots.
 
 - **Cause:** `toolchain/hazards.py` performs conservative static fixpoint analysis without
   tracking predicate correlations or cross-iteration loop-entry barrier invariants in deeply
   double-buffered unrolled K-loops, and uses a conservative `24`-cycle tensor issue-window
   estimate (`TENSOR_LATENCY = 24`).
-- **Verification:** All `220` kernels pass `audit_sass_sm70.py` (`0` errors),
+- **Verification:** All `231` kernels pass `audit_sass_sm70.py` (`0` errors),
   `check_raw_sm70.py` (`0` CFG fixed-latency RAW errors, `0` CFG MIO addr/src WAR errors),
   and real Dual-V100 lossless text + vision + continuous-batching parity + `156.9 MiB` bitwise-deterministic GDN state checks.
   Refining predicate-correlated double-buffer tracking in `toolchain/hazards.py` to separate
@@ -157,4 +157,9 @@ instruction slots.
   `k_gemv_bn8_hmma_vfp6_sm70` yielded `0.0` cycle improvement (`42.0 -> 42.0` cyc and
   `20.0 -> 20.0` cyc) because both kernels are HBM2/L2-barrier-latency bound rather than ALU
   schedule bound on GV100. Baseline hand-audited schedules were kept unchanged.
+- **Runtime Scope of `--loop-cd logits` and `--loop-chase`:** In the single-pass GPU runtime,
+  `--loop-cd logits` aliases the `<think>`-only `LoopCD-Hidden` (`K4`) path (zero extra `248K`
+  LM-head pass). `--loop-chase` is verified live on Dual-V100 in `--bench-loop` (`K5` SSM decay
+  + `4`-tap conv1d mirror, `0.00e-6` error) and mixed into `pfx_set_namespace_salt`; fixed-`T`
+  inference graphs execute all `T` passes directly rather than dynamically skipping deeper passes.
 

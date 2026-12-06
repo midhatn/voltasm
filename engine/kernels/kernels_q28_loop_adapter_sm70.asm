@@ -2434,7 +2434,7 @@ k_loop_gdn_chase_decay_sm70:
 ;   cbuf0 ABI:
 ;     0x160 u64 cur_exit_va      [B, D] FP32 m_p (read/write if Riccati damps)
 ;     0x168 u64 prev_exit_va     [B, D] FP32 m_{p-1}
-;     0x170 u64 prev_delta_va    Optional [B, D] FP32 m_{p-1} - m_{p-2} (0 -> none)
+;     0x170 u64 prev_delta_va    Optional [B, D] FP32 m_{p-1}-m_{p-2}, or m_{p-2} if flags&4 (0 -> none)
 ;     0x178 u64 metrics_out_va   Optional [B, 4] FP32 [sr_clean, exit_cos, rho_hat, damped] (0 -> skip)
 ;     0x180 u64 state_va         Optional ACT_STATE_OFF (!=0 overrides B=[+16])
 ;     0x188 u32 D                Hidden dim (multiple of 4)
@@ -2443,7 +2443,7 @@ k_loop_gdn_chase_decay_sm70:
 ;     0x194 u32 min_riccati_pass Minimum pass_idx for Riccati (0 -> 3)
 ;     0x198 f32 outlier_thresh   Outlier RMS multiple (0 -> 8.0f; ignored if flags&2)
 ;     0x19c f32 rho_guard        Contraction cap (0 -> 0.58f)
-;     0x1a0 u32 flags            bit0=enable Riccati damping; bit1=disable outlier mask
+;     0x1a0 u32 flags            bit0=enable Riccati damping; bit1=disable outlier mask; bit2=prev_delta_va holds m_{p-2}
 ; ============================================================================
 Q28_PAD_256
 k_loop_echolock_riccati_sm70:
@@ -2503,12 +2503,14 @@ k_loop_echolock_riccati_sm70:
     S_ISETP_U32_I       CMP_EQ, P0, R20, 0, CTRL_YLD(13)
     S_BRA               .q28_er_echo, PRED_P0, CTRL_ALU(5)
 
+    S_LOP3_I            R23, R7, 4, LOP3_AND, CTRL_ALU(4)           ; flags & 4: prev_delta_va holds m_{p-2}
+    S_ISETP_U32_I       CMP_NE, P3, R23, 0, CTRL_ALU(1)             ; P3 = compute (prev - m_{p-2})
     S_MOV_I             R16, F32_ZERO, CTRL_ALU(1)                  ; sum_d2 even
     S_MOV_I             R17, F32_ZERO, CTRL_ALU(1)                  ; sum_d2 odd
     S_MOV_I             R18, F32_ZERO, CTRL_ALU(1)                  ; sum_pd2 even
     S_MOV_I             R19, F32_ZERO, CTRL_ALU(1)                  ; sum_pd2 odd
     S_SHF_R_U32_I       R22, R4, 2, CTRL_ALU(1)                     ; D >> 2
-    S_MOV_R             R21, R0, CTRL_ALU(6)                        ; idx4 = tid
+    S_MOV_R             R21, R0, CTRL_YLD(12)                       ; idx4 = tid (P3 ready >= 18c!)
 .q28_er_r1_lp:
     S_ISETP_U32_R       CMP_GE, P0, R21, R22, CTRL_YLD(13)
     S_BRA               .q28_er_r1_dn, PRED_P0, CTRL_ALU(5)
@@ -2527,6 +2529,10 @@ k_loop_echolock_riccati_sm70:
     S_FFMA_R            R16, R25, R25, R16, CTRL_ALU(4)
     S_FFMA_R            R17, R26, R26, R17, CTRL_ALU(1)
     S_FFMA_R            R16, R27, R27, R16, CTRL_WAIT(4, 6)         ; wait bar 2
+    S_FSUB_R            R32, R28, R32, CTRL_ALU(1), PRED_P3         ; if flags&4: prev - m_{p-2}
+    S_FSUB_R            R33, R29, R33, CTRL_ALU(1), PRED_P3
+    S_FSUB_R            R34, R30, R34, CTRL_ALU(1), PRED_P3
+    S_FSUB_R            R35, R31, R35, CTRL_ALU(4), PRED_P3
     S_FFMA_R            R19, R32, R32, R19, CTRL_ALU(1)
     S_FFMA_R            R18, R33, R33, R18, CTRL_ALU(4)
     S_FFMA_R            R19, R34, R34, R19, CTRL_ALU(1)

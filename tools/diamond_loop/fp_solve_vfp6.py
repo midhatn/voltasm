@@ -29,12 +29,20 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from loop_adapter_vfp6 import (
-    LoopAdapterBundle,
-    LoopedHybridTransformer,
-    rms_fp32,
-    rms_norm_fp32,
-)
+try:
+    from .loop_adapter_vfp6 import (
+        LoopAdapterBundle,
+        LoopedHybridTransformer,
+        rms_fp32,
+        rms_norm_fp32,
+    )
+except ImportError:
+    from loop_adapter_vfp6 import (
+        LoopAdapterBundle,
+        LoopedHybridTransformer,
+        rms_fp32,
+        rms_norm_fp32,
+    )
 
 
 # =============================================================================

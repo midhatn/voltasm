@@ -37,8 +37,9 @@ extern g_batch_max, g_bench_batch, g_hgca_enabled, g_hgca_threads, g_bench_hgca
 extern g_tp_asym_mode, q38_run_bench_batch, q38_run_bench_hgca
 extern g_loop_path, g_loop_t, g_loop_cd_mode, g_loop_omega
 extern g_loop_echolock, g_loop_riccati, g_loop_chase, g_bench_loop
-extern g_loop_active, q38_loop_reset_seq, q38_loop_on_token
-extern q38_loop_print_stats, q38_run_bench_loop
+extern g_loop_active, q38_loop_reset_seq, q38_loop_reset_seq_empty
+extern q38_loop_feed_tokens, q38_loop_clip_prefill_chunk, q38_loop_ensure_compiled_t
+extern q38_loop_on_token, q38_loop_print_stats, q38_run_bench_loop
 %ifdef PROFILE_QMD
 extern q38_print_profile
 %endif
@@ -53,7 +54,7 @@ extern q38_dump_gdn_state
 %endif
 
 section .rodata
-m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--serve [host:port]] [--prefix-cache [MiB]] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--kv-q8|--kv-fp16] [--max-seq N] [--rope-fp64] [--embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-hgca]", 10, 0
+m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--serve [host:port]] [--prefix-cache [MiB]] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--kv-q8|--kv-fp16] [--max-seq N] [--rope-fp64] [--embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-hgca]", 10, 0
 m_fl_help:  db "--help", 0
 m_fl_h:     db "-h", 0
 m_def_p:    db "The capital of France is", 0
@@ -1390,9 +1391,7 @@ _start:
 .rep_vis_ok:
     mov     r12, rax
 .rep_no_rst:
-    lea     rdi, [rel prompt_buf]
-    mov     esi, r12d
-    call    q38_loop_reset_seq
+    call    q38_loop_reset_seq_empty
     cmp     dword [rel g_vis_n_images], 0
     je      .rep_no_vis
     call    q38_vision_encode_all
@@ -1503,6 +1502,11 @@ _start:
 .pp_cap8:
     mov     rax, 8
 .pp_sz3:
+    ; Looped mode: cap chunk <= 8 (exact DFlash2 tap ingest) & honor causal <think>/<\/think> boundaries!
+    lea     rdi, [prompt_buf + rbp*4]
+    mov     esi, eax
+    call    q38_loop_clip_prefill_chunk
+    mov     eax, eax
     push    rax
     lea     rdi, [prompt_buf + rbp*4]
     mov     esi, eax
@@ -1667,9 +1671,19 @@ _start:
     je      .df2_no_thk_brk
     cmp     dword [rel g_loop_cd_mode], 0
     je      .df2_no_thk_brk
-    cmp     r14d, [rel gg_tok_think_open]
+    mov     eax, [rel gg_tok_think_open]
+    test    eax, eax
+    jg      .df2_to_ok
+    mov     eax, 248068
+.df2_to_ok:
+    cmp     r14d, eax
     je      .df2_acc_done
-    cmp     r14d, [rel gg_tok_think_close]
+    mov     eax, [rel gg_tok_think_close]
+    test    eax, eax
+    jg      .df2_tc_ok
+    mov     eax, 248069
+.df2_tc_ok:
+    cmp     r14d, eax
     je      .df2_acc_done
 .df2_no_thk_brk:
     lea     rax, [rcx + 1]
@@ -1941,6 +1955,7 @@ _start:
     test    rax, rax
     jle     .die
     lea     r12, [rax + 1]
+    call    q38_loop_reset_seq_empty
     jmp     .turn_entry
 .turn_all_done:
     call    q38_loop_print_stats

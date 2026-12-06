@@ -37,15 +37,19 @@ global g_loop_in_think, g_loop_cd_think_steps, g_loop_cd_nonthink_steps
 global g_loop_st_va, g_loop_kv_va, g_loop_kv_q8_va
 global q38_loop_init, q38_loop_reset, q38_loop_shutdown
 global q38_loop_effective_t, q38_loop_mix_ns_salt
-global q38_loop_reset_seq, q38_loop_on_token, q38_loop_sync_conv_for_spec
+global q38_loop_reset_seq, q38_loop_reset_seq_empty, q38_loop_feed_tokens
+global q38_loop_clip_prefill_chunk, q38_loop_ensure_compiled_t
+global q38_loop_on_token, q38_loop_sync_conv_for_spec
 global q38_loop_forward_batch, q38_loop_spec_verify, q38_loop_spec_commit
 global q38_loop_print_stats, q38_run_bench_loop
 
-; --- Pushbuffer slots inside unused tail of G_CTRL_VA (0x0480..0x067F) ---
-%define CTRL_PB_LOOP_MAIN_OFF   0x0480
-%define CTRL_PB_LOOP_SPEC_OFF   0x0500
-%define CTRL_PB_LOOP_COMMIT_OFF 0x0580
-%define CTRL_PB_LOOP_BENCH_OFF  0x0600
+; --- Dedicated non-overlapping pushbuffer slots inside G_CTRL_VA (0x0600..0x087F) ---
+; (0x0480=VIS_TMP, 0x0500=HGCA_ONE, 0x0580=PBT; 0x0600..0x0FFF is 100% free before CTRL_SEM_OFF=0x1000!)
+%define CTRL_PB_LOOP_MAIN_OFF   0x0600
+%define CTRL_PB_LOOP_SPEC_OFF   0x0680
+%define CTRL_PB_LOOP_COMMIT_OFF 0x0700
+%define CTRL_PB_LOOP_BENCH_OFF  0x0780
+%define CTRL_PB_LOOP_VIS_OFF    0x0800
 
 ; --- Dedicated Looped QMD BAR1 slab (6 MiB = 6144 QMD slots per GPU) ---
 %define MAX_LOOP_QMDS           6144
@@ -244,6 +248,9 @@ lp_f_zero:       dd 0x00000000
 lp_f_one:        dd 0x3f800000
 lp_f_1e5:        dd 0x3727c5ac                  ; 1e-5f
 lp_f_1e6:        dd 0x358637bd                  ; 1e-6f
+lp_s_ext_dloop:  db ".dloop", 0
+lp_s_ext_st:     db ".safetensors", 0
+align 16
 
 section .data
 align 8
@@ -284,6 +291,9 @@ g_loop_nqmd:            resd 2
 g_loop_cur_gstart:      resd 2
 g_loop_main_first:      resq 2
 g_loop_main_last:       resq 2
+g_loop_main_l0_norm:    resq 2
+g_loop_compiled_t:      resd 1
+alignb 16
 g_loop_main_npatch:     resd 2
 g_loop_spec_first:      resq 2
 g_loop_spec_last:       resq 2
@@ -883,14 +893,38 @@ lp_parse_manifest:
     mov     [rsp + 8], edx                      ; key_len
     mov     rbx, rcx
 
-    ; Find start '{' of value object
-.pm_st_vo:
+    ; Skip ':' and whitespace, then check if value is '{' or non-object (e.g. "__metadata__":null)!
+.pm_st_col:
+    cmp     rbx, r13
+    jae     .pm_done
+    cmp     byte [rbx], ':'
+    je      .pm_st_col_ok
+    inc     rbx
+    jmp     .pm_st_col
+.pm_st_col_ok:
+    inc     rbx
+    mov     rdi, rbx
+    mov     rsi, r13
+    call    lp_skip_ws
+    mov     rbx, rax
     cmp     rbx, r13
     jae     .pm_done
     cmp     byte [rbx], '{'
     je      .pm_st_vo_ok
+    ; Non-object JSON value (e.g. "__metadata__": null): skip cleanly to ',' or '}'!
+.pm_st_skv:
+    cmp     rbx, r13
+    jae     .pm_done
+    mov     al, [rbx]
+    cmp     al, ','
+    je      .pm_st_skv_c
+    cmp     al, '}'
+    je      .pm_done
     inc     rbx
-    jmp     .pm_st_vo
+    jmp     .pm_st_skv
+.pm_st_skv_c:
+    inc     rbx
+    jmp     .pm_st_lp
 .pm_st_vo_ok:
     mov     r15, rbx                            ; obj start
     ; Find matching '}' of this value object
@@ -2744,6 +2778,10 @@ lp_emit_one_layer:
     cmp     dword [rsp + 16], 0
     jne     .el_skip_l0norm
     EMIT_Q  k_rmsnorm_batch_f16_q38, 1, 1, 256, 48, 0x400
+    cmp     dword [rsp + 28], 0
+    jne     .el_l0_nosave
+    mov     [g_loop_main_l0_norm + r13*8], rax
+.el_l0_nosave:
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_XF16_OFF]
     mov     [rdx + 0x160], r8
@@ -4182,8 +4220,15 @@ lp_build_graphs_for_rank:
     mov     r9, [r9 + r13*8]
     mov     [rdx + 0x160], rcx                  ; cur_exit_va = ACT_X_OFF
     lea     r8, [r9 + LP_SCR_PREV_S_OFF]
-    mov     [rdx + 0x168], r8                   ; prev_exit_va
-    mov     qword [rdx + 0x170], 0              ; prev_delta_va (0 when p==1; safe!)
+    mov     [rdx + 0x168], r8                   ; prev_exit_va = m_{p-1}
+    xor     r8d, r8d
+    mov     ecx, [rel g_loop_riccati]
+    cmp     ebx, 2
+    jl      .lbg_k6_pd_ok
+    lea     r8, [r9 + LP_SCR_PREVD_OFF]         ; m_{p-2} (for live Riccati prev_delta = m_{p-1} - m_{p-2}!)
+    or      ecx, 4                              ; bit2: prev_delta_va holds m_{p-2}
+.lbg_k6_pd_ok:
+    mov     [rdx + 0x170], r8                   ; prev_delta_va (0 on p==1; m_{p-2} on p>=2)
     lea     r8, [r9 + LP_SCR_METRICS_OFF]
     mov     [rdx + 0x178], r8                   ; metrics_out_va
     mov     r8, [rel g_cur_state_va]
@@ -4194,17 +4239,25 @@ lp_build_graphs_for_rank:
     mov     dword [rdx + 0x194], 3              ; min_riccati_pass = 3
     mov     dword [rdx + 0x198], 0              ; outlier_thresh = 8.0f
     mov     dword [rdx + 0x19c], 0              ; rho_guard = 0.58f
-    mov     ecx, [rel g_loop_riccati]
-    mov     [rdx + 0x1a0], ecx                  ; bit0 = enable Riccati damping
+    mov     [rdx + 0x1a0], ecx                  ; bit0=Riccati, bit2=m_{p-2} mode
     mov     rdi, rax
     mov     esi, PT_GRID_X_B
     call    add_patch
 .lbg_no_k6:
 
-    ; If another pass follows (p + 1 < T), copy m_p -> LP_SCR_PREV_S_OFF!
+    ; If another pass follows (p + 1 < T): shift m_{p-1} -> LP_SCR_PREVD_OFF (for Riccati) & m_p -> LP_SCR_PREV_S_OFF!
     lea     eax, [ebx + 1]
     cmp     eax, [rsp + 8]
     jge     .lbg_pass_nxt
+    mov     eax, [rel g_loop_echolock]
+    or      eax, [rel g_loop_riccati]
+    jz      .lbg_skip_prev2
+    lea     rax, [rel g_loop_scr_va]
+    mov     rdi, [rax + r13*8]
+    lea     rsi, [rdi + LP_SCR_PREV_S_OFF]
+    add     rdi, LP_SCR_PREVD_OFF
+    call    lp_emit_k4_copy
+.lbg_skip_prev2:
     lea     rax, [rel g_loop_scr_va]
     mov     rdi, [rax + r13*8]
     add     rdi, LP_SCR_PREV_S_OFF
@@ -4436,6 +4489,9 @@ lp_build_graphs_for_rank:
     jne     .lbg_pb_spec
     mov     esi, CTRL_PB_LOOP_MAIN_OFF
     mov     rdx, [g_loop_main_first + r13*8]
+    call    lp_write_pushbuf
+    mov     esi, CTRL_PB_LOOP_VIS_OFF
+    mov     rdx, [g_loop_main_l0_norm + r13*8]
     call    lp_write_pushbuf
     mfence
     mov     rax, [g_loop_main_last + r13*8]
@@ -4689,11 +4745,231 @@ q38_loop_mix_ns_salt:
     mov     ecx, [rel g_loop_riccati]
     shl     rcx, 41
     xor     rdi, rcx
+    mov     ecx, [rel g_loop_chase]
+    shl     rcx, 42
+    xor     rdi, rcx
     call    lp_splitmix64
     pop     rbx
     ret
 .mns_pass:
     mov     rax, rdi
+    ret
+
+
+; lp_has_suffix(rdi = str, rsi = suffix) -> eax = 1 if str ends with suffix else 0
+lp_has_suffix:
+    push    rbx
+    push    rbp
+    mov     rbx, rdi
+    mov     rbp, rsi
+    xor     ecx, ecx
+.hs_l1:
+    cmp     byte [rbx + rcx], 0
+    je      .hs_l2_init
+    inc     ecx
+    jmp     .hs_l1
+.hs_l2_init:
+    xor     edx, edx
+.hs_l2:
+    cmp     byte [rbp + rdx], 0
+    je      .hs_cmp
+    inc     edx
+    jmp     .hs_l2
+.hs_cmp:
+    cmp     ecx, edx
+    jb      .hs_no
+    sub     ecx, edx
+    lea     rdi, [rbx + rcx]
+    xor     ecx, ecx
+.hs_lp:
+    cmp     ecx, edx
+    jae     .hs_yes
+    mov     al, [rdi + rcx]
+    cmp     al, [rbp + rcx]
+    jne     .hs_no
+    inc     ecx
+    jmp     .hs_lp
+.hs_yes:
+    mov     eax, 1
+    pop     rbp
+    pop     rbx
+    ret
+.hs_no:
+    xor     eax, eax
+    pop     rbp
+    pop     rbx
+    ret
+
+; lp_strcmp(rdi = a, rsi = b) -> eax < 0 if a < b, 0 if eq, > 0 if a > b
+lp_strcmp:
+.sc_lp:
+    movzx   eax, byte [rdi]
+    movzx   edx, byte [rsi]
+    cmp     eax, edx
+    jne     .sc_diff
+    test    eax, eax
+    jz      .sc_eq
+    inc     rdi
+    inc     rsi
+    jmp     .sc_lp
+.sc_diff:
+    sub     eax, edx
+    ret
+.sc_eq:
+    xor     eax, eax
+    ret
+
+; lp_resolve_adapter_path(rdi = input_path) -> rax = resolved_path_ptr (or 0 if empty dir)
+; If input_path is a directory, scans via SYS_getdents64 preferring *.dloop then *.safetensors
+; (lexicographically first within the highest priority class) and writes "<dir>/<file>" into g_lp_path_buf.
+lp_resolve_adapter_path:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 4368                           ; [rsp+0..4095]=dirents, [rsp+4096..4351]=best_name(256B), [rsp+4352]=dir_fd, [rsp+4360]=best_prio
+    mov     r12, rdi                            ; orig input_path
+
+    ; Try openat(AT_FDCWD=-100, path, O_RDONLY|O_DIRECTORY=0x10000, 0)
+    mov     eax, 257                            ; SYS_openat
+    mov     rdi, -100                           ; AT_FDCWD
+    mov     rsi, r12
+    mov     edx, 0x10000                        ; O_RDONLY | O_DIRECTORY
+    xor     r10d, r10d
+    syscall
+    test    rax, rax
+    js      .rap_is_file                        ; not a directory (or open fails -> let mmap report)
+
+    mov     [rsp + 4352], rax                   ; dir_fd
+    mov     dword [rsp + 4360], 0               ; best_prio (0=none, 1=.safetensors, 2=.dloop)
+    mov     byte [rsp + 4096], 0                ; best_name[0] = 0
+
+.rap_rd_lp:
+    mov     eax, 217                            ; SYS_getdents64
+    mov     rdi, [rsp + 4352]
+    lea     rsi, [rsp + 0]
+    mov     edx, 4096
+    syscall
+    test    rax, rax
+    jle     .rap_rd_dn
+    mov     r13, rax                            ; nread
+    xor     ebx, ebx                            ; off = 0
+.rap_ent_lp:
+    cmp     rbx, r13
+    jae     .rap_rd_lp
+    movzx   ebp, word [rsp + rbx + 16]          ; d_reclen
+    test    ebp, ebp
+    jz      .rap_rd_dn
+    movzx   eax, byte [rsp + rbx + 18]          ; d_type
+    cmp     al, 4                               ; DT_DIR -> skip subdirectories
+    je      .rap_ent_nx
+    lea     r14, [rsp + rbx + 19]               ; d_name
+    cmp     byte [r14], '.'
+    je      .rap_ent_nx                         ; skip hidden / . / ..
+
+    ; Check suffix priority: 2=.dloop, 1=.safetensors
+    mov     rdi, r14
+    lea     rsi, [rel lp_s_ext_dloop]
+    call    lp_has_suffix
+    test    eax, eax
+    jnz     .rap_p2
+    mov     rdi, r14
+    lea     rsi, [rel lp_s_ext_st]
+    call    lp_has_suffix
+    test    eax, eax
+    jz      .rap_ent_nx
+    mov     r15d, 1
+    jmp     .rap_chk_best
+.rap_p2:
+    mov     r15d, 2
+.rap_chk_best:
+    cmp     r15d, [rsp + 4360]
+    jb      .rap_ent_nx
+    ja      .rap_take
+    ; Equal priority -> pick lexicographically smaller filename for determinism
+    mov     rdi, r14
+    lea     rsi, [rsp + 4096]
+    call    lp_strcmp
+    test    eax, eax
+    jge     .rap_ent_nx
+.rap_take:
+    mov     [rsp + 4360], r15d
+    lea     rdi, [rsp + 4096]
+    mov     rsi, r14
+    xor     ecx, ecx
+.rap_cpy_bn:
+    cmp     ecx, 255
+    jae     .rap_cpy_bn_z
+    mov     al, [rsi + rcx]
+    mov     [rdi + rcx], al
+    test    al, al
+    jz      .rap_ent_nx
+    inc     ecx
+    jmp     .rap_cpy_bn
+.rap_cpy_bn_z:
+    mov     byte [rdi + 255], 0
+.rap_ent_nx:
+    add     rbx, rbp
+    jmp     .rap_ent_lp
+
+.rap_rd_dn:
+    mov     eax, 3                              ; SYS_close
+    mov     rdi, [rsp + 4352]
+    syscall
+    cmp     dword [rsp + 4360], 0
+    je      .rap_empty
+
+    ; Assemble "<dir>/<best_name>" into g_lp_path_buf (< 1024 bytes)
+    lea     rdi, [rel g_lp_path_buf]
+    mov     rsi, r12
+    xor     ecx, ecx
+.rap_cd:
+    mov     al, [rsi + rcx]
+    test    al, al
+    jz      .rap_cd_dn
+    cmp     ecx, 760
+    jae     .rap_empty
+    mov     [rdi + rcx], al
+    inc     ecx
+    jmp     .rap_cd
+.rap_cd_dn:
+    test    ecx, ecx
+    jz      .rap_add_fn
+    cmp     byte [rdi + rcx - 1], '/'
+    je      .rap_add_fn
+    mov     byte [rdi + rcx], '/'
+    inc     ecx
+.rap_add_fn:
+    lea     rsi, [rsp + 4096]
+    xor     edx, edx
+.rap_cf:
+    mov     al, [rsi + rdx]
+    mov     [rdi + rcx], al
+    test    al, al
+    jz      .rap_ok_dir
+    inc     ecx
+    inc     edx
+    cmp     ecx, 1023
+    jb      .rap_cf
+    jmp     .rap_empty
+.rap_ok_dir:
+    lea     rax, [rel g_lp_path_buf]
+    jmp     .rap_ret
+.rap_empty:
+    xor     eax, eax
+    jmp     .rap_ret
+.rap_is_file:
+    mov     rax, r12
+.rap_ret:
+    add     rsp, 4368
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
     ret
 
 ; q38_loop_init() -> rax = 0 on success (or no-op if g_loop_path == 0), -1 on error
@@ -4708,6 +4984,7 @@ q38_loop_init:
 
     mov     dword [rel g_loop_active], 0
     mov     dword [rel g_loop_eff_t], 1
+    mov     dword [rel g_loop_compiled_t], 1
     mov     qword [rel g_loop_total_calls], 0
     mov     qword [rel g_loop_cd_think_steps], 0
     mov     qword [rel g_loop_cd_nonthink_steps], 0
@@ -4718,7 +4995,11 @@ q38_loop_init:
     test    rdi, rdi
     jz      .li_noop
 
-    ; 1. Open & mmap .dloop or .safetensors via loop_runtime.inc
+    ; 1. Resolve <path.dloop|dir> and open & mmap via loop_runtime.inc
+    call    lp_resolve_adapter_path
+    test    rax, rax
+    jz      .li_open_err
+    mov     rdi, rax
     lea     rsi, [rel g_loop_laf]
     call    loop_adapter_open_mmap
     test    eax, eax
@@ -4970,6 +5251,8 @@ q38_loop_init:
     cmp     r13d, 2
     jl      .li_gr_lp
 
+    mov     eax, [rel g_loop_eff_t]
+    mov     [rel g_loop_compiled_t], eax
     mov     dword [rel g_loop_active], 1
     call    q38_loop_reset
 
@@ -5113,7 +5396,8 @@ q38_loop_reset:
 q38_loop_sync_conv_for_spec:
     cmp     dword [rel g_loop_active], 0
     je      .lscv_ret
-    cmp     dword [rel g_loop_eff_t], 2
+    call    q38_loop_effective_t
+    cmp     eax, 2
     jl      .lscv_ret
     cmp     dword [rel g_conv_parity], 0
     je      .lscv_ret
@@ -5121,6 +5405,7 @@ q38_loop_sync_conv_for_spec:
     push    rbp
     push    r12
     push    r13
+    lea     ebp, [eax - 1]                      ; extra_passes (1..3)
     xor     r12d, r12d                          ; rank = 0, 1
 .lscv_dev:
     mov     edi, r12d
@@ -5128,8 +5413,6 @@ q38_loop_sync_conv_for_spec:
     mov     r13, [g_loop_st_va + r12*8]
     test    r13, r13
     jz      .lscv_dnxt
-    mov     ebp, [rel g_loop_eff_t]
-    dec     ebp                                 ; extra_passes (1..3)
     xor     ebx, ebx
 .lscv_plp:
     cmp     ebx, ebp
@@ -5161,6 +5444,181 @@ q38_loop_shutdown:
     call    loop_adapter_close
     mov     dword [rel g_loop_active], 0
 .ls_ret:
+    ret
+
+
+; q38_loop_ensure_compiled_t() -> eax = 0 or -1
+; Ensures compiled looped graphs match q38_loop_effective_t() when --serve requests a different loop_t!
+q38_loop_ensure_compiled_t:
+    cmp     dword [rel g_loop_active], 0
+    je      .ect_ok
+    call    q38_loop_effective_t
+    cmp     eax, 2
+    jl      .ect_ok
+    cmp     eax, [rel g_loop_compiled_t]
+    je      .ect_ok
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    mov     ebp, eax                            ; target_t (2..g_loop_eff_t)
+    xor     r13d, r13d
+.ect_rk:
+    mov     edi, r13d
+    call    gpu_set_active
+    cld
+    mov     rdi, [g_loop_qmd_va + r13*8]
+    xor     eax, eax
+    mov     rcx, (LOOP_QMD_SLAB_BYTES / 8)
+    rep     stosq
+    sfence
+    mov     rax, r13
+    imul    rax, G_STRIDE
+    lea     r12, [rel g_dev]
+    add     r12, rax
+    mov     rax, r13
+    xor     rax, 1
+    imul    rax, G_STRIDE
+    lea     rdi, [rel g_dev]
+    add     rdi, rax
+    mov     esi, ebp
+    call    lp_build_graphs_for_rank
+    test    eax, eax
+    js      .ect_err
+    inc     r13d
+    cmp     r13d, 2
+    jl      .ect_rk
+    mov     [rel g_loop_compiled_t], ebp
+    mov     dword [rel g_loop_last_main_B], 0
+    mov     dword [rel g_loop_last_spec_B], 0
+    xor     eax, eax
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+.ect_err:
+    mov     eax, -1
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+.ect_ok:
+    xor     eax, eax
+    ret
+
+; q38_loop_reset_seq_empty() -- resets token-ID <think> & EchoLock state to 0 without scanning future prompt tokens
+q38_loop_reset_seq_empty:
+    cmp     dword [rel g_loop_active], 0
+    je      .lrse_ret
+    lea     rdi, [rel g_loop_ctrl_ctx]
+    xor     esi, esi
+    call    loop_ctrl_reset_seq
+    lea     rdi, [rel g_loop_echo_st]
+    call    loop_echolock_reset
+    mov     dword [rel g_loop_in_think], 0
+.lrse_ret:
+    ret
+
+; q38_loop_feed_tokens(rdi = tok_ids_u32_ptr, esi = count) -- advances token-ID <think> state across prefix
+q38_loop_feed_tokens:
+    cmp     dword [rel g_loop_active], 0
+    je      .lft_ret
+    test    rdi, rdi
+    jz      .lft_ret
+    test    esi, esi
+    jle     .lft_ret
+    push    rbx
+    push    r12
+    push    r13
+    mov     r12, rdi
+    mov     r13d, esi
+    xor     ebx, ebx
+.lft_lp:
+    cmp     ebx, r13d
+    jae     .lft_dn
+    mov     edi, [r12 + rbx*4]
+    call    q38_loop_on_token
+    inc     ebx
+    jmp     .lft_lp
+.lft_dn:
+    pop     r13
+    pop     r12
+    pop     rbx
+.lft_ret:
+    ret
+
+; q38_loop_clip_prefill_chunk(rdi = chunk_tok_ptr, esi = chunk_len) -> eax = clipped_len
+; In looped mode (T >= 2):
+;   1. Caps prefill chunk to <= 8 tokens so DFlash2 tap ingestion NEVER loses overwritten rows!
+;   2. Tracks <think>/<\/think> causally right at token boundaries (zero premature LoopCD on pre-<think> prompt
+;      tokens and zero contamination of <|im_end|> prefix-cache checkpoints!).
+q38_loop_clip_prefill_chunk:
+    cmp     dword [rel g_loop_active], 0
+    je      .cpc_pass
+    push    rbx
+    push    r12
+    mov     r12, rdi                            ; tok_ptr
+    mov     ebx, esi                            ; orig_len
+    call    q38_loop_effective_t
+    cmp     eax, 2
+    jl      .cpc_pass_pop
+    cmp     ebx, 8
+    jbe     .cpc_len_ok
+    mov     ebx, 8
+.cpc_len_ok:
+    test    ebx, ebx
+    jle     .cpc_pass_pop
+    mov     r8d, [rel gg_tok_think_open]
+    test    r8d, r8d
+    jg      .cpc_to_ok
+    mov     r8d, 248068
+.cpc_to_ok:
+    mov     r9d, [rel gg_tok_think_close]
+    test    r9d, r9d
+    jg      .cpc_tc_ok
+    mov     r9d, 248069
+.cpc_tc_ok:
+    ; If tok[0] is <think> or </think>, flip state BEFORE forwarding tok[0] (causal parity with B=1 decode!)
+    mov     edi, [r12]
+    cmp     edi, r8d
+    je      .cpc_flip0
+    cmp     edi, r9d
+    jne     .cpc_scan
+.cpc_flip0:
+    push    r8
+    push    r9
+    call    q38_loop_on_token
+    pop     r9
+    pop     r8
+.cpc_scan:
+    ; Truncate chunk immediately BEFORE any subsequent <think> or </think> token at j >= 1!
+    mov     ecx, 1
+.cpc_slp:
+    cmp     ecx, ebx
+    jae     .cpc_ret_b
+    mov     edx, [r12 + rcx*4]
+    cmp     edx, r8d
+    je      .cpc_trunc
+    cmp     edx, r9d
+    je      .cpc_trunc
+    inc     ecx
+    jmp     .cpc_slp
+.cpc_trunc:
+    mov     ebx, ecx
+.cpc_ret_b:
+    mov     eax, ebx
+    pop     r12
+    pop     rbx
+    ret
+.cpc_pass_pop:
+    mov     eax, ebx
+    pop     r12
+    pop     rbx
+    ret
+.cpc_pass:
+    mov     eax, esi
     ret
 
 ; q38_loop_reset_seq(rdi = prompt_toks_u32_ptr, esi = n_prompt_toks)
@@ -5292,6 +5750,32 @@ q38_loop_forward_batch:
     mov     ebp, edx                            ; start_pos
     inc     qword [rel g_loop_total_calls]
 
+    ; Ensure compiled graph depth matches q38_loop_effective_t() (no silent depth mismatch!)
+    call    q38_loop_ensure_compiled_t
+    test    eax, eax
+    js      .lfb_err
+
+    ; Vision Layer-0 splice for multimodal looped chunks (0.00 ns when text-only!)
+    mov     dword [rel g_vis_chunk_spliced], 0
+    cmp     dword [rel g_vis_active], 0
+    je      .lfb_no_vis
+    mov     edi, ebp
+    mov     esi, r15d
+    call    vis_chunk_has_imgs
+    test    eax, eax
+    jz      .lfb_no_vis
+    mov     edi, r15d
+    mov     esi, ebp
+    mov     edx, [rel g_call_seq]
+    mov     ecx, [rel g_conv_parity]
+    xor     r8d, r8d
+    mov     r9,  r14
+    call    vis_splice_chunk_both
+    test    eax, eax
+    js      .lfb_err
+    mov     dword [rel g_vis_chunk_spliced], 1
+.lfb_no_vis:
+
     ; Resolve active LoopCD-Hidden omega (0.0f outside <think> or when --loop-cd off!)
     call    lp_resolve_cur_omega
     mov     [rsp + 0], eax                      ; omega_f32_bits
@@ -5331,10 +5815,20 @@ q38_loop_forward_batch:
     or      dword [rbx + 5*4],  QMD_DW5_INV_CONST
     or      dword [rbx + 33*4], QMD_DW33_CBUF0_INV
 
-    ; Patch dynamic LoopCD-Hidden omega into K4 QMD
+    ; When Vision spliced Layer 0, head QMD is L0 norm (invalidate CBUF0 there too!)
+    cmp     dword [rel g_vis_chunk_spliced], 0
+    je      .lfb_no_vl0inv
+    mov     rbx, [g_loop_main_l0_norm + r13*8]
+    or      dword [rbx + 5*4],  QMD_DW5_INV_CONST
+    or      dword [rbx + 33*4], QMD_DW33_CBUF0_INV
+.lfb_no_vl0inv:
+
+    ; Patch dynamic LoopCD-Hidden omega into K4 QMD + invalidate constant cache!
     mov     rbx, [g_loop_cd_qmd + r13*8]
     mov     eax, [rsp + 0]
     mov     [rbx + QSLOT_CBUF_OFF + 0x188], eax
+    or      dword [rbx + 5*4],  QMD_DW5_INV_CONST
+    or      dword [rbx + 33*4], QMD_DW33_CBUF0_INV
 
     ; Patch B-dependent grids if B changed!
     cmp     r15d, [rel g_loop_last_main_B]
@@ -5368,18 +5862,28 @@ q38_loop_forward_batch:
     xor     dword [rel g_conv_parity], 1
     sfence
 
-    ; Submit Dual-V100 pushbuffers concurrently
+    ; Submit Dual-V100 pushbuffers concurrently (CTRL_PB_LOOP_VIS_OFF when Vision spliced!)
     xor     edi, edi
     call    gpu_set_active
     mov     rdi, [rel g_dev + G_CTRL_VA]
-    add     rdi, CTRL_PB_LOOP_MAIN_OFF
+    mov     rax, CTRL_PB_LOOP_MAIN_OFF
+    cmp     dword [rel g_vis_chunk_spliced], 0
+    je      .lfb_pb0_ok
+    mov     rax, CTRL_PB_LOOP_VIS_OFF
+.lfb_pb0_ok:
+    add     rdi, rax
     mov     esi, 8
     call    gpu_submit_compute
 
     mov     edi, 1
     call    gpu_set_active
     mov     rdi, [rel g_dev + G_STRIDE + G_CTRL_VA]
-    add     rdi, CTRL_PB_LOOP_MAIN_OFF
+    mov     rax, CTRL_PB_LOOP_MAIN_OFF
+    cmp     dword [rel g_vis_chunk_spliced], 0
+    je      .lfb_pb1_ok
+    mov     rax, CTRL_PB_LOOP_VIS_OFF
+.lfb_pb1_ok:
+    add     rdi, rax
     mov     esi, 8
     call    gpu_submit_compute
 
@@ -5487,6 +5991,8 @@ q38_loop_spec_verify:
     mov     rbx, [g_loop_spec_cd_qmd + r13*8]
     mov     eax, [rsp + 0]
     mov     [rbx + QSLOT_CBUF_OFF + 0x188], eax
+    or      dword [rbx + 5*4],  QMD_DW5_INV_CONST
+    or      dword [rbx + 33*4], QMD_DW33_CBUF0_INV
 
     cmp     r15d, [rel g_loop_last_spec_B]
     je      .lsv_pt_done
@@ -5770,6 +6276,7 @@ bl_d_one:       dq 1.0
 bl_d_8:         dq 8.0
 bl_d_128:       dq 128.0
 bl_d_5120:      dq 5120.0
+align 16
 bl_abs_mask64:  dq 0x7fffffffffffffff, 0x7fffffffffffffff
 
 bl_tree15_par:  dd -1, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 0
@@ -7998,6 +8505,37 @@ q38_run_bench_loop:
     mov     rdx, 61440
     call    gpu_dma_copy
 
+    ; Upload K6 Riccati contraction test vectors: m1=0.0f (BL_OUT_LEG_OFF), m2=1.0f (BL_OUT_V2_OFF), m3=3.0f (BL_LN_OUT_OFF)
+    ; -> ||m3-m2||=2*sqrt(D) > 0.58*||m2-m1|| -> damped in-place to 1.58f, metrics[3]=1.0f!
+    mov     rdi, r15
+    xor     eax, eax
+    mov     ecx, DIM
+    cld
+    rep     stosd
+    sfence
+    lea     rdi, [r14 + BL_OUT_LEG_OFF]
+    mov     rsi, r15
+    mov     rdx, (DIM * 4)
+    call    gpu_dma_copy
+    mov     rdi, r15
+    mov     eax, 0x3f800000                     ; 1.0f
+    mov     ecx, DIM
+    rep     stosd
+    sfence
+    lea     rdi, [r14 + BL_OUT_V2_OFF]
+    mov     rsi, r15
+    mov     rdx, (DIM * 4)
+    call    gpu_dma_copy
+    mov     rdi, r15
+    mov     eax, 0x40400000                     ; 3.0f
+    mov     ecx, DIM
+    rep     stosd
+    sfence
+    lea     rdi, [r14 + BL_LN_OUT_OFF]
+    mov     rsi, r15
+    mov     rdx, (DIM * 4)
+    call    gpu_dma_copy
+
     call    bl_reset_bench_graph
     EMIT_Q  k_loop_gdn_chase_decay_sm70, 96, 1, 256, 48, 0
     lea     rcx, [r14 + BL_TWY_SSM_OFF]
@@ -8022,27 +8560,28 @@ q38_run_bench_loop:
     mov     dword [rdx + 0x1b0], LOOP_GDN_CONV_CORE_PASS_BYTES
     mov     dword [rdx + 0x1b4], 61440
 
-    ; K6 EchoLock + Riccati metrics on B=1
+    ; K6 EchoLock + live Riccati contraction damping (flags=5: Riccati + m_{p-2} mode, pass=3)
     EMIT_Q  k_loop_echolock_riccati_sm70, 1, 1, 256, 64, 0x200
-    lea     rcx, [r14 + BL_X_OFF]
-    mov     [rdx + 0x160], rcx
-    lea     rcx, [r14 + BL_S_OFF]
-    mov     [rdx + 0x168], rcx
-    mov     qword [rdx + 0x170], 0
+    lea     rcx, [r14 + BL_LN_OUT_OFF]
+    mov     [rdx + 0x160], rcx                  ; cur = m3 (3.0f -> damped in-place to 1.58f)
+    lea     rcx, [r14 + BL_OUT_V2_OFF]
+    mov     [rdx + 0x168], rcx                  ; prev = m2 (1.0f)
+    lea     rcx, [r14 + BL_OUT_LEG_OFF]
+    mov     [rdx + 0x170], rcx                  ; m_{p-2} = m1 (0.0f)
     lea     rcx, [r14 + BL_BAL_MET_OFF]
     mov     [rdx + 0x178], rcx
     mov     qword [rdx + 0x180], 0
     mov     dword [rdx + 0x188], DIM
     mov     dword [rdx + 0x18c], 1
-    mov     dword [rdx + 0x190], 1
-    mov     dword [rdx + 0x194], 3
+    mov     dword [rdx + 0x190], 3              ; pass_idx = 3
+    mov     dword [rdx + 0x194], 3              ; min_riccati_pass = 3
     mov     dword [rdx + 0x198], 0
-    mov     dword [rdx + 0x19c], 0
-    mov     dword [rdx + 0x1a0], 0
+    mov     dword [rdx + 0x19c], 0              ; default rho_guard = 0.58f
+    mov     dword [rdx + 0x1a0], 5              ; bit0=Riccati, bit2=m_{p-2} mode
     mov     edi, 1
     call    bl_finish_and_run_single
 
-    ; Read back K5 SSM head-0, K5 conv_dst, K6 metrics
+    ; Read back K5 SSM head-0, K5 conv_dst, K6 metrics, and K6 damped m3 vector!
     mov     rdi, r15
     lea     rsi, [r14 + BL_TWY_SSM_OFF]
     mov     rdx, (128 * 128 * 4)
@@ -8054,6 +8593,10 @@ q38_run_bench_loop:
     lea     rdi, [r15 + 0x40000]
     lea     rsi, [r14 + BL_BAL_MET_OFF]
     mov     rdx, 16
+    call    gpu_dma_copy
+    lea     rdi, [r15 + 0x41000]
+    lea     rsi, [r14 + BL_LN_OUT_OFF]
+    mov     rdx, (DIM * 4)
     call    gpu_dma_copy
 
     xorpd   xmm6, xmm6
@@ -8103,13 +8646,31 @@ q38_run_bench_loop:
     movsd   xmm0, [rel bl_res_f64 + 160]
     ucomisd xmm0, [rel bl_d_tol1e5]
     jae     .bl_t5_bad
-    ; Verify K6 sr_clean is finite and > 0
+    ; Verify K6 sr_clean finite > 0, Riccati damped == 1.0f, and |m3_new[i] - 1.58f| < 1e-5!
     mov     eax, [r15 + 0x40000]
     and     eax, 0x7fffffff
     cmp     eax, 0x7f800000
     jae     .bl_t5_bad
     test    eax, eax
     jz      .bl_t5_bad
+    cmp     dword [r15 + 0x40000 + 12], 0x3f800000 ; metrics[3] == 1.0f (damped!)
+    jne     .bl_t5_bad
+    mov     eax, 0x3fca3d71                     ; 1.58f
+    movd    xmm5, eax
+    cvtss2sd xmm5, xmm5
+    xorpd   xmm6, xmm6
+    movapd  xmm3, [rel bl_abs_mask64]
+    xor     ecx, ecx
+.bl_k6_dchk:
+    cvtss2sd xmm0, [r15 + 0x41000 + rcx*4]
+    subsd   xmm0, xmm5
+    andpd   xmm0, xmm3
+    maxsd   xmm6, xmm0
+    inc     ecx
+    cmp     ecx, DIM
+    jl      .bl_k6_dchk
+    ucomisd xmm6, [rel bl_d_tol1e5]
+    jae     .bl_t5_bad
     lea     rdi, [rel msg_bl_pass]
     call    sys_write_str
     jmp     .bl_summary
