@@ -123,7 +123,13 @@ instruction slots.
   `mean_abs_err = 0.003138` (`max_abs_err = 0.125774`) solely because the GPU `IDP4A` kernel
   quantizes `Q` to INT8, whereas `HGCA-Exact` matches an exact FP64 reference to `< 1e-4`.
 - **Single-Connection Loop in `--serve`:** The pure-NASM HTTP/1.1 server processes requests
-  sequentially on a single worker loop (with non-blocking `poll` + Slowloris `408` timeouts and
-  multi-turn DDR4 Hybrid URC reuse) rather than dispatching concurrent HTTP clients into the
-  `--batch-max N` continuous-batching scheduler; `--bench-batch` exercises multi-slot `B=2..16`
-  continuous batching, Sarathi, `TETRIS`, and `ReplaySSM` directly on Dual-V100.
+  sequentially on a single worker loop (with non-blocking `poll` + Slowloris `408` timeouts,
+  early GPU abort on `stop` / client disconnect, and multi-turn DDR4 Hybrid URC reuse) rather than
+  dispatching concurrent HTTP clients into the `--batch-max N` continuous-batching scheduler;
+  `--bench-batch` exercises multi-slot `B=2..16` continuous batching, Sarathi, `TETRIS`, and
+  `ReplaySSM` directly on Dual-V100 (V100-FP6-Diamond + `Q8_0_64` KV required).
+- **Standalone / Probe Scope of `--hgca` & `--tp-asym auto`:** `q38_hgca_attention_mt` (`--hgca` /
+  `--bench-hgca`) is verified via live Layer-63 GPU parity and DDR4 roofline sweeps, and is not yet
+  auto-wired as an automatic GPU-to-CPU KV eviction fallback during `--serve`. Similarly,
+  `--tp-asym auto` measures the startup Dual-V100 `COPY4` HBM2 bandwidth ratio and enforces the
+  `r >= 1.030` crossover guard, while the weight loader itself remains symmetric (`8704/8704`).

@@ -776,6 +776,10 @@ _start:
     jge     .usage
     mov     rdi, [r13 + rbx*8]
     call    parse_u64
+    test    rax, rax
+    jz      .usage
+    cmp     rax, 256
+    ja      .usage
     mov     [rel cfg_max_body_mb], eax
     jmp     .arg_next
 .chk_pfx:
@@ -795,6 +799,10 @@ _start:
     ja      .arg_next
     mov     rbx, rcx
     call    parse_u64
+    test    rax, rax
+    jz      .usage
+    cmp     rax, 262144
+    ja      .usage
     mov     [rel g_pfx_budget_mib], eax
     jmp     .arg_next
 .chk_bmax:
@@ -808,10 +816,10 @@ _start:
     jge     .usage
     mov     rdi, [r13 + rbx*8]
     call    parse_u64
+    test    rax, rax
+    jz      .usage
     cmp     rax, 16
-    jbe     .bm_ok
-    mov     rax, 16
-.bm_ok:
+    ja      .usage
     mov     [rel g_batch_max], eax
     jmp     .arg_next
 .chk_bbat:
@@ -841,6 +849,10 @@ _start:
     jge     .usage
     mov     rdi, [r13 + rbx*8]
     call    parse_u64
+    test    rax, rax
+    jz      .usage
+    cmp     rax, 72
+    ja      .usage
     mov     [rel g_hgca_threads], eax
     jmp     .arg_next
 .chk_bhgc:
@@ -896,13 +908,18 @@ _start:
     lea     rsi, [rel m_fl_dst]
     call    str_eq
     test    rax, rax
-    jz      .arg_next
+    jz      .chk_unknown_fl
     inc     rbx
     cmp     rbx, r12
     jge     .usage
     mov     rax, [r13 + rbx*8]
     mov     [rel cfg_dst_path], rax
+    jmp     .arg_next
 %endif
+.chk_unknown_fl:
+    ; Fail closed on any unrecognized -* / --* flag (incl. removed --vision-resident!)
+    cmp     byte [r14], '-'
+    je      .usage
 .arg_next:
     inc     rbx
     jmp     .arg_lp

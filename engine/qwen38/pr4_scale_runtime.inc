@@ -47,8 +47,8 @@
 %define PFX_STAGE_TOTAL_BYTES   0x600000
 
 ; Per-slot free tail inside each 80 MiB ST_TOTAL_BYTES slab (0x4DD0000..0x4FFFFFF = 2.18 MiB FREE!)
-%define ST_SLOT_SYNC_OFF        0x4E00000   ; 10 KiB private per-slot GDN sync_va
-%define ST_SLOT_STATE_OFF       0x4E10000   ; 256 B  private per-slot state_va
+%define ST_SLOT_SYNC_OFF        0x4E00000   ; 4 x 16 KiB = 64 KiB private per-slot/per-subchunk GDN sync_va
+%define ST_SLOT_STATE_OFF       0x4E10000   ; 256 B  private per-slot state_va (4 x 64 B sub-chunks)
 
 ; Continuous batching QMD arena & static pushbuffer offset inside G_CTRL_VA
 %define PBT_MAX_QMDS            4096
@@ -111,8 +111,8 @@ m_asym_h1:      db "[TP-Asym] Dual-V100 NVC3B5 HBM2 probe: GPU0=", 0
 m_asym_h2:      db " GB/s, GPU1=", 0
 m_asym_h3:      db " GB/s, ratio=", 0
 m_asym_sym:     db " (< 1.030 guard) -> staying symmetric (8704/8704)", 10, 0
-m_asym_84:      db " (>= 1.030) -> asymmetric MLP split (8448/8960)", 10, 0
-m_asym_81:      db " (>= 1.095) -> asymmetric MLP split (8192/9216)", 10, 0
+m_asym_84:      db " (>= 1.030) -> recommended 8448/8960 (symmetric 8704/8704 loader active)", 10, 0
+m_asym_81:      db " (>= 1.095) -> recommended 8192/9216 (symmetric 8704/8704 loader active)", 10, 0
 
 m_pbt_init1:    db "[Batch] Continuous batching engine ready (batch_max=", 0
 m_pbt_init2:    db ", BN16/BN32 HMMA, +", 0
@@ -127,7 +127,8 @@ m_pbt_row6:     db "/16 BIT-EXACT)", 10, 0
 m_pbt_sar1:     db "  Sarathi (C_prefill=16 + B_decode=8, B_tot=24, BN32): ", 0
 m_pbt_sar2:     db " ms/step -> ", 0
 m_pbt_sar3:     db " tok/s agg (decode_parity=", 0
-m_pbt_sar4:     db "/8 BIT-EXACT)", 10, 0
+m_pbt_sar4:     db "/8, prefill_parity=", 0
+m_pbt_sar5:     db "/1 BIT-EXACT)", 10, 0
 m_pbt_tet1:     db "  TETRIS uneven verify (K={4,3,2,1}, B_tot=10, BN16): ", 0
 m_pbt_tet2:     db " ms/step (parity=", 0
 m_pbt_tet3:     db "/4 BIT-EXACT)", 10, 0
@@ -136,7 +137,7 @@ m_pbt_rpl2:     db " ms (post-rollback next_tok=", 0
 m_pbt_rpl3:     db ", ref=", 0
 m_pbt_rpl4:     db ", BIT-EXACT=", 0
 m_pbt_rpl5:     db ")", 10, 0
-m_pbt_need_dia: db "[ERR] --bench-batch requires V100-FP6 Diamond model (QT_VFP6_RD32 / QT_I8G64_RD32)", 10, 0
+m_pbt_need_dia: db "[ERR] Continuous batching (--batch-max > 1 / --bench-batch) requires V100-FP6 Diamond model with Q8_0_64 KV", 10, 0
 
 m_hgca_init1:   db "[HGCA-Exact] Initialized ", 0
 m_hgca_init2:   db "-thread AVX2+FMA worker pool (zero-libc SYS_clone+futex)", 10, 0
@@ -1010,11 +1011,20 @@ q38_pfx_lookup_and_restore:
     mov     [rel g_pfx_last_cached_toks], eax
     mov     [rel g_pfx_last_slot_id], r12d
 
-    ; Restore persisted M-RoPE delta
+    ; Restore clean 1D RoPE if this is a text-only warm cache hit after an earlier multimodal turn!
+    cmp     dword [rel g_vis_n_images], 0
+    jne     .plr_keep_mrope
+    call    q38_vision_restore_rope1d
+.plr_keep_mrope:
+    ; Restore persisted M-RoPE delta: pfx_slot_get_rope_delta(ctx [rdi], slot_id [esi], i32 *out [rdx]) -> 0 OK / -1 ERR
     lea     rdi, [rel g_pfx_ctx]
     mov     esi, r12d
+    lea     rdx, [rel g_vis_rope_delta]
     call    pfx_slot_get_rope_delta
-    mov     [rel g_vis_rope_delta], eax
+    test    eax, eax
+    jns     .plr_rd_ok
+    mov     dword [rel g_vis_rope_delta], 0
+.plr_rd_ok:
 
     mov     eax, [rsp + 4]
     jmp     .plr_ret
@@ -1089,26 +1099,9 @@ q38_pfx_save_checkpoint:
     call    pfx_set_rope_delta
     pop     r8
 
-    ; Compute start_blk = parent COW-shared full blocks (avoid redundant D2H DMA!)
-    mov     dword [rsp + 20], 0
-    mov     eax, [rsp + 16]
-    cmp     eax, PFX_INVALID_ID
-    je      .psc_do_ins
-    cmp     eax, [rel g_pfx_ctx + PFX_CTX_MAX_SLOTS]
-    jae     .psc_do_ins
-    mov     rcx, rax
-    imul    rcx, PFX_SL_SIZE
-    add     rcx, [rel g_pfx_ctx + PFX_CTX_SLOTS_PTR]
-    cmp     dword [rcx + PFX_SL_STATE], PFX_SLOT_FREE
-    je      .psc_do_ins
-    mov     rdx, [rcx + PFX_SL_NS_SALT]
-    cmp     rdx, [rel g_pfx_ctx + PFX_CTX_NS_SALT]
-    jne     .psc_do_ins
-    mov     edx, [rcx + PFX_SL_TOK_LEN]
-    cmp     edx, [rsp + 8]
-    jae     .psc_do_ins
-    shr     edx, 6                          ; floor(parent.tok_len / 64)
-    mov     [rsp + 20], edx
+    ; Snapshot cumulative COW-shared KV blocks before insert so start_blk is GUARANTEED
+    ; to equal the exact number of blocks shared by pfx_insert_checkpoint_cow (never skipping fresh blocks!).
+    mov     r15, [rel g_pfx_ctx + PFX_CTX_COW_SAVED_BLKS]
 
 .psc_do_ins:
     ; Insert checkpoint with PFX_SLF_DMA_INFLIGHT set atomically (keep 16B alignment: sub 8 + push r8 = 16B)!
@@ -1126,6 +1119,9 @@ q38_pfx_save_checkpoint:
     test    eax, eax
     js      .psc_ret
     mov     r12d, eax                       ; slot_id
+    mov     rax, [rel g_pfx_ctx + PFX_CTX_COW_SAVED_BLKS]
+    sub     rax, r15
+    mov     [rsp + 20], eax                 ; exact start_blk actually COW-shared!
 
     call    sys_clock_ns
     mov     [rsp + 24], rax
@@ -1607,6 +1603,12 @@ q38_batch_init_engine:
     push    r13
     sub     rsp, 16
 
+    ; Continuous batching QMD graph dispatches BN16/32 VFP6+I8G64 + Q8_0_64 FlashDecode; fail closed on GGUF/FP16 KV!
+    cmp     dword [rel q38_gpu_lmhead + GSLOT_QTYPE], QT_I8G64_RD32
+    jne     .pbi_unsupported
+    cmp     dword [rel g_kv_q8], 0
+    je      .pbi_unsupported
+
     mov     eax, [rel g_batch_max]
     cmp     eax, PAR_MAX_BATCH
     jbe     .pbi_cap_ok
@@ -1705,6 +1707,9 @@ q38_batch_init_engine:
 
     xor     eax, eax
     jmp     .pbi_ret
+.pbi_unsupported:
+    lea     rdi, [rel m_pbt_need_dia]
+    call    sys_write_str
 .pbi_fail:
     mov     rax, -1
 .pbi_ret:
@@ -1820,11 +1825,11 @@ q38_batch_clone_slot_gpu:
     mov     r12d, edi                       ; src
     mov     r13d, esi                       ; dst
 
-    ; Zero 16 KiB in g_zero_stage for dst's fresh private sync_va
+    ; Zero 64 KiB in g_zero_stage for dst's 4 private sub-chunk sync_va banks
     cld
     mov     rdi, [rel g_zero_stage]
     xor     eax, eax
-    mov     rcx, 2048
+    mov     rcx, 8192
     rep     stosq
     sfence
 
@@ -1909,14 +1914,14 @@ q38_batch_clone_slot_gpu:
     sub     r8, rcx
     jmp     .bcs_kv_lp
 .bcs_kv_dn:
-    ; 3. Zero dst private sync_va (+0x4E00000, 16 KiB)
+    ; 3. Zero dst 4 private sub-chunk sync_va banks (+0x4E00000, 64 KiB)
     mov     edi, ebx
     mov     esi, r13d
     call    pbt_slot_st_va
     lea     rdx, [rax + ST_SLOT_SYNC_OFF]
     mov     rsi, [rel g_zero_stage]
     mov     rdi, r14
-    mov     ecx, 16384
+    mov     ecx, 65536
     call    ace_pb_emit_dma_1d_bare
     mov     r14, rax
 
@@ -2395,8 +2400,14 @@ pbt_build_graph:
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_BUFB_OFF]
     mov     [rdx + 0x1c8], r8               ; qk_buf_va (64 KiB L2 scratch)
+    ; Each Sarathi sub-chunk (0..3 for K_s<=32) gets a disjoint 16 KiB sync_va bank inside
+    ; [ST_SLOT_SYNC_OFF .. ST_SLOT_STATE_OFF) so sub_idx=0 and sub_idx=1 NEVER race on
+    ; monotonic L2 barrier epochs across GDN layers 0..47!
+    mov     r10d, [rsp + 60]
+    shl     r10, 14
     lea     r8, [rax + ST_SLOT_SYNC_OFF]
-    mov     [rdx + 0x1d0], r8               ; slot-private sync_va!
+    add     r8, r10
+    mov     [rdx + 0x1d0], r8               ; slot+subchunk-private sync_va!
     ; If Sarathi sub-chunk > 0, use state_va + sub_idx * 64!
     mov     r10d, [rsp + 60]
     shl     r10, 6
@@ -3113,11 +3124,10 @@ q38_batch_forward_ragged:
     mov     dword [r15 + 8],  0
     mov     dword [r15 + 12], 0
     mov     dword [r15 + 16], eax           ; B_sub (1..8)
-    mov     dword [r15 + 20], r11d          ; call_seq
+    mov     dword [r15 + 20], r11d          ; call_seq (same per-step cseq across disjoint sub_idx sync banks!)
     mov     dword [r15 + 24], edx           ; conv_parity
     mov     dword [r15 + 28], 0
     add     r10d, eax
-    inc     r11d
     xor     edx, 1
     sub     r9d, eax
     add     r15, 64
@@ -3203,11 +3213,12 @@ q38_batch_forward_ragged:
     mov     r9d, [rdx + rbx*4]
     lea     rax, [rel g_pbt_slot_pos]
     add     [rax + r8*4], r9d
-    ; Number of sub-chunks = ceil(K_s / 8)
+    ; Advance per-slot cseq by 1 (disjoint sub-chunk sync banks keep epochs strictly monotonic!)
+    lea     rax, [rel g_pbt_slot_cseq]
+    inc     dword [rax + r8*4]
+    ; Flip conv_parity by (ceil(K_s / 8) & 1)
     lea     r10d, [r9d + 7]
     shr     r10d, 3
-    lea     rax, [rel g_pbt_slot_cseq]
-    add     [rax + r8*4], r10d
     and     r10d, 1
     lea     rax, [rel g_pbt_slot_cpar]
     xor     [rax + r8*4], r10d
@@ -3331,10 +3342,10 @@ q38_run_bench_batch:
 
     lea     r12, [rel g_pbt_ref_toks]
     mov     [r12 + 0], eax
-    mov     r13d, 1                         ; step = 1..15
-    mov     r14d, 8                         ; pos = 8..22
+    mov     r13d, 1                         ; step = 1..16 (17 ref tokens -> genuinely verify ALL 16 batch steps!)
+    mov     r14d, 8                         ; pos = 8..23
 .rbb_ref_lp:
-    cmp     r13d, 16
+    cmp     r13d, 17
     jae     .rbb_ref_dn
     lea     rdi, [r12 + r13*4 - 4]
     mov     esi, 1
@@ -3379,7 +3390,7 @@ q38_run_bench_batch:
     cld
     mov     rdi, [rel g_zero_stage]
     xor     eax, eax
-    mov     rcx, 2048
+    mov     rcx, 8192
     rep     stosq
     sfence
     xor     edi, edi
@@ -3387,14 +3398,14 @@ q38_run_bench_batch:
     mov     rdi, [rel g_dev + G_ST_VA]
     add     rdi, ST_SLOT_SYNC_OFF
     mov     rsi, [rel g_zero_stage]
-    mov     rdx, 16384
+    mov     rdx, 65536
     call    gpu_dma_copy
     mov     edi, 1
     call    gpu_set_active
     mov     rdi, [rel g_dev + G_STRIDE + G_ST_VA]
     add     rdi, ST_SLOT_SYNC_OFF
     mov     rsi, [rel g_zero_stage]
-    mov     rdx, 16384
+    mov     rdx, 65536
     call    gpu_dma_copy
 
     ; Clone slot 0 -> slots 1..B-1 via fast HBM2 D2D (< 0.25 ms each!)
@@ -3434,12 +3445,23 @@ q38_run_bench_batch:
     test    eax, eax
     js      .rbb_fail
 
-    xor     r13d, r13d                      ; parity match count (out of 16 steps)
-    mov     eax, [rel g_pbt_bench_out]
-    cmp     eax, [rel g_pbt_ref_toks + 4]
-    jne     .rbb_s0_done
-    inc     r13d
-.rbb_s0_done:
+    ; Verify ALL B slots on step 0 against ref_toks[1] (genuine full-batch check!)
+    xor     r13d, r13d                      ; parity match count (out of 16 real checked steps!)
+    mov     ebp, [rel g_pbt_ref_toks + 4]
+    lea     r8, [rel g_pbt_bench_out]
+    xor     ebx, ebx
+    mov     ecx, 1
+.rbb_s0_chk:
+    cmp     ebx, r15d
+    jae     .rbb_s0_dn
+    cmp     [r8 + rbx*4], ebp
+    je      .rbb_s0_ok
+    xor     ecx, ecx
+.rbb_s0_ok:
+    inc     ebx
+    jmp     .rbb_s0_chk
+.rbb_s0_dn:
+    add     r13d, ecx
     ; Feed step 0 output to all B slots
     lea     r8, [rel g_pbt_bench_out]
     lea     r9, [rel g_pbt_bench_toks]
@@ -3468,9 +3490,7 @@ q38_run_bench_batch:
     call    q38_batch_forward_ragged
     test    eax, eax
     js      .rbb_fail
-    ; Verify ALL B slots match ref_toks[step+1] (if step < 15)
-    cmp     r14d, 15
-    jae     .rbb_st_adv
+    ; Verify ALL B slots match ref_toks[step+1] for ALL 15 timed steps (steps 1..15 -> ref_toks[2..16])!
     lea     r8, [rel g_pbt_ref_toks]
     mov     ebp, [r8 + r14*4 + 4]
     lea     r8, [rel g_pbt_bench_out]
@@ -3505,10 +3525,6 @@ q38_run_bench_batch:
 .rbb_st_dn:
     call    sys_clock_ns
     sub     rax, [rsp + 0]
-    ; Count step 15 as match if step 0..14 all matched (15 checked + 1 initial = 16)
-    cmp     r13d, 15
-    jne     .rbb_pr_row
-    inc     r13d
 .rbb_pr_row:
     ; Print row: B=N (tile=BN16): XX.XX ms/step -> XXX.XX tok/s agg (parity_vs_B1=16/16 BIT-EXACT)
     push    rax
@@ -3580,7 +3596,7 @@ q38_run_bench_batch:
     cld
     mov     rdi, [rel g_zero_stage]
     xor     eax, eax
-    mov     rcx, 2048
+    mov     rcx, 8192
     rep     stosq
     sfence
     xor     edi, edi
@@ -3588,14 +3604,14 @@ q38_run_bench_batch:
     mov     rdi, [rel g_dev + G_ST_VA]
     add     rdi, ST_SLOT_SYNC_OFF
     mov     rsi, [rel g_zero_stage]
-    mov     rdx, 16384
+    mov     rdx, 65536
     call    gpu_dma_copy
     mov     edi, 1
     call    gpu_set_active
     mov     rdi, [rel g_dev + G_STRIDE + G_ST_VA]
     add     rdi, ST_SLOT_SYNC_OFF
     mov     rsi, [rel g_zero_stage]
-    mov     rdx, 16384
+    mov     rdx, 65536
     call    gpu_dma_copy
     mov     ebx, 1
 .rbb_sar_cl:
@@ -3658,13 +3674,26 @@ q38_run_bench_batch:
     xor     ebx, ebx
 .rbb_sar_chk:
     cmp     ebx, 8
-    jae     .rbb_sar_pr
+    jae     .rbb_sar_pf_chk
     cmp     [r8 + 64 + rbx*4], ebp
     jne     .rbb_sar_nx
     inc     r13d
 .rbb_sar_nx:
     inc     ebx
     jmp     .rbb_sar_chk
+.rbb_sar_pf_chk:
+    ; Also verify the 16-token Sarathi chunked prefill output token (slot 8 tail = out[15]) vs baseline q38_forward_batch!
+    mov     r14d, [rel g_pbt_bench_out + 15*4]
+    sub     rsp, 8                          ; keep 16B stack alignment (1 push above)
+    call    q38_engine_reset
+    lea     rdi, [rel g_pbt_bench_toks]
+    mov     esi, 16
+    xor     edx, edx
+    call    q38_forward_batch
+    add     rsp, 8
+    xor     r15d, r15d
+    cmp     eax, r14d
+    sete    r15b
 .rbb_sar_pr:
     lea     rdi, [rel m_pbt_sar1]
     call    sys_write_str
@@ -3689,6 +3718,10 @@ q38_run_bench_batch:
     mov     edi, r13d
     call    sys_print_u64
     lea     rdi, [rel m_pbt_sar4]
+    call    sys_write_str
+    mov     edi, r15d
+    call    sys_print_u64
+    lea     rdi, [rel m_pbt_sar5]
     call    sys_write_str
 
     ; 4. TETRIS uneven verify (K={4,3,2,1} across slots 0..3 -> B_tot=10, BN16!)
@@ -3715,7 +3748,7 @@ q38_run_bench_batch:
     cld
     mov     rdi, [rel g_zero_stage]
     xor     eax, eax
-    mov     rcx, 2048
+    mov     rcx, 8192
     rep     stosq
     sfence
     xor     edi, edi
@@ -3723,14 +3756,14 @@ q38_run_bench_batch:
     mov     rdi, [rel g_dev + G_ST_VA]
     add     rdi, ST_SLOT_SYNC_OFF
     mov     rsi, [rel g_zero_stage]
-    mov     rdx, 16384
+    mov     rdx, 65536
     call    gpu_dma_copy
     mov     edi, 1
     call    gpu_set_active
     mov     rdi, [rel g_dev + G_STRIDE + G_ST_VA]
     add     rdi, ST_SLOT_SYNC_OFF
     mov     rsi, [rel g_zero_stage]
-    mov     rdx, 16384
+    mov     rdx, 65536
     call    gpu_dma_copy
     mov     ebx, 1
 .rbb_tet_cl:
@@ -4092,13 +4125,43 @@ q38_hgca_destroy_pool:
     pause
     jmp     .hdp_wait
 .hdp_free:
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     r12d, [rel g_hgca_n_threads]
+    mov     ebx, 1
+.hdp_unmap_st:
+    cmp     ebx, r12d
+    jae     .hdp_unmap_pb
+    lea     rcx, [rel g_hgca_stacks]
+    mov     rdi, [rcx + rbx*8]
+    test    rdi, rdi
+    jz      .hdp_unmap_nx
+    mov     qword [rcx + rbx*8], 0
+    mov     rsi, HGCA_WORKER_STACK_SZ
+    call    sys_munmap
+.hdp_unmap_nx:
+    inc     ebx
+    jmp     .hdp_unmap_st
+.hdp_unmap_pb:
+    mov     rdi, [rel g_hgca_part_buf]
+    test    rdi, rdi
+    jz      .hdp_done_free
+    mov     qword [rel g_hgca_part_buf], 0
+    mov     rsi, (HGCA_MAX_WORKERS * HPART_STRIDE)
+    call    sys_munmap
+.hdp_done_free:
     mov     dword [rel g_hgca_pool_inited], 0
+    add     rsp, 8
+    pop     r12
+    pop     rbx
 .hdp_ret:
     ret
 
 ; Child thread entry (zero-libc, no return; exits via SYS_exit)
 hgca_worker_entry:
     pop     r12                             ; r12d = worker tid (1..71)
+    sub     rsp, 8                          ; restore 16B stack alignment before System V calls!
     xor     r13d, r13d                      ; last_seen_gen = 0
 .hwe_lp:
     mov     eax, [rel g_hgca_futex_gen]
@@ -4145,14 +4208,15 @@ hgca_exec_shard:
     cmp     r12d, r13d
     jae     .hes_ret                        ; inactive worker for this job
 
-    ; Compute shard [t0, t1) = [tid*L/nt, (tid+1)*L/nt)
-    mov     eax, [rbx + HJOB_L]
+    ; Compute shard [t0, t1) = [tid*L/nt, (tid+1)*L/nt) using strict zero-extended u32 HJOB_L!
+    mov     ecx, [rbx + HJOB_L]
+    mov     rax, rcx
     imul    rax, r12
     xor     edx, edx
     div     r13
     mov     r14d, eax                       ; t0
     lea     eax, [r12d + 1]
-    imul    rax, qword [rbx + HJOB_L]
+    imul    rax, rcx
     xor     edx, edx
     div     r13
     mov     r15d, eax
@@ -4313,6 +4377,7 @@ q38_hgca_attention_mt:
     mov     rax, r13
     imul    rax, HPART_STRIDE
     add     rax, rbp                        ; shard r13 base
+    sub     rsp, 8                          ; keep 16B stack alignment before call (7th arg at [rsp+8] inside callee)
     push    qword 12                        ; B = 12 Q-heads!
     mov     rdi, rbp                        ; o_dst
     lea     rsi, [rbp + HPART_M_OFF]        ; m_dst
@@ -4321,7 +4386,7 @@ q38_hgca_attention_mt:
     lea     r8,  [rax + HPART_M_OFF]        ; m_src
     lea     r9,  [rax + HPART_L_OFF]        ; l_src
     call    hgca_lse_merge_avx2
-    add     rsp, 8
+    add     rsp, 16
     inc     r13d
     jmp     .ham_m_lp
 
