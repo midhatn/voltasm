@@ -1,4 +1,4 @@
-"""Runtime tests for PR #111 BPE tokenizer non-truncation, 231-kernel static
+"""Runtime tests for PR #111 BPE tokenizer non-truncation, full-kernel static
 round-trip/audit, and ./voltasm pure static ELF + CLI invariants."""
 from pathlib import Path
 import re
@@ -250,8 +250,8 @@ class PR111TokenizerTruncationTests(unittest.TestCase):
             )
 
 
-class VoltasmBinaryAnd231KernelTests(unittest.TestCase):
-    """Verify ./voltasm static ELF invariants, CLI --help, and 231-kernel SM70 audit."""
+class VoltasmBinaryAndKernelAuditTests(unittest.TestCase):
+    """Verify ./voltasm static ELF invariants, CLI --help, and full-kernel SM70 audit."""
 
     @unittest.skipUnless(
         (REPO_ROOT / "voltasm").is_file() and shutil.which("file") and shutil.which("readelf"),
@@ -307,7 +307,7 @@ class VoltasmBinaryAnd231KernelTests(unittest.TestCase):
         and shutil.which("objcopy"),
         "requires built build/kernels_all_q38.o, ./voltasm, nm, and objcopy",
     )
-    def test_231_kernels_static_audit_and_rodata_integrity(self):
+    def test_kernels_static_audit_and_rodata_integrity(self):
         obj = REPO_ROOT / "build/kernels_all_q38.o"
         exe = REPO_ROOT / "voltasm"
         entries = audit_sass_sm70.kernel_entries(obj)

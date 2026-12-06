@@ -18,19 +18,21 @@ and **`Qwen3.8-27B-UD-Q5_K_M.gguf`** (with `Qwen3.8-27B-DFlash2-Q8_0.gguf` and `
 
 ---
 
-## 2. Dual-V100 (`SM70`, `TP=2`) — `V100-FP6-Diamond` Text & `256K` Context (`f538b60`)
+## 2. Dual-V100 (`SM70`, `TP=2`) — `V100-FP6-Diamond` Text & `256K` Context (`v0.5.0`)
 
 | Workload (`MidhatN/Qwen3.8-27B-V100-FP6-Diamond` + native `dflash2/`) | `./voltasm` | Peak VRAM / GPU | Notes & Parity |
 |---|---:|---:|---|
 | **Direct HF Load + On-the-Fly `RD32` Repack** | **`12.54 s`** (`12.44–12.71 s`) | `11,812 MiB` | `6` LM shards (`22.31 GiB`) + native HF BPE tokenizer |
 | **`pp512` Prefill (zero-scratch fused `HMMA.884` Stream-K)** | **`3,566.18 tok/s`** | `11,812 MiB` | **`92.4%`** Dual-V100 `cuBLAS 12.9.2` FP16 ceiling; `-2.87 GiB/GPU` vs unified GGUF; `0 us` DQ |
-| **Pure `B=1` `tg128` (`p0`, `--kv-q8`)** | **`77.45 tok/s`** | `11,812 MiB` | **`1.84×`** `llama.cpp` (`42.22 tok/s`); `128/128` exact vs `DFlash2` |
+| **Pure `B=1` `tg128` (`p0`, `--kv-q8`)** | **`77.45 tok/s`** | `11,812 MiB` | **`1.83×`** `llama.cpp` (`42.22 tok/s`); `128/128` exact vs `DFlash2` |
 | **Pure `B=1` `tg128` (`plen=4,061`, `--kv-q8 --rope-fp64`)** | **`73.53 tok/s`** | `11,812 MiB` | Multi-chunk prefill + FP64 modular RoPE |
 | **Lossless `DFlash2` (`p0`, `--frspec off`)** | **`296.94 tok/s`** | `12,668 MiB` | **`7.03×`** `llama.cpp`; `128/128` bit-exact |
 | **Lossless `DFlash2` (`p4` code, `--frspec 64k`)** | **`461.24–489.31 tok/s`** | `12,668 MiB` | **up to `11.6×`** `llama.cpp`; `128/128` bit-exact |
 | **Lossless `DFlash2` (`code_edit`, `--frspec 32k --spec auto`)** | **`381.69 tok/s`** | `12,668 MiB` | `M8-SAM` + `Top7LmsCtrl`, `256/256` bit-exact |
 | **Lossless `DFlash2` (`plen=4,061`, `--frspec 64k`)** | **`383.05 tok/s`** | `12,668 MiB` | `128/128` bit-exact |
 | **`256K` Needle Recall (`--max-seq 262144 --embed-host --dflash2 dflash2/`)** | **PASS (`63194`)** | `15,767 MiB` | `plen=4,231..4,277` (`292.05 tok/s`), `617 MiB/GPU` margin |
+
+*Note on cross-table `DFlash2` variance:* Speculative acceptance (`tau`) depends strongly on prompt text, `--raw` vs chat-template wrapping, and `--frspec` draft-head cutoff (`32k`/`64k`/`off`). Each `ABBA` table below (`§5.4`, `§5.6`, `§5.7`, `§5.8`) holds prompt, flags, and token count strictly identical between its baseline (`A`) and candidate (`B`) columns, so absolute `p0`/`p4` `DFlash2` rates naturally differ across separate suites (e.g. `§2` `296.94` / `461.24–489.31 tok/s` vs `§5.4` `211.25` / `282.70 tok/s` vs `§5.6`/`§5.7` `274.12–274.36 tok/s`).
 
 ---
 
@@ -55,7 +57,7 @@ on text-only runs.
 
 ## 4. Dual-V100 (`SM70`) — Unsloth `UD-Q5_K_M.gguf` Zero-Regression & Engine Comparison
 
-| Workload (`Qwen3.8-27B-UD-Q5_K_M.gguf`) | `./voltasm` (`f538b60`) | Delta vs Pre-Vision `ABBA` | vs `llama.cpp` / `ik_llama.cpp` | Peak VRAM / GPU |
+| Workload (`Qwen3.8-27B-UD-Q5_K_M.gguf`) | `./voltasm` (`v0.5.0`) | Delta vs Pre-Vision `ABBA` | vs `llama.cpp` / `ik_llama.cpp` | Peak VRAM / GPU |
 |---|---:|---:|---:|---:|
 | **`pp512` prefill (default unified)** | **`3,482.89 tok/s`** | `-0.04%` (parity) | **`3.33×`** `llama.cpp` / **`7.15×`** `ik_llama.cpp` | `14,753 MiB` |
 | **Pure `B=1` `tg128` (`--decode-compact`)** | **`75.33 tok/s`** | `+0.01%` (parity) | **`1.78×`** `llama.cpp` (`42.22`) / **`1.90×`** `ik_llama.cpp` (`39.7`) | `10,866 MiB` |
@@ -96,13 +98,13 @@ Measured on `V100-FP6-Diamond` + `dflash2/` (`+2,224 MiB/GPU` VRAM for `B_max=16
 
 - **Live Layer-63 `Q8_0_64` Parity (`L=257`, `12` Q-heads, real GPU tensors, `||Q||_2 = 55.43`):**
   `mean_abs_err = 0.003138`, `max_abs_err = 0.125774` vs GPU `INT8 IDP4A` FlashDecoding (which quantizes `Q` to INT8; against an exact FP64 reference, `hgca_attn_q8_0_64_avx2` achieves `< 1e-4` max error even under `1000.0` RoPE outlier scales).
-- **Real-KV-Tiled DDR4 Bandwidth (`L=16,384`, 16 layers × 2 KV heads = `278.5 MiB`, Dual Xeon E5-2695 v4 36C/72T):**
+- **Real-KV-Tiled DDR4 Bandwidth (`L=16,384`, 16 layers × 2 KV heads = `272.0 MiB` [`285.2 MB`], Dual Xeon E5-2695 v4 36C/72T):**
   - `T=1`: `146.92 ms` (`1.94 GB/s`) · `T=18`: `16.34 ms` (`17.45 GB/s`) · **`T=36` (36 physical cores, optimal)**: **`9.26 ms` (`30.81 GB/s`)** · `T=72` (SMT): `12.91 ms` (`22.09 GB/s`, cross-NUMA/HT contention).
 - **`--tp-asym auto` Bandwidth Probe:** `GPU0 = 353.42 GB/s`, `GPU1 = 353.24 GB/s`, `ratio = 1.00 (< 1.030 guard)` → stays symmetric (`8704/8704`).
 
 ### 5.4 Idle-GPU Symmetric `ABBA` Text-Only Zero-Regression (`v0.6.0` vs `v0.5.0`)
 
-| Workload (Idle-GPU Symmetric `ABBA`) | `v0.5.0` Baseline | `v0.6.0` (`PR #4`) | Delta | Token Parity |
+| Workload (Idle-GPU Symmetric `ABBA`) | `v0.5.0` Baseline | `v0.6.0` | Delta | Token Parity |
 |---|---:|---:|---:|---|
 | **Diamond `pp512`** | `3,556.61 tok/s` | **`3,558.73 tok/s`** | `+0.06%` | `next_tok = 314` (exact) |
 | **Diamond `B=1` `tg128`** | `77.56 tok/s` | **`77.56 tok/s`** | `+0.00%` | `128/128` bit-exact |
@@ -204,7 +206,7 @@ Measured live on idle Dual Tesla V100-SXM2-16GB (`0%` util, `0 MiB` VRAM, `perfo
 
 | Feature / Live Dual-V100 Measurement (`V100-FP6-Diamond`, `TP=2`) | Baseline / Control | Upgraded (`v0.8.0`) | Gain / Parity |
 |---|---:|---:|---|
-| **Warm-URC `DFlash2` (`1.8K–2.9K` multi-turn `--serve --prefix-cache 4096`)** | Cold TTFT `694.6–975.5 ms` · Warm `B=1` fallback `74.5 tok/s` | **Warm TTFT `167.8–210.9 ms`** · **Warm `DFlash2` `244.1–393.1 tok/s`** | **`4.1×–5.0×` lower TTFT**, **`3.3×–5.2×` faster warm decode**; `96/96` bit-exact on `512`-aligned `cached=1536` |
+| **Warm-URC `DFlash2` (`1.8K–2.9K` multi-turn `--serve --prefix-cache 4096`)** | Cold TTFT `694.6–975.5 ms` · Warm `B=1` fallback `74.5 tok/s` | **Warm TTFT `167.8–210.9 ms`** · **Warm `DFlash2` `244.1–393.1 tok/s`** | **`4.1×–5.0×` lower TTFT**\*, **`3.3×–5.2×` faster warm decode**; `96/96` bit-exact on `512`-aligned `cached=1536` |
 | **Async Wire-TTFT (`sse-gap-probe` live `/v1/chat/completions`, `n=64`)** | Sync save stalled TTFT / `[DONE]` | **Wire-TTFT `119.10 ms`**, `tok1->tok2 = 14.88 ms`, **`[DONE]` gap `0.015 ms`** | **`passed: true` (`0` violations)**, `388.6` SSE events/s (`max_gap = 16.18 ms`) |
 | **Probabilistic `DFlash2` Sampling (`T=0.7, top_p=0.95, seed=42/43/44`)** | Plain `B=1` `75.8 tok/s` | **`156.2–232.1 tok/s`** (`T=1.0`: `162.8–169.0 tok/s`; `top_k=20, pp=1.0`: `163.3–188.2 tok/s`) | `T=0` `80/80` bit-exact vs plain; `seed=42` `100%` repeatable; `42/43/44` genuinely distinct |
 | **`FR-Spec 32K` Special-Token Pinning (`248044..248076`)** | Plain `B=1` `77.54 tok/s` | **`382.45 tok/s` (`tau = 6.14`)** | **`43/43` bit-exact** crossing `<think>`, `</think>` (`248069`) & `<|im_end|>` (`248046`) |
@@ -224,6 +226,19 @@ Measured on idle Dual Tesla V100 (`0% / 0 MiB` preflight, symmetric `A -> B -> B
 | Unsloth `UD-Q5_K_M pp512` | `3,488.83 tok/s` | **`3,487.46 tok/s`** | `-0.04%` | **BIT-EXACT (`4/4` iters)** |
 | Unsloth `UD-Q5_K_M` (`--decode-compact` `tg128`) | `75.31 tok/s` | **`75.44 tok/s`** | `+0.17%` | **`128/128` BIT-EXACT** |
 | Unsloth `UD-Q5_K_M` (`--decode-compact` `DFlash2`) | `289.78 tok/s` | **`289.24 tok/s`** | `-0.19%` | **`128/128` BIT-EXACT** |
+
+*\*`4.1×–5.0×` TTFT span includes intermediate multi-turn prompts in addition to the min/max endpoint ratios (`694.6 / 167.8 = 4.14×`, `975.5 / 210.9 = 4.63×`).*
+
+### 5.8 Live Verification Highlights — `v0.8.1` & Maintainer-Review Parity (`da5bd4c`)
+
+- **`v0.8.1` `--kv-fp4-nope` `B=1..8`, URC Isolation & Looped Sampling (`719f77c`):**
+  - Replaced `B=1`-only K-norm path with `PT_GRID_Y_B`-patched `B=1..8` fused K-RMSNorm/RoPE64 graphs: `1,054`-token `--kv-fp4-nope` prefill jumped **`6.36×`** (`74.69 -> 475.07 tok/s` plain / `471.03 tok/s` `DFlash2`, exact needle recall `849271`), and short `--kv-fp4-nope --dflash2` decode reached **`153.68 tok/s`** (`24/24` and `11/11` bit-exact vs plain).
+  - Native `FP4-NoPE` Hybrid URC save/restore (`96` 1D `NVC3B5` DMAs, `3,488 B <= 12 KiB` pushbuffer) delivered **`10.4×–11.9×`** warm TTFT reduction with isolated `User A` / `User B` recall and warm `DFlash2` sampling.
+  - Added fail-closed launch guards rejecting `diamond-vfp6-v2` on normal inference (`--bench-pr7` unpack test only) and rejecting `--loop-adapter --kv-fp4-nope` (see `K11` in [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)).
+- **Maintainer-Review Parity (`da5bd4c`, P2P Probe, Sticky GPU Poison `503` & Vision Validation):**
+  - `test_hello` (`256/256`), `test_nvlink` (`4096/4096` SM70 NVLink read, **`76,196 MB/s`** 1 GiB P2P DMA, **`7,061 ns/round`** AllReduce), and a **`1,000 MiB` churn probe** (`500 × 1 MiB` `GPU_ALLOC_PEER` alloc+free on both GPUs): **`0 MiB` leaked** (`24 -> 24 MiB` per GPU).
+  - Vision embedding SHA-256 and `16/16` greedy tokens bit-exact vs `v0.8.1` on both `333`-tensor `V100-FP6-Diamond` (`77.44 tok/s`) and `334`-tensor `UD-Q5_K_M` + `mmproj-F16.gguf` (`50.86` vs `50.80 tok/s`).
+  - Idle-GPU symmetric `ABBA` (`64` greedy tokens, `--raw`): `UD-Q5_K_M` `B=1` `50.94` vs `50.92 tok/s` (`+0.02%`), Diamond `B=1` `77.50` vs `77.42 tok/s` (`+0.10%`), Diamond `DFlash2` (`tau=2.74`) `173.37` vs `173.41 tok/s` (`-0.03%`) — all **`64/64` BIT-EXACT**.
 
 ---
 
@@ -253,7 +268,7 @@ SQNR, `< 2.5e-4` unit-norm parity vs `F.linear(x, W_deq)`):
 
 ---
 
-## 7. Zero-Lie Quality Evaluation (`BF16` Teacher vs `V100-FP6-Diamond`)
+## 7. Held-Out Quality Evaluation (`BF16` Teacher vs `V100-FP6-Diamond`)
 
 Evaluated on Colab `A100-80GB` across **`4,096` strictly disjoint unseen 4-domain tokens** (`8 × 512`:
 GSM8K math, Python code, WikiText-103, UltraChat SFT) using bit-exact SM70 non-FTZ unpacking
@@ -261,7 +276,7 @@ GSM8K math, Python code, WikiText-103, UltraChat SFT) using bit-exact SM70 non-F
 
 | Metric | `BF16` Teacher | `V100-FP6-Diamond` | Delta / Result |
 |---|---:|---:|---|
-| **Held-Out Perplexity (PPL)** | `4.9444` | **`4.9542`** | **`+0.0098` (`+0.198%`)** |
+| **Held-Out Perplexity (PPL)** | `4.9444` | **`4.9542`** | **`+0.0098` (`+0.199%`)** |
 | **Median / Mean KLD vs BF16** | `0.000000` | **`0.000686` / `0.011237`** | Top-20% high-entropy KLD = `0.004654` |
 | **Top-1 Argmax Agreement / Top-5 Overlap** | `100.00%` | **`97.44%` / `96.56%`** | `entropy_ratio = 1.0013` |
 | **Greedy Divergence-300 (`@32` Exact Match)** | `100%` | **`100% (2/2)`** | Coding **`186/300`**, Math **`165/300`** (mean `175.5/300`) |

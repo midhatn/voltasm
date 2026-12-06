@@ -180,8 +180,14 @@ instruction slots (`+0` new warnings and `+0` new notes from the `7` new serving
   `cached_tokens = 2762`), FP16 chunkwise WY accumulation order differs by `~1e-5` (1 ULP) vs
   unsplit cold prefill, which can occasionally flip a near-tie greedy logit deep in a generation
   while remaining `100%` bit-exact deterministic across repeated runs (`run1 == run2`).
-- **Backward Compatibility of `diamond-vfp6-v2` & `--kv-fp4-nope`:** Default checkpoints remain
-  `diamond-vfp6-v1` (zero change for existing checkpoints); `diamond-vfp6-v2` (`0x4800` scale-shifted
-  `INT8 g=64` via `tools/pr7_v2_codec.py`) and `--kv-fp4-nope` (asymmetric `Q8-RoPE + FP4-NoPE` KV
-  unlocking `--max-seq 524288` on `2× V100-16GB`) are opt-in and verified live via `--bench-pr7`.
+- **Backward Compatibility & `v0.8.1` Fail-Closed Guards (`diamond-vfp6-v2` & `--kv-fp4-nope`):**
+  - Default checkpoints remain `diamond-vfp6-v1` (zero change for existing checkpoints).
+  - **`diamond-vfp6-v2` rejected on normal inference (`v0.8.1`):** Checkpoints tagged `diamond-vfp6-v2`
+    (`0x4800` scale-shifted `INT8 g=64` via `tools/pr7_v2_codec.py`) are **rejected fail-closed at
+    normal inference launch** (`engine/qwen38/main.asm`) to prevent silent `128×` scale mis-decode by
+    `v1` production kernels; `v2` unpack is currently exercised only via `--bench-pr7`.
+  - **`--loop-adapter --kv-fp4-nope` rejected fail-closed (`v0.8.1`):** Asymmetric `Q8-RoPE + FP4-NoPE`
+    KV (`--kv-fp4-nope`, unlocking `--max-seq 524288` on `2× V100-16GB`) is supported across `B=1..8`,
+    `DFlash2`, and Hybrid URC, but combining `--loop-adapter` with `--kv-fp4-nope` is **rejected
+    fail-closed at launch**; looped inference requires `Q8_0_64` (`--kv-q8`) or FP16 (`--kv-fp16`) KV.
 
