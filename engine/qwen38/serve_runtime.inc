@@ -73,11 +73,14 @@ m_srv_req7:     db " ms, save=", 0
 m_srv_req8:     db " ms, vis=", 0
 m_srv_req9:     db " ms)", 10, 0
 m_srv_bye:      db "[Server] Received shutdown signal -> clean exit (rc=0)", 10, 0
-s_srv_img_key:  db '"image_url"', 0
-s_srv_url_key:  db '"url"', 0
-s_srv_crop_key: db '"crop_zoom"', 0
-s_srv_roi_key:  db '"roi"', 0
-s_srv_bbox_key: db '"bbox"', 0
+s_srv_k_msgs:   db "messages", 0
+s_srv_k_cnt:    db "content", 0
+s_srv_k_txt:    db "text", 0
+s_srv_k_img:    db "image_url", 0
+s_srv_k_url:    db "url", 0
+s_srv_k_crop:   db "crop_zoom", 0
+s_srv_k_roi:    db "roi", 0
+s_srv_k_bbox:   db "bbox", 0
 s_srv_base64:   db ";base64,", 0
 s_srv_file_pfx: db "file://", 0
 s_srv_fn_tag:   db "<function=", 0
@@ -120,13 +123,16 @@ srv_img_mlens:      resq 64
 srv_img_path_pool:  resb (64 * 512)         ; NUL-terminated local path copies for up to 64 images
 srv_img_cnt:        resd 1
 
-; Tool-call XML -> JSON translation buffers (32 KiB)
-srv_tc_raw_buf:     resb 16384
+; Tool-call XML -> JSON translation buffers (32 KiB raw + 32 KiB JSON)
+srv_tc_raw_buf:     resb 32768
 srv_tc_raw_len:     resd 1
 srv_tc_in_tool:     resd 1
 srv_tc_json_buf:    resb 32768
 srv_tc_json_len:    resd 1
 srv_tok_tmp:        resb 64
+srv_cur_prompt_toks: resd 1
+srv_cur_cached_toks: resd 1
+srv_cur_compl_toks:  resd 1
 
 section .text
 
@@ -412,10 +418,14 @@ srv_crop_ppm_mem:
     call    .scp_u32
     test    eax, eax
     jle     .scp_fail
+    cmp     eax, 32768
+    ja      .scp_fail
     mov     [rsp + 24], eax                 ; w
     call    .scp_u32
     test    eax, eax
     jle     .scp_fail
+    cmp     eax, 32768
+    ja      .scp_fail
     mov     [rsp + 28], eax                 ; h
     call    .scp_u32                        ; maxval (255)
     cmp     eax, 255
@@ -425,6 +435,16 @@ srv_crop_ppm_mem:
     inc     r12                             ; single whitespace delimiter after 255
     mov     [rsp + 32], r12                 ; rgb_ptr
 
+    ; Bounds-check RGB24 payload length strictly against ppm_end (prevents SIGBUS/SIGSEGV on truncated PPM!)
+    mov     eax, [rsp + 24]
+    mov     ecx, [rsp + 28]
+    imul    rax, rcx
+    imul    rax, 3                          ; need_bytes = (u64)w * h * 3
+    mov     rcx, r13
+    sub     rcx, r12                        ; avail_bytes = ppm_end - rgb_ptr
+    cmp     rcx, rax
+    jb      .scp_fail
+
     ; Compute pixel bbox clamped to [0..w], [0..h]
     mov     rbx, [rsp + 16]
     mov     eax, [rbx + 0]                  ; x0
@@ -433,7 +453,7 @@ srv_crop_ppm_mem:
     mov     r9d, [rbx + 12]                 ; y1
     mov     r10d, [rsp + 24]                ; w
     mov     r11d, [rsp + 28]                ; h
-    ; Clamp x0 < x1 <= w, y0 < y1 <= h
+    ; Clamp 0 <= x0 < w, 0 <= y0 < h, x0 < x1 <= w, y0 < y1 <= h
     cmp     eax, 0
     jge     .scp_x0_ok
     xor     eax, eax
@@ -442,6 +462,10 @@ srv_crop_ppm_mem:
     jge     .scp_y0_ok
     xor     ecx, ecx
 .scp_y0_ok:
+    cmp     eax, r10d
+    jge     .scp_fail
+    cmp     ecx, r11d
+    jge     .scp_fail
     cmp     r8d, r10d
     jle     .scp_x1_ok
     mov     r8d, r10d
@@ -608,7 +632,165 @@ srv_crop_ppm_mem:
     add     rsp, 24
     ret
 
+; Internal: srv_jp_find_key_cstr(obj_s [rdi], end [rsi], key_cstr [rdx],
+;                                out_vs [rcx], out_ve [r8]) -> rax (ptr after '}', or 0 on bad JSON)
+; Strict RFC-8259 object key lookup reusing http_openai.inc's _jp_next_kv / _http_streq_cstr!
+srv_jp_find_key_cstr:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 64                         ; [0..55]=kv_buf (6 pushes+ret=56, +64=120 -> wait align!)
+    ; Note: 6 pushes (48B) + ret (8B) = 56B; sub rsp, 72 -> 128B (16B ABI aligned!)
+    sub     rsp, 8
+    and     qword [rcx], 0
+    test    r8, r8
+    jz      .sfk_nv
+    and     qword [r8], 0
+.sfk_nv:
+    mov     rbx, rdi
+    mov     rbp, rsi
+    mov     r12, rdx
+    mov     r13, rcx
+    mov     r14, r8
+    cmp     rbx, rbp
+    jae     .sfk_bad
+    cmp     byte [rbx], '{'
+    jne     .sfk_bad
+    lea     rdi, [rbx + 1]
+    mov     rsi, rbp
+    call    _jp_skip_ws
+    mov     rbx, rax
+    cmp     rbx, rbp
+    jae     .sfk_bad
+    cmp     byte [rbx], '}'
+    je      .sfk_ok
+.sfk_lp:
+    mov     rdi, rbx
+    mov     rsi, rbp
+    mov     rdx, rsp
+    call    _jp_next_kv
+    test    rax, rax
+    jz      .sfk_bad
+    mov     rbx, rax
+    mov     rdi, rsp
+    mov     rsi, [rsp + 32]
+    mov     rdx, r12
+    call    _http_streq_cstr
+    test    eax, eax
+    jz      .sfk_nx
+    mov     rax, [rsp + 40]
+    mov     [r13], rax
+    test    r14, r14
+    jz      .sfk_nx
+    mov     rax, [rsp + 48]
+    mov     [r14], rax
+.sfk_nx:
+    mov     rdi, rbx
+    mov     rsi, rbp
+    call    _jp_step_comma
+    test    rax, rax
+    jz      .sfk_end
+    mov     rbx, rax
+    jmp     .sfk_lp
+.sfk_end:
+    cmp     rbx, rbp
+    jae     .sfk_bad
+    cmp     byte [rbx], '}'
+    jne     .sfk_bad
+.sfk_ok:
+    lea     rax, [rbx + 1]
+    jmp     .sfk_ret
+.sfk_bad:
+    xor     eax, eax
+.sfk_ret:
+    add     rsp, 72
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; Internal: srv_parse_bbox_arr(arr_s [rdi], arr_e [rsi], out_i32_4 [rdx]) -> eax (1 ok, 0 fail)
+; Parses JSON array of 4 signed integers [x0, y0, x1, y1] (clamped to i32).
+srv_parse_bbox_arr:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, 16                         ; [0]=tmp_i64 (5 pushes+ret=48, +16=64 -> 16B aligned!)
+    mov     rbx, rdi
+    mov     rbp, rsi
+    mov     r12, rdx
+    cmp     rbx, rbp
+    jae     .sba_bad
+    cmp     byte [rbx], '['
+    jne     .sba_bad
+    inc     rbx
+    xor     r13d, r13d                      ; idx 0..3
+.sba_lp:
+    cmp     r13d, 4
+    jae     .sba_ok
+    mov     rdi, rbx
+    mov     rsi, rbp
+    call    _jp_skip_ws
+    mov     rbx, rax
+    mov     rdi, rbx
+    mov     rsi, rbp
+    xor     edx, edx
+    call    _jp_skip_val
+    test    rax, rax
+    jz      .sba_bad
+    mov     r14, rax                        ; val_end
+    mov     rdi, rbx
+    mov     rsi, r14
+    mov     rdx, rsp
+    call    _jp_parse_i64
+    test    eax, eax
+    jz      .sba_bad
+    mov     rax, [rsp]
+    cmp     rax, -1000000
+    jge     .sba_lo_ok
+    mov     rax, -1000000
+.sba_lo_ok:
+    cmp     rax, 1000000
+    jle     .sba_hi_ok
+    mov     rax, 1000000
+.sba_hi_ok:
+    mov     [r12 + r13*4], eax
+    inc     r13d
+    mov     rbx, r14
+    cmp     r13d, 4
+    jae     .sba_ok
+    mov     rdi, rbx
+    mov     rsi, rbp
+    call    _jp_step_comma
+    test    rax, rax
+    jz      .sba_bad
+    mov     rbx, rax
+    jmp     .sba_lp
+.sba_ok:
+    mov     eax, 1
+    jmp     .sba_ret
+.sba_bad:
+    xor     eax, eax
+.sba_ret:
+    add     rsp, 16
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
 ; Public: srv_extract_images_from_body(rdi = raw_body, rsi = body_len) -> eax = n_images (>=0) or <0 err
+; Strictly walks JSON root -> messages[] -> content[] -> image_url (1:1 with http_openai.inc!),
+; never false-matching "image_url" in tools schemas, extra_body, or assistant tool_calls!
 srv_extract_images_from_body:
     push    rbx
     push    rbp
@@ -616,8 +798,11 @@ srv_extract_images_from_body:
     push    r13
     push    r14
     push    r15
-    ; Stack (72 B -> 16B aligned!): [0]=cur, [8]=end, [16]=url_s, [24]=url_e, [32..47]=bbox[4], [48]=has_bbox
-    sub     rsp, 72
+    ; Stack (136 B -> 6 pushes+ret=56, +136=192 = 16B aligned!):
+    ;   [0]=msg_cur, [8]=msgs_end, [16]=part_cur, [24]=cnt_end, [32..47]=bbox[4], [48]=has_bbox,
+    ;   [56]=tmp_mmap_ptr, [64]=tmp_mmap_len, [72]=url_s, [80]=url_e, [88]=img_s, [96]=img_e,
+    ;   [104]=tmp_vs, [112]=tmp_ve, [120]=part_after
+    sub     rsp, 136
 
     mov     r12, rdi                        ; preserve raw_body across srv_free_req_imgs!
     mov     r13, rsi                        ; preserve body_len across srv_free_req_imgs!
@@ -627,205 +812,170 @@ srv_extract_images_from_body:
     test    r13, r13
     jz      .sei_zero
 
-    mov     [rsp + 0], r12
-    lea     rax, [r12 + r13]
-    mov     [rsp + 8], rax
+    lea     rbp, [r12 + r13]                ; body_end
+    mov     rdi, r12
+    mov     rsi, rbp
+    call    _jp_skip_ws
+    mov     rdi, rax
+    mov     rsi, rbp
+    lea     rdx, [rel s_srv_k_msgs]         ; "messages"
+    lea     rcx, [rsp + 0]                  ; &msgs_s
+    lea     r8,  [rsp + 8]                  ; &msgs_e
+    call    srv_jp_find_key_cstr
+    test    rax, rax
+    jz      .sei_zero
+    mov     rax, [rsp + 0]
+    test    rax, rax
+    jz      .sei_zero
+    cmp     byte [rax], '['
+    jne     .sei_zero
+    inc     rax                             ; after '[' of messages[]
+    mov     [rsp + 0], rax
     xor     r15d, r15d                      ; img_idx = 0
 
-.sei_lp:
-    cmp     r15d, 64
-    jae     .sei_done
+.sei_msg_lp:
     mov     rdi, [rsp + 0]
     mov     rsi, [rsp + 8]
-    lea     rdx, [rel s_srv_img_key]        ; "image_url"
-    call    srv_find_sub
+    call    _jp_skip_ws
+    mov     [rsp + 0], rax
+    cmp     rax, [rsp + 8]
+    jae     .sei_done
+    cmp     byte [rax], ']'
+    je      .sei_done
+    cmp     byte [rax], '{'
+    jne     .sei_msg_skip
+
+    ; Inspect message's "content" field
+    mov     rdi, rax
+    mov     rsi, [rsp + 8]
+    lea     rdx, [rel s_srv_k_cnt]          ; "content"
+    lea     rcx, [rsp + 16]                 ; &cnt_s
+    lea     r8,  [rsp + 24]                 ; &cnt_e
+    call    srv_jp_find_key_cstr
     test    rax, rax
     jz      .sei_done
-    lea     r12, [rax + 11]                 ; after "image_url"
-    mov     r13, [rsp + 8]
+    mov     [rsp + 0], rax                  ; msg_after
+    mov     rax, [rsp + 16]
+    test    rax, rax
+    jz      .sei_msg_nx
+    cmp     byte [rax], '['                 ; only array content can hold image_url objects!
+    jne     .sei_msg_nx
+    inc     rax
+    mov     [rsp + 16], rax                 ; part_cur
 
-    ; Advance past ':' and whitespace
-.sei_ws1:
-    cmp     r12, r13
+.sei_part_lp:
+    mov     rdi, [rsp + 16]
+    mov     rsi, [rsp + 24]
+    call    _jp_skip_ws
+    mov     [rsp + 16], rax
+    cmp     rax, [rsp + 24]
+    jae     .sei_msg_nx
+    cmp     byte [rax], ']'
+    je      .sei_msg_nx
+    cmp     byte [rax], '{'
+    jne     .sei_part_skip
+
+    ; Match http_openai.inc _http_append_content_val precedence: if "text" string exists, skip!
+    mov     rdi, rax
+    mov     rsi, [rsp + 24]
+    lea     rdx, [rel s_srv_k_txt]          ; "text"
+    lea     rcx, [rsp + 104]                ; &txt_s
+    xor     r8d, r8d
+    call    srv_jp_find_key_cstr
+    test    rax, rax
+    jz      .sei_msg_nx
+    mov     [rsp + 120], rax                ; part_after
+    mov     rax, [rsp + 104]
+    test    rax, rax
+    jz      .sei_chk_img
+    cmp     byte [rax], '"'
+    je      .sei_part_adv
+
+.sei_chk_img:
+    mov     rdi, [rsp + 16]
+    mov     rsi, [rsp + 24]
+    lea     rdx, [rel s_srv_k_img]          ; "image_url"
+    lea     rcx, [rsp + 88]                 ; &img_s
+    lea     r8,  [rsp + 96]                 ; &img_e
+    call    srv_jp_find_key_cstr
+    test    rax, rax
+    jz      .sei_part_adv
+    mov     r12, [rsp + 88]                 ; img_s
+    mov     rbx, [rsp + 96]                 ; img_e
+    test    r12, r12
+    jz      .sei_part_adv
+    cmp     r15d, 64
     jae     .sei_done
-    movzx   eax, byte [r12]
-    cmp     al, ':'
-    je      .sei_sk1
-    cmp     al, ' '
-    je      .sei_sk1
-    cmp     al, 9
-    je      .sei_sk1
-    cmp     al, 10
-    je      .sei_sk1
-    cmp     al, 13
-    je      .sei_sk1
-    jmp     .sei_val
-.sei_sk1:
-    inc     r12
-    jmp     .sei_ws1
 
-.sei_val:
     mov     dword [rsp + 48], 0             ; has_bbox = 0
     cmp     byte [r12], '"'
     je      .sei_str_url
     cmp     byte [r12], '{'
-    jne     .sei_adv_err
+    jne     .sei_err                        ; invalid non-string/non-object image_url (e.g. null/num)
 
-    ; Find matching '}' for this image_url object (limit search to this object!)
-    mov     rbx, r12
-    xor     ecx, ecx                        ; brace depth
-    xor     edx, edx                        ; in_str
-.sei_obj_end:
-    cmp     rbx, r13
-    jae     .sei_adv_err
-    movzx   eax, byte [rbx]
-    test    edx, edx
-    jnz     .sei_in_s
-    cmp     al, '"'
-    je      .sei_ts
-    cmp     al, '{'
-    je      .sei_bo
-    cmp     al, '}'
-    je      .sei_bc
-    jmp     .sei_onx
-.sei_ts:
-    mov     edx, 1
-    jmp     .sei_onx
-.sei_in_s:
-    cmp     al, '\'
-    jne     .sei_csq
-    inc     rbx
-    jmp     .sei_onx
-.sei_csq:
-    cmp     al, '"'
-    jne     .sei_onx
-    xor     edx, edx
-    jmp     .sei_onx
-.sei_bo:
-    inc     ecx
-    jmp     .sei_onx
-.sei_bc:
-    dec     ecx
-    jz      .sei_obj_ok
-.sei_onx:
-    inc     rbx
-    jmp     .sei_obj_end
-.sei_obj_ok:
-    inc     rbx                             ; obj_end (past '}')
-    mov     [rsp + 0], rbx                  ; next scan starts after this object!
-
-    ; Optional crop_zoom / roi / bbox [x0, y0, x1, y1] inside [r12..rbx]
+    ; Optional crop_zoom / roi / bbox [x0, y0, x1, y1] strictly inside this image_url object
     mov     rdi, r12
     mov     rsi, rbx
-    lea     rdx, [rel s_srv_crop_key]
-    call    srv_find_sub
-    test    rax, rax
-    jnz     .sei_parse_bb
+    lea     rdx, [rel s_srv_k_crop]
+    lea     rcx, [rsp + 104]
+    lea     r8,  [rsp + 112]
+    call    srv_jp_find_key_cstr
+    cmp     qword [rsp + 104], 0
+    jne     .sei_parse_bb
     mov     rdi, r12
     mov     rsi, rbx
-    lea     rdx, [rel s_srv_roi_key]
-    call    srv_find_sub
-    test    rax, rax
-    jnz     .sei_parse_bb
+    lea     rdx, [rel s_srv_k_roi]
+    lea     rcx, [rsp + 104]
+    lea     r8,  [rsp + 112]
+    call    srv_jp_find_key_cstr
+    cmp     qword [rsp + 104], 0
+    jne     .sei_parse_bb
     mov     rdi, r12
     mov     rsi, rbx
-    lea     rdx, [rel s_srv_bbox_key]
-    call    srv_find_sub
-    test    rax, rax
-    jz      .sei_find_url
+    lea     rdx, [rel s_srv_k_bbox]
+    lea     rcx, [rsp + 104]
+    lea     r8,  [rsp + 112]
+    call    srv_jp_find_key_cstr
+    cmp     qword [rsp + 104], 0
+    je      .sei_find_url
 .sei_parse_bb:
-    ; Scan forward to '[' then parse 4 integers into [rsp+32..47]
-    mov     rbp, rax
-.sei_bb_br:
-    cmp     rbp, rbx
-    jae     .sei_find_url
-    cmp     byte [rbp], '['
-    je      .sei_bb_nums
-    inc     rbp
-    jmp     .sei_bb_br
-.sei_bb_nums:
-    inc     rbp
-    xor     ecx, ecx                        ; 0..3
-.sei_bb_lp:
-    cmp     ecx, 4
-    jae     .sei_bb_ok
-.sei_bb_sk:
-    cmp     rbp, rbx
-    jae     .sei_find_url
-    movzx   eax, byte [rbp]
-    sub     eax, '0'
-    cmp     eax, 9
-    jbe     .sei_bb_dig
-    inc     rbp
-    jmp     .sei_bb_sk
-.sei_bb_dig:
-    xor     edx, edx
-.sei_bb_d2:
-    cmp     rbp, rbx
-    jae     .sei_bb_st
-    movzx   eax, byte [rbp]
-    sub     eax, '0'
-    cmp     eax, 9
-    ja      .sei_bb_st
-    imul    edx, edx, 10
-    add     edx, eax
-    inc     rbp
-    jmp     .sei_bb_d2
-.sei_bb_st:
-    mov     [rsp + 32 + rcx*4], edx
-    inc     ecx
-    jmp     .sei_bb_lp
-.sei_bb_ok:
+    mov     rdi, [rsp + 104]
+    mov     rsi, [rsp + 112]
+    lea     rdx, [rsp + 32]
+    call    srv_parse_bbox_arr
+    test    eax, eax
+    jz      .sei_err
     mov     dword [rsp + 48], 1
 
 .sei_find_url:
     mov     rdi, r12
     mov     rsi, rbx
-    lea     rdx, [rel s_srv_url_key]        ; "url"
-    call    srv_find_sub
-    test    rax, rax
-    jz      .sei_lp
-    lea     r12, [rax + 5]
-.sei_ws2:
-    cmp     r12, rbx
-    jae     .sei_lp
+    lea     rdx, [rel s_srv_k_url]          ; "url"
+    lea     rcx, [rsp + 104]
+    lea     r8,  [rsp + 112]
+    call    srv_jp_find_key_cstr
+    mov     r12, [rsp + 104]
+    mov     rbx, [rsp + 112]
+    test    r12, r12
+    jz      .sei_err
     cmp     byte [r12], '"'
-    je      .sei_str_url_obj
-    inc     r12
-    jmp     .sei_ws2
+    jne     .sei_err
 
 .sei_str_url:
-    ; Direct string value: find closing '"'
-    mov     rbx, r13
-.sei_str_url_obj:
-    inc     r12                             ; start of URL text
-    mov     [rsp + 16], r12
-    mov     rbp, r12
-.sei_qend:
-    cmp     rbp, rbx
-    jae     .sei_lp
-    mov     al, [rbp]
-    cmp     al, '\'
-    jne     .sei_qchk
-    add     rbp, 2
-    jmp     .sei_qend
-.sei_qchk:
-    cmp     al, '"'
-    je      .sei_got_url
-    inc     rbp
-    jmp     .sei_qend
-
-.sei_got_url:
-    mov     [rsp + 24], rbp                 ; url_end
-    cmp     rbx, r13
-    jne     .sei_proc_url
-    lea     rax, [rbp + 1]
-    mov     [rsp + 0], rax
+    ; [r12 .. rbx) is a non-empty JSON string literal `"..."`
+    mov     rax, rbx
+    sub     rax, r12
+    cmp     rax, 3
+    jb      .sei_err
+    inc     r12
+    dec     rbx
+    mov     [rsp + 72], r12                 ; url_s
+    mov     [rsp + 80], rbx                 ; url_e
 
 .sei_proc_url:
     ; Check if data:...;base64,PAYLOAD
-    mov     rdi, [rsp + 16]
-    mov     rsi, [rsp + 24]
+    mov     rdi, [rsp + 72]
+    mov     rsi, [rsp + 80]
     lea     rdx, [rel s_srv_base64]         ; ";base64,"
     call    srv_find_sub
     test    rax, rax
@@ -833,7 +983,7 @@ srv_extract_images_from_body:
 
     ; Base64 decode into mmap'd buffer
     lea     r12, [rax + 8]                  ; b64 payload start
-    mov     r13, [rsp + 24]
+    mov     r13, [rsp + 80]
     sub     r13, r12                        ; b64_len
     mov     rax, r13
     shr     rax, 2
@@ -859,10 +1009,12 @@ srv_extract_images_from_body:
     cmp     dword [rsp + 48], 0
     je      .sei_reg_mem
     push    rax                             ; save orig_len
+    sub     rsp, 8                          ; keep 16B alignment
     mov     rdi, rbp
     mov     rsi, rax
-    lea     rdx, [rsp + 8 + 32]             ; &bbox[4]
+    lea     rdx, [rsp + 16 + 32]            ; &bbox[4]
     call    srv_crop_ppm_mem                ; rax=new_ptr, rdx=new_len, rcx=new_cap
+    add     rsp, 8
     pop     r8
     test    rax, rax
     jz      .sei_b64_fail
@@ -870,9 +1022,11 @@ srv_extract_images_from_body:
     push    rax
     push    rdx
     push    rcx
+    sub     rsp, 8
     mov     rdi, rbp
     mov     rsi, r14
     call    sys_munmap
+    add     rsp, 8
     pop     r14                             ; new_cap
     pop     rax                             ; new_len
     pop     rbp                             ; new_ptr
@@ -887,7 +1041,7 @@ srv_extract_images_from_body:
     lea     rcx, [rel g_vis_mem_lens]
     mov     [rcx + r15*8], rax
     inc     r15d
-    jmp     .sei_lp
+    jmp     .sei_part_adv
 
 .sei_b64_fail:
     mov     rdi, rbp
@@ -897,8 +1051,8 @@ srv_extract_images_from_body:
 
 .sei_local_path:
     ; Strip optional "file://" prefix and copy NUL-terminated path into srv_img_path_pool[r15]
-    mov     rsi, [rsp + 16]
-    mov     rbp, [rsp + 24]
+    mov     rsi, [rsp + 72]
+    mov     rbp, [rsp + 80]
     lea     rax, [rsi + 7]
     cmp     rax, rbp
     ja      .sei_cp_path
@@ -943,7 +1097,7 @@ srv_extract_images_from_body:
     lea     rcx, [rel g_vis_mem_ptrs]
     mov     qword [rcx + r15*8], 0
     inc     r15d
-    jmp     .sei_lp
+    jmp     .sei_part_adv
 
 .sei_crop_local:
     ; Apply crop_zoom ROI to local PPM file -> cropped in-memory PPM buffer!
@@ -959,9 +1113,11 @@ srv_extract_images_from_body:
     push    rax
     push    rdx
     push    rcx
-    mov     rdi, [rsp + 24 + 56]
-    mov     rsi, [rsp + 24 + 64]
+    sub     rsp, 8
+    mov     rdi, [rsp + 32 + 56]
+    mov     rsi, [rsp + 32 + 64]
     call    sys_munmap
+    add     rsp, 8
     pop     r14                             ; new_cap
     pop     rax                             ; new_len
     pop     rbp                             ; new_ptr
@@ -969,10 +1125,39 @@ srv_extract_images_from_body:
     jz      .sei_err
     jmp     .sei_reg_mem
 
-.sei_adv_err:
-    inc     r12
-    mov     [rsp + 0], r12
-    jmp     .sei_lp
+.sei_part_skip:
+    mov     rdi, [rsp + 16]
+    mov     rsi, [rsp + 24]
+    xor     edx, edx
+    call    _jp_skip_val
+    test    rax, rax
+    jz      .sei_msg_nx
+    mov     [rsp + 120], rax
+.sei_part_adv:
+    mov     rdi, [rsp + 120]
+    mov     rsi, [rsp + 24]
+    call    _jp_step_comma
+    test    rax, rax
+    jz      .sei_msg_nx
+    mov     [rsp + 16], rax
+    jmp     .sei_part_lp
+
+.sei_msg_skip:
+    mov     rdi, [rsp + 0]
+    mov     rsi, [rsp + 8]
+    xor     edx, edx
+    call    _jp_skip_val
+    test    rax, rax
+    jz      .sei_done
+    mov     [rsp + 0], rax
+.sei_msg_nx:
+    mov     rdi, [rsp + 0]
+    mov     rsi, [rsp + 8]
+    call    _jp_step_comma
+    test    rax, rax
+    jz      .sei_done
+    mov     [rsp + 0], rax
+    jmp     .sei_msg_lp
 
 .sei_done:
     mov     [rel g_vis_n_images], r15d
@@ -986,7 +1171,7 @@ srv_extract_images_from_body:
     call    srv_free_req_imgs
     mov     eax, -1
 .sei_ret:
-    add     rsp, 72
+    add     rsp, 136
     pop     r15
     pop     r14
     pop     r13
@@ -1009,7 +1194,7 @@ srv_translate_tool_call:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 32                         ; [0]=first_param
+    sub     rsp, 40                         ; [0]=first_param (6 pushes+ret=56, +40=96 -> 16B aligned!)
 
     lea     r12, [rel srv_tc_raw_buf]
     mov     r13d, [rel srv_tc_raw_len]
@@ -1115,35 +1300,35 @@ srv_translate_tool_call:
     jne     .stc_tr_ok
     dec     r9
 .stc_tr_ok:
-    ; Emit ',' if not first param
+    ; Emit ',' if not first param (bounds-checked against r15!)
     cmp     dword [rsp + 0], 0
     jne     .stc_no_com
-    mov     byte [r14], ','
-    inc     r14
+    mov     al, ','
+    call    .stc_put_ch
 .stc_no_com:
     mov     dword [rsp + 0], 0
     ; Emit "KEY":
-    mov     byte [r14], '"'
-    inc     r14
+    mov     al, '"'
+    call    .stc_put_ch
     mov     rsi, rbx
     mov     rdx, rbp
     sub     rdx, rbx
     call    .stc_put_jesc
-    mov     byte [r14], '"'
-    inc     r14
-    mov     byte [r14], ':'
-    inc     r14
+    mov     al, '"'
+    call    .stc_put_ch
+    mov     al, ':'
+    call    .stc_put_ch
 
-    ; Check if VAL is a JSON object/array/boolean/null/number -> emit raw, else JSON string!
+    ; Strictly validate RFC-8259 JSON object/array/bool/null/number before emitting raw; else quote as string!
     mov     rdx, r9
     sub     rdx, r8
     test    rdx, rdx
     jz      .stc_val_str
     movzx   eax, byte [r8]
     cmp     al, '{'
-    je      .stc_val_raw
+    je      .stc_chk_json_val
     cmp     al, '['
-    je      .stc_val_raw
+    je      .stc_chk_json_val
     cmp     al, 't'
     je      .stc_chk_true
     cmp     al, 'f'
@@ -1155,6 +1340,30 @@ srv_translate_tool_call:
     sub     al, '0'
     cmp     al, 9
     jbe     .stc_chk_num
+    jmp     .stc_val_str
+.stc_chk_json_val:
+    ; Only emit raw object/array if _jp_skip_val parses the ENTIRE [r8..r9) cleanly!
+    push    r8
+    push    r9
+    mov     rdi, r8
+    mov     rsi, r9
+    xor     edx, edx
+    call    _jp_skip_val
+    test    rax, rax
+    jz      .stc_jv_bad
+    mov     rdi, rax
+    mov     rsi, [rsp]
+    call    _jp_skip_ws
+    cmp     rax, [rsp]
+    jne     .stc_jv_bad
+    pop     r9
+    pop     r8
+    mov     rdx, r9
+    sub     rdx, r8
+    jmp     .stc_val_raw
+.stc_jv_bad:
+    pop     r9
+    pop     r8
     jmp     .stc_val_str
 .stc_chk_true:
     cmp     rdx, 4
@@ -1177,30 +1386,92 @@ srv_translate_tool_call:
     je      .stc_val_raw
     jmp     .stc_val_str
 .stc_chk_num:
-    ; Verify every char in [r8..r9) is valid JSON number char ('0'-'9', '-', '+', '.', 'e', 'E')
+    ; Strict RFC-8259 number grammar: ^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$
+    ; Rejects dates ("2026-12-06"), semver ("1.2.3"), leading zeros ("02138"), lone "-", "1.", "1e"!
     mov     rcx, r8
-.stc_nm_lp:
+    cmp     byte [rcx], '-'
+    jne     .stc_nm_int
+    inc     rcx
+    cmp     rcx, r9
+    jae     .stc_val_str
+.stc_nm_int:
+    movzx   eax, byte [rcx]
+    cmp     al, '0'
+    jne     .stc_nm_nz
+    inc     rcx
+    jmp     .stc_nm_frac
+.stc_nm_nz:
+    sub     eax, '1'
+    cmp     eax, 8
+    ja      .stc_val_str
+    inc     rcx
+.stc_nm_idig:
     cmp     rcx, r9
     jae     .stc_val_raw
     movzx   eax, byte [rcx]
-    cmp     al, '0'
-    jb      .stc_nm_sym
-    cmp     al, '9'
-    jbe     .stc_nm_nx
-.stc_nm_sym:
-    cmp     al, '-'
-    je      .stc_nm_nx
-    cmp     al, '+'
-    je      .stc_nm_nx
-    cmp     al, '.'
-    je      .stc_nm_nx
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      .stc_nm_frac
+    inc     rcx
+    jmp     .stc_nm_idig
+.stc_nm_frac:
+    cmp     rcx, r9
+    jae     .stc_val_raw
+    cmp     byte [rcx], '.'
+    jne     .stc_nm_exp
+    inc     rcx
+    cmp     rcx, r9
+    jae     .stc_val_str
+    movzx   eax, byte [rcx]
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      .stc_val_str
+    inc     rcx
+.stc_nm_fdig:
+    cmp     rcx, r9
+    jae     .stc_val_raw
+    movzx   eax, byte [rcx]
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      .stc_nm_exp
+    inc     rcx
+    jmp     .stc_nm_fdig
+.stc_nm_exp:
+    cmp     rcx, r9
+    jae     .stc_val_raw
+    movzx   eax, byte [rcx]
     cmp     al, 'e'
-    je      .stc_nm_nx
+    je      .stc_nm_e1
     cmp     al, 'E'
     jne     .stc_val_str
-.stc_nm_nx:
+.stc_nm_e1:
     inc     rcx
-    jmp     .stc_nm_lp
+    cmp     rcx, r9
+    jae     .stc_val_str
+    movzx   eax, byte [rcx]
+    cmp     al, '+'
+    je      .stc_nm_es
+    cmp     al, '-'
+    jne     .stc_nm_ed0
+.stc_nm_es:
+    inc     rcx
+    cmp     rcx, r9
+    jae     .stc_val_str
+.stc_nm_ed0:
+    movzx   eax, byte [rcx]
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      .stc_val_str
+    inc     rcx
+.stc_nm_edig:
+    cmp     rcx, r9
+    jae     .stc_val_raw
+    movzx   eax, byte [rcx]
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      .stc_val_str
+    inc     rcx
+    jmp     .stc_nm_edig
 
 .stc_val_raw:
     mov     rsi, r8
@@ -1208,17 +1479,18 @@ srv_translate_tool_call:
     call    .stc_put_raw
     jmp     .stc_pm_lp
 .stc_val_str:
-    mov     byte [r14], '"'
-    inc     r14
+    mov     al, '"'
+    call    .stc_put_ch
     mov     rsi, r8
     mov     rdx, r9
     sub     rdx, r8
     call    .stc_put_jesc
-    mov     byte [r14], '"'
-    inc     r14
+    mov     al, '"'
+    call    .stc_put_ch
     jmp     .stc_pm_lp
 
 .stc_pm_done:
+    add     r15, 4                          ; closing "}}" always fits inside 32768B srv_tc_json_buf!
     lea     rsi, [rel s_srv_j_end]
     call    .stc_put_cstr
     lea     rax, [rel srv_tc_json_buf]
@@ -1231,13 +1503,21 @@ srv_translate_tool_call:
     lea     rax, [rel srv_tc_raw_buf]
     mov     edx, [rel srv_tc_raw_len]
 .stc_ret:
-    add     rsp, 32
+    add     rsp, 40
     pop     r15
     pop     r14
     pop     r13
     pop     r12
     pop     rbp
     pop     rbx
+    ret
+
+.stc_put_ch:
+    cmp     r14, r15
+    jae     .spch_dn
+    mov     [r14], al
+    inc     r14
+.spch_dn:
     ret
 
 .stc_put_cstr:
@@ -1352,7 +1632,7 @@ srv_emit_token:
     jle     .set_ret
     mov     ecx, [rel srv_tc_raw_len]
     lea     edx, [ecx + eax]
-    cmp     edx, 16380
+    cmp     edx, 32760
     jae     .set_ret
     cld
     lea     rdi, [rel srv_tc_raw_buf]
@@ -1391,9 +1671,12 @@ srv_emit_token:
     mov     [rdi + HTOK_CONN_GEN], r13d
     mov     dword [rdi + HTOK_TOKEN_ID], 0
     mov     dword [rdi + HTOK_FLAGS], 0
-    mov     dword [rdi + HTOK_PROMPT_TOKS], 0
-    mov     dword [rdi + HTOK_COMPL_TOKS], 0
-    mov     dword [rdi + HTOK_CACHED_TOKS], 0
+    mov     eax, [rel srv_cur_prompt_toks]
+    mov     [rdi + HTOK_PROMPT_TOKS], eax
+    mov     eax, [rel srv_cur_compl_toks]
+    mov     [rdi + HTOK_COMPL_TOKS], eax
+    mov     eax, [rel srv_cur_cached_toks]
+    mov     [rdi + HTOK_CACHED_TOKS], eax
     mov     [rdi + HTOK_TEXT_LEN], ecx
     push    rcx
     cld
@@ -1442,13 +1725,43 @@ srv_emit_token:
     mov     [rax + HTOK_CONN_GEN], edx
     mov     [rax + HTOK_TOKEN_ID], edi
     mov     dword [rax + HTOK_FLAGS], 0
-    mov     dword [rax + HTOK_PROMPT_TOKS], 0
-    mov     dword [rax + HTOK_COMPL_TOKS], 0
-    mov     dword [rax + HTOK_CACHED_TOKS], 0
+    mov     ecx, [rel srv_cur_prompt_toks]
+    mov     [rax + HTOK_PROMPT_TOKS], ecx
+    mov     ecx, [rel srv_cur_compl_toks]
+    mov     [rax + HTOK_COMPL_TOKS], ecx
+    mov     ecx, [rel srv_cur_cached_toks]
+    mov     [rax + HTOK_CACHED_TOKS], ecx
     mov     dword [rax + HTOK_TEXT_LEN], 0
     lea     rdi, [rel g_http_srv]
     mov     rsi, rax
     jmp     http_server_push_token
+
+; Helper: srv_conn_is_active(edi = conn_idx, esi = conn_gen) -> eax (1 active, 0 stopped/closed)
+srv_conn_is_active:
+    push    rbx
+    mov     ebx, esi
+    mov     esi, edi
+    lea     rdi, [rel g_http_srv]
+    call    _http_conn_ptr
+    cmp     dword [rax + HC_FD], 0
+    jl      .sca_no
+    cmp     [rax + HC_GEN], ebx
+    jne     .sca_no
+    cmp     dword [rax + HC_STOP_HIT], 0
+    jne     .sca_no
+    mov     ecx, [rax + HC_STATE]
+    cmp     ecx, HCONN_WAIT_GEN
+    je      .sca_yes
+    cmp     ecx, HCONN_STREAMING
+    je      .sca_yes
+.sca_no:
+    xor     eax, eax
+    pop     rbx
+    ret
+.sca_yes:
+    mov     eax, 1
+    pop     rbx
+    ret
 
 ; ============================================================================
 ; 5. Handle One OpenAI Request (Multimodal + Prefix Cache + DFlash2 + Streaming!)
@@ -1474,6 +1787,7 @@ serve_handle_one_request:
     mov     dword [rel srv_tc_raw_len], 0
     mov     qword [rsp + 64], 0
     mov     dword [rsp + 72], 0
+    mov     dword [rsp + 76], 0             ; client_aborted = 0
     mov     qword [rel g_pfx_last_restore_ns], 0
     mov     qword [rel g_pfx_last_save_ns], 0
 
@@ -1724,6 +2038,11 @@ serve_handle_one_request:
     mov     [rsp + 16], eax                 ; max_gen
     mov     dword [rsp + 20], 0             ; n_gen = 0
     mov     dword [rsp + 56], HTTP_TOK_FINISH_LENGTH
+    mov     ecx, [rsp + 8]
+    mov     [rel srv_cur_prompt_toks], ecx
+    mov     ecx, [rsp + 12]
+    mov     [rel srv_cur_cached_toks], ecx
+    mov     dword [rel srv_cur_compl_toks], 0
     test    eax, eax
     jz      .sho_send_done
 
@@ -1745,13 +2064,22 @@ serve_handle_one_request:
     cmp     r14d, [rel srv_tok_im_end]
     je      .sho_hit_eos
 
-    ; Emit token r14d over HTTP/SSE immediately!
+    ; Emit token r14d over HTTP/SSE immediately (with live usage counts for stop-sequence hits!)
+    inc     dword [rsp + 20]
+    mov     eax, [rsp + 20]
+    mov     [rel srv_cur_compl_toks], eax
     mov     edi, r14d
     mov     esi, [rsp + 0]
     mov     edx, [rsp + 4]
     call    srv_emit_token
 
-    inc     dword [rsp + 20]
+    ; Abort immediately if stop sequence triggered or client disconnected!
+    mov     edi, [rsp + 0]
+    mov     esi, [rsp + 4]
+    call    srv_conn_is_active
+    test    eax, eax
+    jz      .sho_log_metrics
+
     mov     eax, [rsp + 20]
     cmp     eax, [rsp + 16]
     jae     .sho_send_done
@@ -1780,14 +2108,23 @@ serve_handle_one_request:
     je      .sho_df2_eos
 
     ; Emit first token r14d immediately!
+    inc     dword [rsp + 20]
+    mov     eax, [rsp + 20]
+    mov     [rel srv_cur_compl_toks], eax
     mov     edi, r14d
     mov     esi, [rsp + 0]
     mov     edx, [rsp + 4]
     call    srv_emit_token
-    inc     dword [rsp + 20]
+
+    mov     edi, [rsp + 0]
+    mov     esi, [rsp + 4]
+    call    srv_conn_is_active
+    test    eax, eax
+    jz      .sho_log_metrics
+
     mov     eax, [rsp + 20]
     cmp     eax, [rsp + 16]
-    jae     .sho_df2_done
+    jae     .sho_send_done
 
     mov     edi, r14d
     call    q38_sam_step_anchor
@@ -1840,11 +2177,23 @@ serve_handle_one_request:
     cmp     r14d, [rel srv_tok_im_end]
     je      .sho_df2_acc_eos
     ; Emit accepted token t_new!
+    inc     dword [rsp + 20]
+    mov     ecx, [rsp + 20]
+    mov     [rel srv_cur_compl_toks], ecx
     mov     edi, r14d
     mov     esi, [rsp + 0]
     mov     edx, [rsp + 4]
     call    srv_emit_token
-    inc     dword [rsp + 20]
+    ; Stop immediately if stop sequence triggered or client disconnected!
+    mov     edi, [rsp + 0]
+    mov     esi, [rsp + 4]
+    call    srv_conn_is_active
+    test    eax, eax
+    jnz     .sho_df2_still_act
+    mov     dword [rsp + 76], 1             ; client_aborted = 1
+    mov     dword [rsp + 56], HTTP_TOK_FINISH_STOP
+    jmp     .sho_df2_acc_dn
+.sho_df2_still_act:
     mov     ecx, [rsp + 20]
     cmp     ecx, [rsp + 16]
     jae     .sho_df2_acc_dn
@@ -1874,6 +2223,8 @@ serve_handle_one_request:
     call    q38_sam_record_commit
     add     ebx, r15d
 
+    cmp     dword [rsp + 76], 0
+    jne     .sho_df2_done
     cmp     dword [rsp + 56], HTTP_TOK_FINISH_STOP
     je      .sho_df2_done
     mov     eax, [rsp + 20]
@@ -1883,8 +2234,11 @@ serve_handle_one_request:
 
 .sho_df2_eos:
     mov     dword [rsp + 56], HTTP_TOK_FINISH_STOP
+    jmp     .sho_send_done
 .sho_df2_done:
     call    q38_df2_flush
+    cmp     dword [rsp + 76], 0
+    jne     .sho_log_metrics
     jmp     .sho_send_done
 
 .sho_hit_eos:
@@ -1894,10 +2248,10 @@ serve_handle_one_request:
     mov     dword [rsp + 56], HTTP_TOK_FINISH_LENGTH
 
 .sho_send_done:
-    ; If we were inside an unclosed <tool_call>, flush raw text safely
+    ; If we were inside an unclosed <tool_call>, keep srv_tc_in_tool=1 so srv_emit_token(tool_close)
+    ; enters .set_flush_tc, clears srv_tc_in_tool, and flushes all buffered text cleanly!
     cmp     dword [rel srv_tc_in_tool], 0
     je      .sho_push_done
-    mov     dword [rel srv_tc_in_tool], 0
     mov     edi, [rel srv_tok_tool_close]
     mov     esi, [rsp + 0]
     mov     edx, [rsp + 4]
@@ -1927,6 +2281,8 @@ serve_handle_one_request:
     lea     rdi, [rel g_http_srv]
     xor     esi, esi
     call    http_server_poll_once
+
+.sho_log_metrics:
 
     ; Log request metrics (cold/warm TTFT + overlapped NVC3B5 restore/save latency!)
     lea     rdi, [rel m_srv_req1]

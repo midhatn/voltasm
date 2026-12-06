@@ -16,6 +16,7 @@
   5. Continuous batching scheduler (parallel_batch_runtime.inc): B=16 slot
      lifecycle, pruning, compaction, and BN=1/16/32 tile selection.
 """
+import base64
 import json
 import math
 from pathlib import Path
@@ -1193,6 +1194,42 @@ class PR4RuntimeUnitTests(unittest.TestCase):
                     jimg = json.loads(r.read().decode())
                     self.assertEqual(jimg["choices"][0]["message"]["content"], "IMG_TAG_OK")
                     self.assertEqual(jimg["usage"]["prompt_tokens_details"]["cached_tokens"], 12)
+
+                # Stop sequence in HDFA_CONTENT must finish with reason="stop" and preserve non-zero usage
+                body_stop = json.dumps(
+                    {
+                        "model": "voltasm-test-27b",
+                        "stream": True,
+                        "stream_options": {"include_usage": True},
+                        "stop": [":"],
+                        "messages": [{"role": "user", "content": "stop test"}],
+                    }
+                ).encode()
+                req_stop = urllib.request.Request(
+                    f"{base}/v1/chat/completions", data=body_stop, headers=auth, method="POST"
+                )
+                stop_content, stop_reason, stop_usage = [], None, None
+                with urllib.request.urlopen(req_stop, timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    for raw in r:
+                        line = raw.decode().strip()
+                        if line == "data: [DONE]":
+                            break
+                        if line.startswith("data: "):
+                            obj = json.loads(line[6:])
+                            if obj.get("usage"):
+                                stop_usage = obj["usage"]
+                            for ch in obj.get("choices") or []:
+                                d = ch.get("delta") or {}
+                                if d.get("content"):
+                                    stop_content.append(d["content"])
+                                if ch.get("finish_reason"):
+                                    stop_reason = ch["finish_reason"]
+                self.assertEqual("".join(stop_content), "Answer")
+                self.assertEqual(stop_reason, "stop")
+                self.assertIsNotNone(stop_usage)
+                self.assertGreater(stop_usage["prompt_tokens"], 0)
+                self.assertGreater(stop_usage["completion_tokens"], 0)
             finally:
                 proc.terminate()
                 try:
@@ -1291,6 +1328,325 @@ class PR4RuntimeUnitTests(unittest.TestCase):
             res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
             self.assertEqual(res.returncode, 0, f"parallel_batch_runtime test failed rc={res.returncode}")
 
+    @unittest.skipUnless(
+        shutil.which("nasm") and shutil.which("ld") and (REPO_ROOT / "build/syscalls.o").is_file(),
+        "requires nasm, ld, and build/syscalls.o",
+    )
+    def test_serve_runtime_xml_tool_crop_bounds_and_image_json_walk(self):
+        # Build a tiny test harness including real http_openai.inc + serve_runtime.inc directly
+        # to verify: (1) strict RFC-8259 XML->JSON tool translation, (2) truncated PPM crop bounds
+        # safety (no SIGBUS/SIGSEGV) + negative bbox clamping, (3) strict messages[].content[]
+        # image_url traversal ignoring tools/extra_body false positives.
+        xml_in = (
+            "<function=log_release>"
+            "<parameter=date>\n2026-12-06\n</parameter>"
+            "<parameter=version>1.2.3</parameter>"
+            "<parameter=zip>02138</parameter>"
+            "<parameter=dash>-</parameter>"
+            "<parameter=bad_num1>1.</parameter>"
+            "<parameter=bad_num2>1e</parameter>"
+            "<parameter=bash>[ -f /tmp/x ]</parameter>"
+            "<parameter=braces>{a; b}</parameter>"
+            "<parameter=n_int>42</parameter>"
+            "<parameter=n_zero>0</parameter>"
+            "<parameter=n_flt>-0.5</parameter>"
+            "<parameter=n_exp>1e-3</parameter>"
+            "<parameter=b_t>true</parameter>"
+            "<parameter=b_f>false</parameter>"
+            "<parameter=nil>null</parameter>"
+            "<parameter=obj>{\"k\":[1,2]}</parameter>"
+            "</function>"
+        ).encode("utf-8")
+
+        # Build a valid 32x32 P6 PPM with deterministic RGB bytes
+        w, h = 32, 32
+        rgb = bytes((x * 7 + y * 13 + c * 53) & 0xFF for y in range(h) for x in range(w) for c in range(3))
+        valid_ppm = f"P6\n{w} {h}\n255\n".encode("ascii") + rgb
+        trunc_ppm = b"P6\n4000 4000\n255\nABC"
+
+        fp_body = json.dumps(
+            {
+                "model": "qwen",
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "fetch",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "image_url": {"type": "string", "url": "https://example.com/nope.ppm"}
+                                },
+                            },
+                        },
+                    }
+                ],
+                "extra_body": {"image_url": "https://example.com/also_nope.ppm"},
+                "messages": [{"role": "user", "content": "hello"}],
+            }
+        ).encode("utf-8")
+
+        mm_ok_body = json.dumps(
+            {
+                "model": "qwen",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": "data:image/x-portable-pixmap;base64,"
+                                    + base64.b64encode(valid_ppm).decode("ascii"),
+                                    "crop_zoom": [-4, -4, 20, 20],
+                                },
+                            },
+                            {"type": "text", "text": "describe"},
+                        ],
+                    }
+                ],
+            }
+        ).encode("utf-8")
+
+        mm_bad_body = json.dumps(
+            {
+                "model": "qwen",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": "data:image/x-portable-pixmap;base64,"
+                                    + base64.b64encode(trunc_ppm).decode("ascii"),
+                                    "crop_zoom": [0, 0, 2000, 2000],
+                                },
+                            }
+                        ],
+                    }
+                ],
+            }
+        ).encode("utf-8")
+
+        def _db_bytes(label, data):
+            hexes = ",".join(f"0x{b:02x}" for b in data)
+            return f"{label}: db {hexes}\n{label}_len equ $ - {label}\n"
+
+        harness_asm = (
+            "bits 64\n"
+            "default rel\n"
+            '%include "constants.inc"\n'
+            '%include "http_openai.inc"\n'
+            '%include "serve_runtime.inc"\n'
+            "global _start\n"
+            "extern sys_mmap_anon, sys_munmap, str_len\n"
+            "section .rodata\n"
+            "align 8\n"
+            "d_1e6: dq 1000000.0\n"
+            "t_bbox_trunc: dd 0, 0, 2000, 2000\n"
+            "t_bbox_neg:   dd -10, -5, 24, 20\n"
+            + _db_bytes("t_xml", xml_in)
+            + _db_bytes("t_valid_ppm", valid_ppm)
+            + _db_bytes("t_trunc_ppm", trunc_ppm)
+            + _db_bytes("t_fp_body", fp_body)
+            + _db_bytes("t_mm_ok", mm_ok_body)
+            + _db_bytes("t_mm_bad", mm_bad_body)
+            + r"""
+section .bss
+alignb 64
+g_ctx: resb 4096
+g_max_seq: resd 1
+g_kv_q8: resd 1
+g_kv_fp16_valid_end: resd 1
+g_vis_last_ns: resq 1
+cfg_df2_path: resq 1
+prompt_buf: resd 16
+one_tok: resd 1
+df2_vids: resd 16
+df2_ttoks: resd 16
+g_df2_last_verify_b: resd 1
+g_df2_last_mode: resd 1
+g_df2_last_k: resd 1
+g_df2_last_draft_ns: resq 1
+g_df2_last_verify_ns: resq 1
+gg_im_end: resd 1
+gg_tok_think_open: resd 1
+gg_tok_think_close: resd 1
+gg_tok_tool_open: resd 1
+gg_tok_tool_close: resd 1
+g_serve_mode: resd 1
+g_pfx_budget_mib: resd 1
+g_pfx_active: resd 1
+g_pfx_last_restore_ns: resq 1
+g_pfx_last_save_ns: resq 1
+g_pfx_last_cached_toks: resd 1
+g_pfx_last_slot_id: resd 1
+g_vis_inited: resd 1
+g_vis_mem_ptrs: resq 64
+g_vis_mem_lens: resq 64
+g_vis_img_paths: resq 64
+g_vis_n_images: resd 1
+
+section .text
+; Minimal stubs for unused engine externs referenced by serve_runtime.inc
+sys_write_str:
+sys_print_u64:
+sys_clock_ns:
+parse_u64:
+tok_decode_to_buf:
+write_f64_2dp:
+q38_pfx_lookup_and_restore:
+q38_pfx_save_checkpoint:
+q38_pr4_shutdown:
+q38_vision_get_hash_salt:
+_vis_mmap_ro:
+q38_vision_prepare_images:
+q38_vision_encode_all:
+q38_vision_setup_mrope:
+encode_multimodal_prompt:
+gg_encode_prompt:
+q38_engine_reset:
+q38_sam_reset:
+q38_sam_feed_prompt:
+q38_sam_step_anchor:
+q38_sam_on_step_done:
+q38_sam_record_commit:
+q38_forward_batch:
+q38_df2_ingest_tap_slice:
+q38_df2_begin_decode:
+q38_df2_step:
+q38_df2_commit_meta:
+q38_df2_flush:
+    xor eax, eax
+    ret
+
+q38_vision_clear_request:
+    mov dword [rel g_vis_n_images], 0
+    ret
+
+write_all:
+    ; rdi=ptr, rsi=len
+    mov rdx, rsi
+    mov rsi, rdi
+    mov edi, 1
+    mov eax, 1
+    syscall
+    ret
+
+_start:
+    ; 1. srv_translate_tool_call on tricky XML -> write translated JSON to stdout!
+    cld
+    lea rdi, [rel srv_tc_raw_buf]
+    lea rsi, [rel t_xml]
+    mov ecx, t_xml_len
+    rep movsb
+    mov dword [rel srv_tc_raw_len], t_xml_len
+    call srv_translate_tool_call
+    ; rax=ptr, edx=len
+    mov rdi, rax
+    mov esi, edx
+    call write_all
+
+    ; 2. srv_crop_ppm_mem on truncated PPM MUST return 0 cleanly (no SIGBUS/SIGSEGV!)
+    lea rdi, [rel t_trunc_ppm]
+    mov esi, t_trunc_ppm_len
+    lea rdx, [rel t_bbox_trunc]
+    call srv_crop_ppm_mem
+    test rax, rax
+    jnz .f1
+
+    ; 3. srv_crop_ppm_mem on valid 32x32 PPM with [-10,-5,24,20] -> clamped 24x20 PPM!
+    lea rdi, [rel t_valid_ppm]
+    mov esi, t_valid_ppm_len
+    lea rdx, [rel t_bbox_neg]
+    call srv_crop_ppm_mem
+    test rax, rax
+    jz .f2
+    ; Expect "P6\n24 20\n255\n" (13 B) + 24*20*3 (1440 B) = 1453 B
+    cmp rdx, 1453
+    jne .f3
+    mov rdi, rax
+    mov rsi, rcx
+    call sys_munmap
+
+    ; 4. srv_extract_images_from_body on tools+extra_body false positive MUST return 0!
+    lea rdi, [rel t_fp_body]
+    mov esi, t_fp_body_len
+    call srv_extract_images_from_body
+    test eax, eax
+    jnz .f4
+
+    ; 5. srv_extract_images_from_body on valid data URI + negative crop_zoom MUST return 1 (20x20 PPM = 1213 B)!
+    lea rdi, [rel t_mm_ok]
+    mov esi, t_mm_ok_len
+    call srv_extract_images_from_body
+    cmp eax, 1
+    jne .f5
+    cmp qword [rel g_vis_mem_lens], 1213
+    jne .f6
+    call srv_free_req_imgs
+
+    ; 6. srv_extract_images_from_body on truncated PPM + crop_zoom MUST return -1 cleanly!
+    lea rdi, [rel t_mm_bad]
+    mov esi, t_mm_bad_len
+    call srv_extract_images_from_body
+    cmp eax, -1
+    jne .f7
+
+    xor edi, edi
+    mov eax, 231
+    syscall
+.f1: mov edi, 11
+     jmp .ex
+.f2: mov edi, 12
+     jmp .ex
+.f3: mov edi, 13
+     jmp .ex
+.f4: mov edi, 14
+     jmp .ex
+.f5: mov edi, 15
+     jmp .ex
+.f6: mov edi, 16
+     jmp .ex
+.f7: mov edi, 17
+.ex: mov eax, 231
+     syscall
+"""
+        )
+        with tempfile.TemporaryDirectory() as td:
+            _, exe = _build_nasm_exe(
+                Path(td),
+                "test_srv_rt",
+                harness_asm,
+                extra_objs=(REPO_ROOT / "build/syscalls.o",),
+            )
+            res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, f"serve_runtime test failed rc={res.returncode}: {res.stderr}")
+            parsed = json.loads(res.stdout)
+            self.assertEqual(parsed["name"], "log_release")
+            self.assertEqual(
+                parsed["arguments"],
+                {
+                    "date": "2026-12-06",
+                    "version": "1.2.3",
+                    "zip": "02138",
+                    "dash": "-",
+                    "bad_num1": "1.",
+                    "bad_num2": "1e",
+                    "bash": "[ -f /tmp/x ]",
+                    "braces": "{a; b}",
+                    "n_int": 42,
+                    "n_zero": 0,
+                    "n_flt": -0.5,
+                    "n_exp": 0.001,
+                    "b_t": True,
+                    "b_f": False,
+                    "nil": None,
+                    "obj": {"k": [1, 2]},
+                },
+            )
+
     @unittest.skipUnless((REPO_ROOT / "voltasm").is_file(), "requires built ./voltasm")
     def test_cli_pr4_flags_and_fix6_removed_vision_resident(self):
         exe = str(REPO_ROOT / "voltasm")
@@ -1303,16 +1659,20 @@ class PR4RuntimeUnitTests(unittest.TestCase):
         # No opaque roadmap labels in CLI --help
         self.assertIsNone(re.search(r"\b(?:Q19|Q2[0-8]|M6[- ]?Lite)\b", h.stdout))
 
-        # Removed flag & invalid PR #4 bounds must fail closed (rc=1)
+        # Removed/unknown flags & invalid PR #4 bounds must fail closed in CLI parser (Usage: + rc=1)
         for bad in (
             ["-m", "fake", "--vision-resident"],
+            ["-m", "fake", "--bogus-flag"],
             ["-m", "fake", "--batch-max", "0"],
             ["-m", "fake", "--batch-max", "17"],
             ["-m", "fake", "--tp-asym", "bogus"],
             ["-m", "fake", "--prefix-cache", "0"],
+            ["-m", "fake", "--hgca-threads", "0"],
+            ["-m", "fake", "--max-body-mb", "0"],
         ):
             r = subprocess.run([exe, *bad], capture_output=True, text=True)
             self.assertEqual(r.returncode, 1, f"expected rc=1 for {bad}, got {r.returncode}")
+            self.assertIn("Usage: voltasm", r.stdout, f"CLI parser did not reject {bad}: {r.stdout!r}")
 
 
 if __name__ == "__main__":

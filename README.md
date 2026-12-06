@@ -8,7 +8,7 @@
 
 ## What voltasm Does
 
-`voltasm` builds a **`2.69 MiB` (`2,821,216 B`)** statically linked Linux x86-64 ELF64 multimodal
+`voltasm` builds a **`2.69 MiB` (`2,825,424 B`)** statically linked Linux x86-64 ELF64 multimodal
 inference engine and OpenAI-compatible HTTP/SSE server (`./voltasm`) directly from pure NASM
 assembly using **only `nasm` and `ld`**.
 It talks directly to `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia1`, and `/dev/nvidia-uvm`
@@ -99,7 +99,7 @@ make all prof examples
 # 2. Verify pure static ELF invariants (0 INTERP, 0 DYNAMIC, GNU_STACK RW, stripped) & ./voltasm --help
 make verify-static
 
-# 3. Run unit tests (54 tests incl. OpenAI server, URC, Vision FIX1-7, HGCA & batching), examples, provenance & 162,416-slot audit
+# 3. Run unit tests (55 tests incl. OpenAI server, URC, Vision FIX1-7, HGCA & batching), examples, provenance & 162,416-slot audit
 make test audit-cpu hygiene
 
 # 4. (Optional) Independent CUDA 12.x NVIDIA differential oracle (fails closed if absent)

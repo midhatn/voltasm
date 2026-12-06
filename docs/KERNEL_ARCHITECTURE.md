@@ -106,8 +106,8 @@ Implemented in `engine/kernels/kernels_vision_sm70.asm` (`9` kernels),
   `PFX_SLF_DMA_INFLIGHT` eviction protection) backed by layer-wise overlapped concurrent Dual-GPU
   `NVC3B5` async DMA (`26.7–27.2 ms` restore).
 - **Continuous Batching (`B=2..16`), `BN=16/32` `TETRIS`, Sarathi & `ReplaySSM` (`engine/kernels/kernels_q26_bn16_bn32_sm70.asm` [`4` kernels], `engine/qwen38/parallel_batch_runtime.inc`):**
-  Adds `k_gemv_bn16_vfp6_rd32_sm70`, `k_gemv_bn32_vfp6_rd32_sm70`, `k_gemv_bn16_i8g64_rd32_sm70`,
-  and `k_gemv_bn32_i8g64_rd32_sm70` (`1,984` SM70 slots) for multi-slot continuous batching
+  Adds `k_gemv_bn16_hmma_vfp6_sm70`, `k_gemv_bn32_hmma_vfp6_sm70`, `k_gemv_bn16_hmma_i8g64_sm70`,
+  and `k_gemv_bn32_hmma_i8g64_sm70` (`1,984` SM70 slots) for multi-slot continuous batching
   (`543.19 tok/s` at `B=16`, `7.92×` vs `B=1`), Sarathi chunked prefill + decode piggybacking
   (`543.11 tok/s`), uneven `TETRIS` draft verification, and `0.49 ms` `ReplaySSM` rollback.
 - **72-Thread AVX2 `HGCA-Exact` (`engine/qwen38/hgca_avx2.inc`) & `--tp-asym auto`:**
