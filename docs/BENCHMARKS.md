@@ -190,6 +190,41 @@ Measured unlooped (no `--loop-adapter`) on idle Dual-V100 (`0% / 0 MiB` prefligh
 | Unsloth `UD-Q5_K_M` (`--decode-compact` `tg128`) | `75.39 tok/s` | `75.45 tok/s` | `+0.07%` | **`128/128` BIT-EXACT** |
 | Unsloth `UD-Q5_K_M` (`--decode-compact` `DFlash2`) | `289.72 tok/s` | `289.56 tok/s` | `-0.05%` | **`128/128` BIT-EXACT** |
 
+### 5.7 Warm-URC `DFlash2`, Async Wire-TTFT, Probabilistic Sampling & SM70 Microarch Upgrades (`v0.8.0`)
+
+Measured live on idle Dual Tesla V100-SXM2-16GB (`0%` util, `0 MiB` VRAM, `performance` CPU governor,
+`0` ECC errors via `tools/v100_ops_qa_gate.py preflight --expected-sm-clock 1530`):
+
+- **Live Dual-V100 6-Suite Kernel Self-Test (`--bench-pr7`):** **`6/6` PASS** across all `7/7` new
+  SM70 kernels in `engine/kernels/kernels_pr7_v100_sm70.asm` (`k_pr7_tap_f32_to_f16_clamped_sm70`,
+  `k_pr7_fast_divmod_u32_sm70` [`96/96` exact], `k_pr7_i8g64_v2_unpack_test_sm70` [`0x4800` v2 + v1
+  compat], `k_pr7_top20_merge_sm70` [`5120+5120 -> K=20` tie-break + NaN guard],
+  `k_pr7_flash_decode_fp16q_q8kv_sm70`, `k_pr7_kv_pack_fp4_nope_sm70`, and
+  `k_pr7_flash_decode_q8rope_fp4nope_sm70`).
+
+| Feature / Live Dual-V100 Measurement (`V100-FP6-Diamond`, `TP=2`) | Baseline / Control | Upgraded (`v0.8.0`) | Gain / Parity |
+|---|---:|---:|---|
+| **Warm-URC `DFlash2` (`1.8K–2.9K` multi-turn `--serve --prefix-cache 4096`)** | Cold TTFT `694.6–975.5 ms` · Warm `B=1` fallback `74.5 tok/s` | **Warm TTFT `167.8–210.9 ms`** · **Warm `DFlash2` `244.1–393.1 tok/s`** | **`4.1×–5.0×` lower TTFT**, **`3.3×–5.2×` faster warm decode**; `96/96` bit-exact on `512`-aligned `cached=1536` |
+| **Async Wire-TTFT (`sse-gap-probe` live `/v1/chat/completions`, `n=64`)** | Sync save stalled TTFT / `[DONE]` | **Wire-TTFT `119.10 ms`**, `tok1->tok2 = 14.88 ms`, **`[DONE]` gap `0.015 ms`** | **`passed: true` (`0` violations)**, `388.6` SSE events/s (`max_gap = 16.18 ms`) |
+| **Probabilistic `DFlash2` Sampling (`T=0.7, top_p=0.95, seed=42/43/44`)** | Plain `B=1` `75.8 tok/s` | **`156.2–232.1 tok/s`** (`T=1.0`: `162.8–169.0 tok/s`; `top_k=20, pp=1.0`: `163.3–188.2 tok/s`) | `T=0` `80/80` bit-exact vs plain; `seed=42` `100%` repeatable; `42/43/44` genuinely distinct |
+| **`FR-Spec 32K` Special-Token Pinning (`248044..248076`)** | Plain `B=1` `77.54 tok/s` | **`382.45 tok/s` (`tau = 6.14`)** | **`43/43` bit-exact** crossing `<think>`, `</think>` (`248069`) & `<|im_end|>` (`248046`) |
+| **`--kv-fp16q` `HMMA.884` FP16-Q FlashDecode (`K9` Layer-63 `L=257`)** | `IDP4A` `max_abs = 0.125774` (`mean = 0.003138`) | **`max_abs = 0.002944` (`mean = 0.000199`)** | **`42.7×` lower `max_abs_err`**, `128/128` bit-exact vs `--kv-fp16`; `L=4015` `DFlash2` **`201.01` vs `193.76 tok/s` (`+3.7%`)**; `L=16012` prefill `542.51` vs `535.27` (`+1.4%`); `B=1` `L=4015` `66.57` vs `73.62` (`-9.6%`) |
+| **Asymmetric `--kv-fp4-nope` (`512K` Native Context on `2× V100-16GB`)** | `256K` (`Q8_0_64`, `1088 B/tok/layer`) | **`--max-seq 524288 --embed-host --rope-fp64`: `75.87 tok/s`** (`640 B/tok/layer`) | **`-41.18%` KV VRAM**, zero OOM on `2× V100-16GB`, coherent generation (`28/28` initial tokens bit-exact vs FP16 ref) |
+
+#### Idle-GPU Symmetric `ABBA` Zero-Regression (`v0.8.0` vs `v0.7.2` `main @ fabdc11`)
+
+Measured on idle Dual Tesla V100 (`0% / 0 MiB` preflight, symmetric `A -> B -> B -> A` order):
+
+| Suite | `v0.7.2` (`fabdc11`) | `v0.8.0` | Delta | Token Parity |
+|---|---:|---:|---:|---|
+| Diamond `pp512` | `3,569.44 tok/s` | **`3,562.41 tok/s`** | `-0.20%` | **BIT-EXACT (`4/4` iters)** |
+| Diamond `B=1 tg128` | `77.48 tok/s` | **`77.44 tok/s`** | `-0.05%` | **`128/128` BIT-EXACT** |
+| Diamond `DFlash2 tg128` | `274.42 tok/s` | **`274.12 tok/s`** | `-0.11%` | **`128/128` BIT-EXACT** |
+| Diamond `Vision` (`224×224`) | `77.38 tok/s` | **`77.38 tok/s`** | `+0.00%` | **`64/64` BIT-EXACT** |
+| Unsloth `UD-Q5_K_M pp512` | `3,488.83 tok/s` | **`3,487.46 tok/s`** | `-0.04%` | **BIT-EXACT (`4/4` iters)** |
+| Unsloth `UD-Q5_K_M` (`--decode-compact` `tg128`) | `75.31 tok/s` | **`75.44 tok/s`** | `+0.17%` | **`128/128` BIT-EXACT** |
+| Unsloth `UD-Q5_K_M` (`--decode-compact` `DFlash2`) | `289.78 tok/s` | **`289.24 tok/s`** | `-0.19%` | **`128/128` BIT-EXACT** |
+
 ---
 
 ## 6. Cross-Generation Proof — `A100-SXM4-40GB` (`SM80`) Real-Weight Cold-L2 Benchmarks
@@ -277,4 +312,12 @@ make clean && make all prof
 ./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --loop-adapter v3.1_ckpt_200_fp16.dloop \
   --loop-t 2 --loop-cd hidden --loop-omega 0.5 \
   --dflash2 Qwen3.8-27B-V100-FP6-Diamond/dflash2 -p "Solve step by step: ..." -n 256
+
+# 8. Serving/Sampling/Microarch Self-Test, Preflight, SSE Gap Probe, FP16-Q & 512K FP4-NoPE
+python3 tools/v100_ops_qa_gate.py preflight --expected-sm-clock 1530
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --bench-pr7
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --kv-q8 --kv-fp16q --hgca --hgca-threads 36 --bench-hgca
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --max-seq 524288 --kv-fp4-nope --embed-host --rope-fp64 --raw -p "The capital of France is" -n 32
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --dflash2 Qwen3.8-27B-V100-FP6-Diamond/dflash2 --temp 0.7 --top-p 0.95 --top-k 20 --presence-penalty 0.5 --seed 42 --raw -p "The capital of France is" -n 64
+python3 tools/v100_ops_qa_gate.py sse-gap-probe --url http://127.0.0.1:8088/v1/chat/completions --model qwen3.8-27b --max-tokens 64
 ```

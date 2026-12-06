@@ -78,7 +78,8 @@ global g_hgca_enabled, g_hgca_threads, g_bench_hgca
 global g_tp_asym_mode, g_tp_asym_ffn0, g_tp_asym_ffn1, g_tp_asym_ratio_milli
 global g_dec_inv_all
 global q38_pr4_init, q38_pr4_shutdown
-global q38_pfx_lookup_and_restore, q38_pfx_save_checkpoint, q38_pfx_print_stats
+global q38_pfx_lookup_and_restore, q38_pfx_save_checkpoint, q38_pfx_save_checkpoint_async
+global q38_pfx_async_fence, q38_async_kv_poll_hook, q38_pfx_print_stats
 global q38_batch_reset_slot, q38_batch_clone_slot_gpu, q38_batch_forward_ragged
 global q38_run_bench_batch, q38_run_bench_hgca, q38_tp_asym_probe
 global q38_hgca_attention_mt
@@ -163,7 +164,15 @@ g_pfx_last_cached_toks: resd 1
 g_pfx_last_slot_id:     resd 1
 g_pfx_last_restore_ns:  resq 1
 g_pfx_last_save_ns:     resq 1
-g_pfx_stage_va:         resq 2              ; 6 MiB/rank (2x3 MiB ping-pong) GPU-mappable sysmem
+g_pfx_stage_va:         resq 2              ; 8 MiB/rank (2x4 MiB ping-pong) GPU-mappable sysmem
+g_pfx_df2_tail_off:     resq 1              ; byte offset of DFlash2 5L ring tail inside GDN buffer
+g_akv_in_poll:          resd 1              ; re-entrancy guard for gpu_wait_u64 poll hook
+alignb 64
+g_async_kv_st:          resb AKVS_SIZE
+alignb 8
+g_async_kv_ops:         resb AKVO_SIZE
+alignb 8
+g_urc_df2_ops:          resb DF2O_SIZE
 g_pfx_ce_seq:           resq 2              ; monotonic host sem seq for PFX_ACE_SEM_OFF
 alignb 64
 g_pfx_ctx:              resb PFX_CTX_SIZE
@@ -292,6 +301,7 @@ q38_pr4_init:
 
 q38_pr4_shutdown:
     push    rbx
+    call    q38_pfx_async_fence
     call    q38_loop_shutdown
     cmp     dword [rel g_hgca_pool_inited], 0
     je      .pr4s_no_hgca
@@ -711,6 +721,11 @@ q38_pfx_init_engine:
     shl     edx, 2
     add     ecx, edx
 .pie_sz_ok:
+    mov     [rel g_pfx_df2_tail_off], rax
+    cmp     dword [rel df2_enabled], 0
+    je      .pie_df2_ok
+    add     rax, DF2_URC_TOTAL_BYTES
+.pie_df2_ok:
     mov     [rsp + PFX_CFG_GDN_BYTES], rax
     mov     eax, 69632
     cmp     dword [rel g_kv_q8], 0
@@ -764,6 +779,58 @@ q38_pfx_init_engine:
 
     mov     dword [rel g_pfx_active], 1
     mov     dword [rel g_pfx_last_slot_id], PFX_INVALID_ID
+    mov     dword [rel g_akv_in_poll], 0
+    mov     qword [rel g_gpu_wait_poll_fn], 0
+    lea     rdi, [rel g_async_kv_st]
+    call    pr7_async_kv_init
+    mov     dword [rel g_async_kv_st + AKVS_N_RANKS], 2
+    lea     rcx, [rel g_async_kv_ops]
+    lea     rax, [rel pr4_pfx_ce_submit_kv_blk]
+    mov     [rcx + AKVO_SUBMIT_KV], rax
+    lea     rax, [rel pr4_pfx_ce_wait]
+    mov     [rcx + AKVO_CE_WAIT], rax
+    lea     rax, [rel pfx_handle_read_kv_block]
+    mov     [rcx + AKVO_GET_KV_PTR], rax
+    lea     rax, [rel pfx_memcpy_nt]
+    mov     [rcx + AKVO_MEMCPY_NT], rax
+    lea     rax, [rel pr7_pfx_clear_inflight_cb]
+    mov     [rcx + AKVO_CLEAR_INFLIGHT], rax
+    lea     rax, [rel g_pfx_ctx]
+    mov     [rcx + AKVO_PFX_CTX], rax
+    mov     rax, [rel g_pfx_stage_va]
+    mov     [rcx + AKVO_STAGE0_VA], rax
+    mov     rax, [rel g_pfx_stage_va + 8]
+    mov     [rcx + AKVO_STAGE1_VA], rax
+    mov     qword [rcx + AKVO_STAGE_HALF_BYTES], PFX_STAGE_HALF_BYTES
+    xor     edi, edi
+    call    ace_ctx_ptr
+    mov     rax, [rax + ACE_PB_VA]
+    add     rax, PFX_ACE_SEM_OFF
+    mov     [rel g_async_kv_ops + AKVO_SEM0_PTR], rax
+    mov     edi, 1
+    call    ace_ctx_ptr
+    mov     rax, [rax + ACE_PB_VA]
+    add     rax, PFX_ACE_SEM_OFF
+    mov     [rel g_async_kv_ops + AKVO_SEM1_PTR], rax
+    lea     rcx, [rel g_urc_df2_ops]
+    lea     rax, [rel pr4_pfx_ce_submit_1d]
+    mov     [rcx + DF2O_CE_SUBMIT_1D], rax
+    lea     rax, [rel pr4_pfx_ce_wait]
+    mov     [rcx + DF2O_CE_WAIT], rax
+    lea     rax, [rel pfx_memcpy_nt]
+    mov     [rcx + DF2O_MEMCPY_NT], rax
+    mov     rax, [rel g_pfx_stage_va]
+    mov     [rcx + DF2O_STAGE0_VA], rax
+    mov     rax, [rel g_pfx_stage_va + 8]
+    mov     [rcx + DF2O_STAGE1_VA], rax
+    mov     qword [rcx + DF2O_STAGE_HALF_BYTES], PFX_STAGE_HALF_BYTES
+    mov     rax, [rel g_dev + G_DF2_AUX_VA]
+    mov     [rcx + DF2O_AUX0_VA], rax
+    mov     rax, [rel g_dev + G_STRIDE + G_DF2_AUX_VA]
+    mov     [rcx + DF2O_AUX1_VA], rax
+    mov     dword [rcx + DF2O_N_RANKS], 2
+    mov     dword [rcx + DF2O_PAD], 0
+    mov     qword [rcx + DF2O_RESERVED], 0
 
     ; Pre-fault first min(arena_bytes, 1 GiB) pages once at startup so live NVC3B5 saves hit zero kernel page-zero stalls!
     mov     rdi, [rel g_pfx_ctx + PFX_CTX_ARENA]
@@ -841,13 +908,24 @@ q38_pfx_lookup_and_restore:
     push    r13
     push    r14
     push    r15
-    ; Stack (88 B): [0]=slot_id, [4]=restored_len, [8]=t0, [16]=gdn0, [24]=gdn1,
-    ;               [32]=seq0, [40]=seq1, [48]=n_kv_blks, [56]=kv_raw_bytes
-    sub     rsp, 88
+    ; Stack (120 B): [0]=slot_id, [4]=restored_len, [8]=t0, [16]=gdn0, [24]=gdn1,
+    ;                [32]=seq0, [40]=seq1, [48]=n_kv_blks, [56]=kv_raw_bytes,
+    ;                [64]=saved_slot_flags, [72..103]=Pr7Df2Meta
+    sub     rsp, 120
 
     mov     dword [rel g_pfx_last_cached_toks], 0
     mov     dword [rel g_pfx_last_slot_id], PFX_INVALID_ID
+    mov     dword [rel g_pfx_last_df2_restored], 0
     mov     qword [rel g_pfx_last_restore_ns], 0
+    push    rdi
+    push    rsi
+    sub     rsp, 8
+    push    rdx
+    call    q38_pfx_async_fence
+    pop     rdx
+    add     rsp, 8
+    pop     rsi
+    pop     rdi
 
     cmp     dword [rel g_pfx_active], 0
     je      .plr_miss
@@ -878,6 +956,13 @@ q38_pfx_lookup_and_restore:
     mov     [rsp + 0], eax
     cmp     dword [rsp + 4], 0
     je      .plr_miss
+
+    ; Capture pre-pin slot flags (PFX_SLF_HAS_DF2_RING / PFX_SLF_DMA_INFLIGHT) BEFORE pinning!
+    mov     dword [rsp + 64], 0
+    lea     rdi, [rel g_pfx_ctx]
+    mov     esi, r12d
+    lea     rdx, [rsp + 64]
+    call    pfx_slot_get_flags
 
     ; Pin slot against eviction during overlapped Async DMA (PFX_SLF_DMA_INFLIGHT)
     lea     rdi, [rel g_pfx_ctx]
@@ -1252,6 +1337,31 @@ q38_pfx_lookup_and_restore:
     jmp     .plr_kv_lp
 
 .plr_done_dma:
+    ; Item #1: Warm-URC DFlash2 5-layer KV ring restore (zero VRAM overhead!)
+    cmp     dword [rel df2_enabled], 0
+    je      .plr_no_df2_res
+    cmp     qword [rel g_dev + G_DF2_AUX_VA], 0
+    je      .plr_no_df2_res
+    lea     rdi, [rel g_urc_df2_ops]
+    mov     rsi, [rsp + 16]
+    add     rsi, [rel g_pfx_df2_tail_off]
+    mov     rdx, [rsp + 24]
+    add     rdx, [rel g_pfx_df2_tail_off]
+    mov     ecx, [rsp + 64]
+    mov     r8d, [rsp + 4]
+    lea     r9,  [rsp + 72]
+    call    pr7_urc_df2_restore
+    cmp     eax, DF2_URC_RESTORED
+    jne     .plr_no_df2_res
+    mov     dword [rel g_pfx_last_df2_restored], 1
+    mov     eax, [rsp + 72 + DF2M_CTX_POS0]
+    mov     [rel g_df2_ctx_pos0], eax
+    mov     eax, [rsp + 72 + DF2M_CTX_LEN]
+    mov     [rel g_df2_ctx_len], eax
+    mov     dword [rel g_df2_n_ctx], 0
+    mov     dword [rel g_df2_prev_a], 0
+    mov     dword [rel g_df2_log_slot], 0
+.plr_no_df2_res:
     call    sys_clock_ns
     sub     rax, [rsp + 8]
     mov     [rel g_pfx_last_restore_ns], rax
@@ -1306,7 +1416,7 @@ q38_pfx_lookup_and_restore:
 .plr_miss:
     xor     eax, eax
 .plr_ret:
-    add     rsp, 88
+    add     rsp, 120
     pop     r15
     pop     r14
     pop     r13
@@ -1321,16 +1431,22 @@ q38_pfx_lookup_and_restore:
 ;   Saves GDN (reading active g_conv_parity bank!) + newly populated KV blocks
 ;   [parent_full_blks .. ceil(n_toks/64)-1] via Layer-Wise Overlapped NVC3B5 D2H!
 ; ----------------------------------------------------------------------------
+q38_pfx_save_checkpoint_async:
+    mov     r9d, 1
+    jmp     _q38_pfx_save_ckpt_impl
 q38_pfx_save_checkpoint:
+    xor     r9d, r9d
+_q38_pfx_save_ckpt_impl:
     push    rbx
     push    rbp
     push    r12
     push    r13
     push    r14
     push    r15
-    ; Stack (104 B -> 16B aligned!): [0]=toks, [8]=n_toks, [12]=n_kv_blks, [16]=parent_id, [20]=start_blk,
-    ;               [24]=t0, [32]=gdn0, [40]=gdn1, [48]=seq0, [56]=seq1, [64]=kv_raw_bytes, [72]=conv_vram_off
-    sub     rsp, 104
+    ; Stack (136 B -> 16B aligned!): [0]=toks, [8]=n_toks, [12]=n_kv_blks, [16]=parent_id, [20]=start_blk,
+    ;               [24]=t0, [32]=gdn0, [40]=gdn1, [48]=seq0, [56]=seq1, [64]=kv_raw_bytes, [72]=conv_vram_off,
+    ;               [80]=async_mode, [84]=async_end_blk, [88..119]=Pr7Df2Meta
+    sub     rsp, 136
 
     cmp     dword [rel g_pfx_active], 0
     je      .psc_noop
@@ -1340,6 +1456,13 @@ q38_pfx_save_checkpoint:
     mov     [rsp + 0], rdi
     mov     [rsp + 8], esi
     mov     [rsp + 16], ecx
+    mov     [rsp + 80], r9d
+    push    rdx
+    push    r8
+    call    q38_pfx_async_fence
+    pop     r8
+    pop     rdx
+    mov     esi, [rsp + 8]
     mov     eax, esi
     add     eax, 63
     shr     eax, 6
@@ -1652,6 +1775,119 @@ q38_pfx_save_checkpoint:
     jmp     .psc_ep_lp
 
 .psc_kv_start:
+    ; --- Phase 2b (Item #1): Snapshot DFlash2 5-layer KV ring into DDR4 tail (when active & synced!) ---
+    cmp     dword [rel df2_enabled], 0
+    je      .psc_kv_phase3
+    cmp     dword [rel g_df2_ring_synced], 0
+    je      .psc_kv_phase3
+    cmp     dword [rel g_df2_n_ctx], 0
+    jne     .psc_kv_phase3
+    cmp     qword [rel g_dev + G_DF2_AUX_VA], 0
+    je      .psc_kv_phase3
+    mov     eax, [rsp + 8]
+    mov     [rsp + 88 + DF2M_CTX_POS0], eax
+    mov     [rsp + 88 + DF2M_CTX_LEN], eax
+    mov     dword [rsp + 88 + DF2M_N_CTX], 0
+    mov     dword [rsp + 88 + DF2M_PREV_A], 0
+    mov     dword [rsp + 88 + DF2M_LOG_SLOT], 0
+    mov     dword [rsp + 88 + DF2M_RESERVED0], 0
+    mov     qword [rsp + 88 + DF2M_RESERVED1], 0
+    lea     rdi, [rel g_urc_df2_ops]
+    mov     rsi, [rsp + 32]
+    add     rsi, [rel g_pfx_df2_tail_off]
+    mov     rdx, [rsp + 40]
+    add     rdx, [rel g_pfx_df2_tail_off]
+    lea     rcx, [rsp + 88]
+    call    pr7_urc_df2_snapshot
+    test    eax, eax
+    js      .psc_kv_phase3
+    lea     rdi, [rel g_pfx_ctx]
+    mov     esi, r12d
+    mov     edx, PFX_SLF_HAS_DF2_RING
+    xor     ecx, ecx
+    call    pfx_slot_set_flags
+
+.psc_kv_phase3:
+    ; --- Phase 3 (Item #2): Async KV Checkpoint Split when async_mode != 0 ---
+    cmp     dword [rsp + 80], 0
+    je      .psc_kv_sync
+    mov     edi, [rsp + 20]
+    mov     esi, [rsp + 8]
+    call    pr7_async_kv_split_plan
+    mov     [rsp + 84], edx                 ; async_end_blk = floor(n_toks / 64)
+    mov     ebx, eax                        ; sync_tail_blk (-1 if 64-aligned)
+    mov     rax, [rel g_pfx_ctx + PFX_CTX_KV_RAW_BYTES]
+    mov     [rsp + 64], rax
+    test    ebx, ebx
+    js      .psc_akv_kick
+    ; Synchronously save the single partial tail block BEFORE decode mutates it!
+    xor     edi, edi
+    mov     rsi, [rel g_pfx_stage_va]
+    mov     edx, ebx
+    xor     ecx, ecx
+    call    pr4_pfx_ce_submit_kv_blk
+    mov     [rsp + 48], rax
+    mov     edi, 1
+    mov     rsi, [rel g_pfx_stage_va + 8]
+    mov     edx, ebx
+    xor     ecx, ecx
+    call    pr4_pfx_ce_submit_kv_blk
+    mov     [rsp + 56], rax
+    xor     edi, edi
+    mov     rsi, [rsp + 48]
+    call    pr4_pfx_ce_wait
+    test    rax, rax
+    js      .psc_dma_err
+    mov     edi, 1
+    mov     rsi, [rsp + 56]
+    call    pr4_pfx_ce_wait
+    test    rax, rax
+    js      .psc_dma_err
+    lea     rdi, [rel g_pfx_ctx]
+    mov     esi, r12d
+    mov     edx, ebx
+    xor     ecx, ecx
+    call    pfx_handle_read_kv_block
+    test    rax, rax
+    jz      .psc_dma_err
+    mov     rdi, rax
+    mov     rsi, [rel g_pfx_stage_va]
+    mov     rdx, [rsp + 64]
+    call    pfx_memcpy_nt
+    lea     rdi, [rel g_pfx_ctx]
+    mov     esi, r12d
+    mov     edx, ebx
+    mov     ecx, 1
+    call    pfx_handle_read_kv_block
+    test    rax, rax
+    jz      .psc_dma_err
+    mov     rdi, rax
+    mov     rsi, [rel g_pfx_stage_va + 8]
+    mov     rdx, [rsp + 64]
+    call    pfx_memcpy_nt
+    sfence
+.psc_akv_kick:
+    lea     rdi, [rel g_async_kv_st]
+    lea     rsi, [rel g_async_kv_ops]
+    mov     edx, r12d
+    mov     ecx, [rsp + 20]
+    mov     r8d, [rsp + 84]
+    mov     r9,  [rsp + 64]
+    call    pr7_async_kv_begin
+    test    eax, eax
+    js      .psc_dma_err
+    cmp     eax, PR7_AKV_INFLIGHT
+    jne     .psc_akv_done
+    lea     rcx, [rel q38_async_kv_poll_hook]
+    mov     [rel g_gpu_wait_poll_fn], rcx
+.psc_akv_done:
+    call    sys_clock_ns
+    sub     rax, [rsp + 24]
+    mov     [rel g_pfx_last_save_ns], rax
+    mov     eax, r12d
+    jmp     .psc_ret
+
+.psc_kv_sync:
     ; --- Phase 3: Overlapped Batched 16-Layer KV Block D2H Save (only new blocks!) ---
     mov     r13d, [rsp + 20]                ; start_blk (skips COW-shared parent blocks!)
     cmp     r13d, [rsp + 12]
@@ -1776,7 +2012,7 @@ q38_pfx_save_checkpoint:
 .psc_noop:
     mov     eax, PFX_INVALID_ID
 .psc_ret:
-    add     rsp, 104
+    add     rsp, 136
     pop     r15
     pop     r14
     pop     r13
@@ -1786,6 +2022,42 @@ q38_pfx_save_checkpoint:
     ret
 
 q38_pfx_print_stats:
+    ret
+
+pr7_pfx_clear_inflight_cb:
+    xor     edx, edx
+    mov     ecx, PFX_SLF_DMA_INFLIGHT
+    jmp     pfx_slot_set_flags
+
+q38_async_kv_poll_hook:
+    cmp     dword [rel g_akv_in_poll], 0
+    jne     .akp_ret
+    cmp     dword [rel g_async_kv_st + AKVS_ACTIVE], 0
+    je      .akp_disarm
+    mov     dword [rel g_akv_in_poll], 1
+    lea     rdi, [rel g_async_kv_st]
+    lea     rsi, [rel g_async_kv_ops]
+    call    pr7_async_kv_poll
+    mov     dword [rel g_akv_in_poll], 0
+    test    eax, eax
+    jg      .akp_ret
+.akp_disarm:
+    mov     qword [rel g_gpu_wait_poll_fn], 0
+.akp_ret:
+    ret
+
+q38_pfx_async_fence:
+    mov     qword [rel g_gpu_wait_poll_fn], 0
+    cmp     dword [rel g_async_kv_st + AKVS_ACTIVE], 0
+    je      .akf_ok
+    mov     dword [rel g_akv_in_poll], 1
+    lea     rdi, [rel g_async_kv_st]
+    lea     rsi, [rel g_async_kv_ops]
+    call    pr7_async_kv_fence
+    mov     dword [rel g_akv_in_poll], 0
+    ret
+.akf_ok:
+    xor     eax, eax
     ret
 
 ; ============================================================================
@@ -4932,6 +5204,12 @@ q38_run_bench_hgca:
     mov     r12, rax                        ; qmd_ptr
 
     lea     rsi, [rel k_flash_decode_q8_0_64_idp4a_sm70]
+    mov     r9d, 0xE400
+    cmp     dword [rel g_kv_fp16q], 0
+    je      .rbh_k_ok
+    lea     rsi, [rel k_pr7_flash_decode_fp16q_q8kv_sm70]
+    mov     r9d, 0x9F00
+.rbh_k_ok:
     lea     rax, [rel sass_kernels_start]
     sub     rsi, rax
     add     rsi, [rel g_dev + G_PROG_VA]
@@ -4939,7 +5217,6 @@ q38_run_bench_hgca:
     mov     rdx, 4096
     lea     rcx, [r12 + QSLOT_CBUF_OFF]
     mov     r8d, 64
-    mov     r9d, 0xE400
     call    gpu_fill_qmd_base
     mov     eax, [r12 + 17*4]
     and     eax, ~(0x7f << 18)
@@ -4949,10 +5226,17 @@ q38_run_bench_hgca:
     and     eax, ~(0x7f << 17)
     or      eax, (0x11 << 17)
     mov     [r12 + 20*4], eax
-    mov     dword [r12 + 12*4], 2           ; grid_x = 2 KV heads
+    mov     eax, 2
+    mov     ecx, ((384 << 16) | QMD_VERSION_V02_02)
+    cmp     dword [rel g_kv_fp16q], 0
+    je      .rbh_g_ok
+    mov     eax, 4
+    mov     ecx, ((128 << 16) | QMD_VERSION_V02_02)
+.rbh_g_ok:
+    mov     [r12 + 12*4], eax               ; grid_x = 2 (idp4a) or 4 (fp16q)
     mov     dword [r12 + 13*4], 1           ; grid_y = split_k = 1
     mov     dword [r12 + 14*4], 1
-    mov     dword [r12 + 18*4], ((384 << 16) | QMD_VERSION_V02_02)
+    mov     [r12 + 18*4], ecx
     or      dword [r12 + 5*4], QMD_DW5_INV_CONST
     or      dword [r12 + 33*4], QMD_DW33_CBUF0_INV
 

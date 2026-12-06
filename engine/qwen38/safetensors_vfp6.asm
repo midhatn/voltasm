@@ -166,6 +166,7 @@ global st_gpu_layers, st_gpu_embd, st_gpu_out_norm, st_gpu_lmhead, st_gpu_perm_l
 global st_tensors
 global st_perm_host_ptr
 global st_frspec_pre_sharded
+global g_vfp6_i8g64_v2
 
 section .rodata
 s_idx_file:     db "/model.safetensors.index.json", 0
@@ -174,6 +175,8 @@ s_qc_file:      db "/quantize_config.json", 0
 s_ieo_str:      db "interleaved_even_odd", 0
 s_weight_map:   db "weight_map", 0
 s_metadata:     db "__metadata__", 0
+s_fmt_ver:      db "format_version", 0
+s_vfp6_v2:      db "diamond-vfp6-v2", 0
 s_k_dtype:      db "dtype", 0
 s_k_shape:      db "shape", 0
 s_k_offsets:    db "data_offsets", 0
@@ -314,6 +317,7 @@ st_gpu_lmhead:      resb (2 * GSLOT_SIZE)
 st_gpu_perm_lut:    resb (2 * GSLOT_SIZE)
 st_gpu_layers:      resb (2 * 64 * GLAYER_STRIDE)
 st_perm_host_ptr:   resq 1
+g_vfp6_i8g64_v2:    resd 1
 st_embd_host_va:    resq 1
 st_frspec_pre_sharded: resd 1
 
@@ -1232,12 +1236,79 @@ _st_parse_shard:
     jne     .ps_err
     inc     rbx
 
-    ; Skip "__metadata__"
+    ; Inspect "__metadata__" for opt-in "format_version": "diamond-vfp6-v2"
     lea     rdi, [rel st_tmp_key]
     lea     rsi, [rel s_metadata]
     call    _st_streq
     test    eax, eax
     jz      .ps_tensor_obj
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .ps_err
+    cmp     byte [rbx], '{'
+    jne     .ps_meta_skip
+    inc     rbx
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .ps_err
+    cmp     byte [rbx], '}'
+    je      .ps_meta_close
+.ps_meta_lp:
+    lea     rdi, [rel st_tmp_key]
+    mov     esi, 256
+    call    _json_str
+    test    rax, rax
+    js      .ps_err
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .ps_err
+    cmp     byte [rbx], ':'
+    jne     .ps_err
+    inc     rbx
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .ps_err
+    lea     rdi, [rel st_tmp_key]
+    lea     rsi, [rel s_fmt_ver]
+    call    _st_streq
+    test    eax, eax
+    jz      .ps_meta_skip_val
+    cmp     byte [rbx], '"'
+    jne     .ps_meta_skip_val
+    lea     rdi, [rel st_tmp_key]
+    mov     esi, 256
+    call    _json_str
+    test    rax, rax
+    js      .ps_err
+    lea     rdi, [rel st_tmp_key]
+    lea     rsi, [rel s_vfp6_v2]
+    call    _st_streq
+    test    eax, eax
+    jz      .ps_meta_sep
+    mov     dword [rel g_vfp6_i8g64_v2], 1
+    jmp     .ps_meta_sep
+.ps_meta_skip_val:
+    call    _json_skip_val
+    test    rax, rax
+    js      .ps_err
+.ps_meta_sep:
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .ps_err
+    movzx   eax, byte [rbx]
+    cmp     al, ','
+    je      .ps_meta_nxt
+    cmp     al, '}'
+    je      .ps_meta_close
+    jmp     .ps_err
+.ps_meta_nxt:
+    inc     rbx
+    call    _json_ws
+    jmp     .ps_meta_lp
+.ps_meta_close:
+    inc     rbx
+    jmp     .ps_t_sep
+.ps_meta_skip:
     call    _json_skip_val
     test    rax, rax
     js      .ps_err
@@ -1509,6 +1580,7 @@ st_vfp6_load_dir:
     mov     dword [rel st_tensor_cnt], 0
     mov     dword [rel st_frspec_pre_sharded], 0
     mov     qword [rel st_perm_host_ptr], 0
+    mov     dword [rel g_vfp6_i8g64_v2], 0
     cld
     lea     rdi, [rel st_slot_map]
     mov     eax, -1

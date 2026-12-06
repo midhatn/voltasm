@@ -81,6 +81,7 @@
 %define PFX_SLF_ALIGNED         (1 << 2)    ; tok_len % blk_toks == 0
 %define PFX_SLF_PROMPT_END      (1 << 3)    ; prompt-end boundary (exempt from Delta=2048 stride)
 %define PFX_SLF_DMA_INFLIGHT    (1 << 4)    ; active async CE DMA export/restore (eviction-protected)
+%define PFX_SLF_HAS_DF2_RING    (1 << 5)    ; slot DDR4 tail contains valid DFlash2 5-layer KV ring snapshot
 
 ; --- FNV-1a 64-bit & SplitMix64 Constants ---
 %define PFX_FNV_OFFSET          0xcbf29ce484222325
@@ -3469,6 +3470,27 @@ pfx_slot_set_flags:
     xor     eax, eax
     ret
 .ssf_inv:
+    mov     rax, PFX_ERR_INVALID
+    ret
+
+; i64 pfx_slot_get_flags(PfxCtx *ctx [rdi], u32 slot_id [esi], u32 *out_flags [rdx]) -> 0 ok, <0 err
+pfx_slot_get_flags:
+    test    rdi, rdi
+    jz      .sgf_inv
+    test    rdx, rdx
+    jz      .sgf_inv
+    cmp     esi, [rdi + PFX_CTX_MAX_SLOTS]
+    jae     .sgf_inv
+    push    rdx
+    call    _pfx_slot_ptr
+    pop     rdx
+    cmp     dword [rax + PFX_SL_STATE], PFX_SLOT_FREE
+    je      .sgf_inv
+    mov     ecx, [rax + PFX_SL_FLAGS]
+    mov     [rdx], ecx
+    xor     eax, eax
+    ret
+.sgf_inv:
     mov     rax, PFX_ERR_INVALID
     ret
 

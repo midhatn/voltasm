@@ -20,7 +20,17 @@ extern q38_df2_step, q38_df2_commit_meta, q38_df2_flush
 extern g_df2_steps, g_df2_acc_total, g_df2_draft_ns, g_df2_verify_ns
 extern st_vfp6_load_dir
 extern g_vfp6_dir, g_tok_gguf_path, g_prompt_ids_str
+%define SCFG_TEMPERATURE        0
+%define SCFG_TOP_P              4
+%define SCFG_TOP_K              8
+%define SCFG_PRESENCE_PENALTY   12
+%define SCFG_SEED               16
+%define SCFG_FLAGS              24
 extern g_kv_q8, g_kv_fp16_force, g_max_seq, g_rope_fp64, g_kv_fp16_valid_end
+extern g_kv_fp16q, g_kv_fp4_nope, g_bench_pr7, q38_run_bench_pr7
+extern g_sampling_active, g_sampler_cfg, g_req_rng, g_presence_bitset
+extern g_cli_temp, g_cli_top_p, g_cli_top_k, g_cli_pres_pen, g_cli_seed, g_cli_has_seed
+extern g_df2_last_prob_n_comm, pr7_rng_seed, pr7_presence_reset, pr7_presence_mark
 extern g_frspec_m, g_sam_enabled, g_sam_min_len, g_spec_auto
 extern g_embed_host
 extern g_sam_steps, g_sam_acc_total, g_sam_draft_toks, g_plain_steps
@@ -54,7 +64,7 @@ extern q38_dump_gdn_state
 %endif
 
 section .rodata
-m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--serve [host:port]] [--prefix-cache [MiB]] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--kv-q8|--kv-fp16] [--max-seq N] [--rope-fp64] [--embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-hgca]", 10, 0
+m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--prefix-cache [MiB]] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--kv-q8|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--max-seq N] [--rope-fp64] [--embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-hgca] [--bench-pr7]", 10, 0
 m_fl_help:  db "--help", 0
 m_fl_h:     db "-h", 0
 m_def_p:    db "The capital of France is", 0
@@ -113,6 +123,16 @@ m_fl_lech:  db "--loop-echolock", 0
 m_fl_lric:  db "--loop-riccati", 0
 m_fl_lchs:  db "--loop-chase", 0
 m_fl_blp:   db "--bench-loop", 0
+m_fl_temp:  db "--temp", 0
+m_fl_topp:  db "--top-p", 0
+m_fl_topk:  db "--top-k", 0
+m_fl_ppen:  db "--presence-penalty", 0
+m_fl_seed:  db "--seed", 0
+m_fl_kv16q: db "--kv-fp16q", 0
+m_fl_kvfp4: db "--kv-fp4-nope", 0
+m_fl_bpr7:  db "--bench-pr7", 0
+align 4
+cli_f32_one: dd 0x3f800000
 m_val_on:   db "on", 0
 m_val_hid:  db "hidden", 0
 m_val_log:  db "logits", 0
@@ -237,6 +257,17 @@ _start:
     mov     qword [rel g_prompt_ids_str], 0
     mov     dword [rel g_kv_q8], 0
     mov     dword [rel g_kv_fp16_force], 0
+    mov     dword [rel g_kv_fp16q], 0
+    mov     dword [rel g_kv_fp4_nope], 0
+    mov     dword [rel g_bench_pr7], 0
+    mov     dword [rel g_sampling_active], 0
+    mov     dword [rel g_cli_temp], 0
+    mov     eax, [rel cli_f32_one]
+    mov     [rel g_cli_top_p], eax
+    mov     dword [rel g_cli_top_k], 0
+    mov     dword [rel g_cli_pres_pen], 0
+    mov     dword [rel g_cli_has_seed], 0
+    mov     qword [rel g_cli_seed], 0
     mov     dword [rel g_max_seq], 4096
     mov     dword [rel g_rope_fp64], 0
     mov     dword [rel g_frspec_m], 0
@@ -531,7 +562,7 @@ _start:
     call    parse_u64
     cmp     rax, 512
     jb      .usage
-    cmp     rax, 262144
+    cmp     rax, 524288
     ja      .usage
     mov     [rel g_max_seq], eax
     jmp     .arg_next
@@ -1069,8 +1100,106 @@ _start:
     lea     rsi, [rel m_fl_blp]
     call    str_eq
     test    rax, rax
-    jz      .chk_extra_fl2
+    jz      .chk_pr7_temp
     mov     dword [rel g_bench_loop], 1
+    jmp     .arg_next
+.chk_pr7_temp:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_temp]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_pr7_topp
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_f32_arg
+    test    edx, edx
+    jz      .usage
+    movss   [rel g_cli_temp], xmm0
+    jmp     .arg_next
+.chk_pr7_topp:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_topp]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_pr7_topk
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_f32_arg
+    test    edx, edx
+    jz      .usage
+    movss   [rel g_cli_top_p], xmm0
+    jmp     .arg_next
+.chk_pr7_topk:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_topk]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_pr7_ppen
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_u64
+    mov     [rel g_cli_top_k], eax
+    jmp     .arg_next
+.chk_pr7_ppen:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_ppen]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_pr7_seed
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_f32_arg
+    test    edx, edx
+    jz      .usage
+    movss   [rel g_cli_pres_pen], xmm0
+    jmp     .arg_next
+.chk_pr7_seed:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_seed]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_pr7_kv16q
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_u64
+    mov     [rel g_cli_seed], rax
+    mov     dword [rel g_cli_has_seed], 1
+    jmp     .arg_next
+.chk_pr7_kv16q:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_kv16q]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_pr7_kvfp4
+    mov     dword [rel g_kv_q8], 1
+    mov     dword [rel g_kv_fp16q], 1
+    jmp     .arg_next
+.chk_pr7_kvfp4:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_kvfp4]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_pr7_bench
+    mov     dword [rel g_kv_fp4_nope], 1
+    mov     dword [rel g_kv_q8], 0
+    jmp     .arg_next
+.chk_pr7_bench:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_bpr7]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_extra_fl2
+    mov     dword [rel g_bench_pr7], 1
     jmp     .arg_next
 .chk_extra_fl2:
 %ifdef DUMP_DF2_TAPS
@@ -1109,6 +1238,12 @@ _start:
     jmp     .arg_lp
 
 .args_done:
+    ; Enforce --max-seq <= 262144 unless --kv-fp4-nope is enabled (up to 524288)!
+    cmp     dword [rel g_max_seq], 262144
+    jbe     .mseq_lim_ok
+    cmp     dword [rel g_kv_fp4_nope], 0
+    je      .usage
+.mseq_lim_ok:
     ; 1. Auto-detect Diamond .safetensors dir/file vs GGUF (zero GGUF regression!)
     cmp     qword [rel g_vfp6_dir], 0
     jne     .load_diamond
@@ -1148,6 +1283,8 @@ _start:
 .load_diamond:
     ; Default Q8_0_64 KV ON for Diamond unless --kv-fp16 was explicitly passed!
     cmp     dword [rel g_kv_fp16_force], 0
+    jne     .dia_kv_ok
+    cmp     dword [rel g_kv_fp4_nope], 0
     jne     .dia_kv_ok
     mov     dword [rel g_kv_q8], 1
 .dia_kv_ok:
@@ -1231,8 +1368,19 @@ _start:
     call    sys_exit_group
 .chk_bench_loop_mode:
     cmp     dword [rel g_bench_loop], 0
-    je      .no_pr4_modes
+    je      .chk_bench_pr7_mode
     call    q38_run_bench_loop
+    push    rax
+    call    q38_pr4_shutdown
+    pop     rax
+    test    eax, eax
+    js      .die
+    xor     edi, edi
+    call    sys_exit_group
+.chk_bench_pr7_mode:
+    cmp     dword [rel g_bench_pr7], 0
+    je      .no_pr4_modes
+    call    q38_run_bench_pr7
     push    rax
     call    q38_pr4_shutdown
     pop     rax
@@ -1463,6 +1611,37 @@ _start:
 .te_feed_go:
     call    q38_sam_feed_prompt
 .te_sam_fed:
+    ; Initialize CLI sampler if --temp > 0 or --presence-penalty != 0
+    mov     dword [rel g_sampling_active], 0
+    movss   xmm0, [rel g_cli_temp]
+    movss   [rel g_sampler_cfg + SCFG_TEMPERATURE], xmm0
+    movss   xmm1, [rel g_cli_top_p]
+    movss   [rel g_sampler_cfg + SCFG_TOP_P], xmm1
+    mov     eax, [rel g_cli_top_k]
+    mov     [rel g_sampler_cfg + SCFG_TOP_K], eax
+    movss   xmm2, [rel g_cli_pres_pen]
+    movss   [rel g_sampler_cfg + SCFG_PRESENCE_PENALTY], xmm2
+    mov     dword [rel g_sampler_cfg + SCFG_FLAGS], 0
+    xorps   xmm3, xmm3
+    ucomiss xmm0, xmm3
+    ja      .cli_samp_init
+    ucomiss xmm2, xmm3
+    jp      .cli_samp_skip
+    je      .cli_samp_skip
+.cli_samp_init:
+    mov     rsi, [rel g_cli_seed]
+    cmp     dword [rel g_cli_has_seed], 0
+    jne     .cli_samp_seed
+    call    sys_clock_ns
+    mov     rsi, rax
+.cli_samp_seed:
+    mov     [rel g_sampler_cfg + SCFG_SEED], rsi
+    lea     rdi, [rel g_req_rng]
+    call    pr7_rng_seed
+    lea     rdi, [rel g_presence_bitset]
+    call    pr7_presence_reset
+    mov     dword [rel g_sampling_active], 1
+.cli_samp_skip:
     call    sys_clock_ns
     mov     r13, rax                            ; t0_pp
     xor     ebp, ebp                            ; local offset in prompt_buf = 0
@@ -1507,11 +1686,22 @@ _start:
     mov     esi, eax
     call    q38_loop_clip_prefill_chunk
     mov     eax, eax
+    mov     ecx, [rel g_sampling_active]
+    push    rcx
+    lea     rdx, [rbp + rax]
+    cmp     rdx, r12
+    jge     .cli_pp_sm_ok
+    mov     dword [rel g_sampling_active], 0
+.cli_pp_sm_ok:
     push    rax
     lea     rdi, [prompt_buf + rbp*4]
     mov     esi, eax
     mov     edx, ebx
     call    q38_forward_batch
+    pop     rcx
+    pop     rdx
+    mov     [rel g_sampling_active], edx
+    push    rcx
     test    eax, eax
     js      .die
     mov     r14d, eax
@@ -1577,6 +1767,12 @@ _start:
 
     ; --- DFlash2 100%-Lossless Speculative Decode Loop ---
     mov     [gen_buf + rbp*4], r14d
+    cmp     dword [rel g_sampling_active], 0
+    je      .cli_df2_t1_nm
+    lea     rdi, [rel g_presence_bitset]
+    mov     esi, r14d
+    call    pr7_presence_mark
+.cli_df2_t1_nm:
     mov     edi, r14d
     cmp     qword [rel cfg_has_tok], 0
     je      .skip_tws_1
@@ -1635,6 +1831,10 @@ _start:
     pop     r9                                  ; max_b (1..8)
     pop     r10                                 ; limit
     mov     r9d, [rel g_df2_last_verify_b]      ; actual verify_B (1..max_b, handles SAM/plain!)
+    cmp     dword [rel g_sampling_active], 0
+    je      .cli_df2_cnt_ok
+    mov     r9d, [rel g_df2_last_prob_n_comm]
+.cli_df2_cnt_ok:
 
     ; Exact lossless greedy acceptance loop (j = 0..max_b-1)
     xor     ecx, ecx                            ; j = 0
@@ -1649,6 +1849,12 @@ _start:
     push    r8
     push    r9
     push    r10
+    cmp     dword [rel g_sampling_active], 0
+    je      .cli_df2_nomark
+    lea     rdi, [rel g_presence_bitset]
+    mov     esi, r14d
+    call    pr7_presence_mark
+.cli_df2_nomark:
     mov     edi, r14d
     call    q38_loop_on_token
     mov     edi, r14d
@@ -1689,9 +1895,12 @@ _start:
     lea     rax, [rcx + 1]
     cmp     rax, r9
     jge     .df2_acc_done
+    cmp     dword [rel g_sampling_active], 0
+    jne     .cli_df2_acc_nx
     lea     rdx, [rel df2_vids]
     cmp     r14d, [rdx + rax*4]                 ; target_tok[j] == verify_ids[j+1]?
     jne     .df2_acc_done
+.cli_df2_acc_nx:
     inc     rcx
     jmp     .df2_acc_lp
 
@@ -1755,6 +1964,12 @@ _start:
 
 .gen_lp:
     mov     [gen_buf + rbp*4], r14d
+    cmp     dword [rel g_sampling_active], 0
+    je      .cli_gl_nomark
+    lea     rdi, [rel g_presence_bitset]
+    mov     esi, r14d
+    call    pr7_presence_mark
+.cli_gl_nomark:
     mov     edi, r14d
     cmp     qword [rel cfg_has_tok], 0
     je      .skip_tws_3

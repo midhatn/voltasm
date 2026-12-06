@@ -42,7 +42,8 @@ KERNEL_SRCS := \
 	engine/kernels/kernels_top7_sm70.asm \
 	engine/kernels/kernels_vision_sm70.asm \
 	engine/kernels/kernels_q26_bn16_bn32_sm70.asm \
-	engine/kernels/kernels_q28_loop_adapter_sm70.asm
+	engine/kernels/kernels_q28_loop_adapter_sm70.asm \
+	engine/kernels/kernels_pr7_v100_sm70.asm
 
 COMMON_OBJS := \
 	$(BUILD)/nvrm.o \
@@ -82,10 +83,10 @@ $(BUILD)/gguf_dflash2.o: engine/qwen38/gguf_dflash2.asm engine/qwen38/df2_safete
 $(BUILD)/safetensors_vfp6.o: engine/qwen38/safetensors_vfp6.asm engine/runtime/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/qwen38_engine.o: engine/qwen38/qwen38_engine.asm engine/qwen38/top7_runtime.inc engine/qwen38/sam_cpu_x86.inc engine/qwen38/dflash2_runtime.inc engine/qwen38/vision_runtime.inc engine/qwen38/vision_engine.inc engine/qwen38/prefix_cache_x86.inc engine/qwen38/hgca_avx2.inc engine/qwen38/parallel_batch_runtime.inc engine/qwen38/pr4_scale_runtime.inc engine/runtime/loop_runtime.inc engine/qwen38/loop_engine.inc engine/driver/async_ce_nvrm.inc engine/driver/nvrm_consts.inc | $(BUILD)
+$(BUILD)/qwen38_engine.o: engine/qwen38/qwen38_engine.asm engine/qwen38/frspec_special_pin.inc engine/qwen38/top7_runtime.inc engine/qwen38/sampler_x86.inc engine/qwen38/fast_divmod_x86.inc engine/qwen38/sam_cpu_x86.inc engine/qwen38/dflash2_runtime.inc engine/qwen38/vision_runtime.inc engine/qwen38/vision_engine.inc engine/qwen38/prefix_cache_x86.inc engine/qwen38/urc_df2_ring.inc engine/qwen38/serve_async_ttft.inc engine/qwen38/hgca_avx2.inc engine/qwen38/parallel_batch_runtime.inc engine/qwen38/pr4_scale_runtime.inc engine/runtime/loop_runtime.inc engine/qwen38/loop_engine.inc engine/driver/async_ce_nvrm.inc engine/driver/nvrm_consts.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/qwen38_engine_prof.o: engine/qwen38/qwen38_engine.asm engine/qwen38/top7_runtime.inc engine/qwen38/sam_cpu_x86.inc engine/qwen38/dflash2_runtime.inc engine/qwen38/vision_runtime.inc engine/qwen38/vision_engine.inc engine/qwen38/prefix_cache_x86.inc engine/qwen38/hgca_avx2.inc engine/qwen38/parallel_batch_runtime.inc engine/qwen38/pr4_scale_runtime.inc engine/runtime/loop_runtime.inc engine/qwen38/loop_engine.inc engine/driver/async_ce_nvrm.inc engine/driver/nvrm_consts.inc | $(BUILD)
+$(BUILD)/qwen38_engine_prof.o: engine/qwen38/qwen38_engine.asm engine/qwen38/frspec_special_pin.inc engine/qwen38/top7_runtime.inc engine/qwen38/sampler_x86.inc engine/qwen38/fast_divmod_x86.inc engine/qwen38/sam_cpu_x86.inc engine/qwen38/dflash2_runtime.inc engine/qwen38/vision_runtime.inc engine/qwen38/vision_engine.inc engine/qwen38/prefix_cache_x86.inc engine/qwen38/urc_df2_ring.inc engine/qwen38/serve_async_ttft.inc engine/qwen38/hgca_avx2.inc engine/qwen38/parallel_batch_runtime.inc engine/qwen38/pr4_scale_runtime.inc engine/runtime/loop_runtime.inc engine/qwen38/loop_engine.inc engine/driver/async_ce_nvrm.inc engine/driver/nvrm_consts.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -DPROFILE_QMD -o $@ $<
 
 $(BUILD)/main.o: engine/qwen38/main.asm engine/qwen38/hf_tokenizer.inc engine/qwen38/http_openai.inc engine/qwen38/serve_runtime.inc engine/runtime/constants.inc | $(BUILD)
@@ -153,7 +154,9 @@ emu-ci: $(BUILD)/kernels_all_q38.o
 	PYTHONPATH=toolchain:tools $(PYTHON) -B -W error -m unittest -v \
 		tests/test_emu_sm70.py \
 		tests/test_qmd_ampere.py \
-		tests/test_sandbox_guard.py
+		tests/test_sandbox_guard.py \
+		tests/test_pr7_sampler.py \
+		tests/test_pr7_v100_upgrades.py
 
 audit-cpu: $(BUILD)/kernels_all_q38.o voltasm
 	$(PYTHON) -B toolchain/sass.py verify --arch SM70 $(BUILD)/kernels_all_q38.o
@@ -184,7 +187,7 @@ help:
 	@echo "  make verify-static Assert 0 INTERP, 0 DYNAMIC, GNU_STACK RW, stripped static ELFs & --help"
 	@echo "  make test          Run all unit, emulator, QMD, sandbox, runtime, auditor tests, .sass examples & provenance"
 	@echo "  make emu-ci        Zero-GPU SM70 SASS emulator oracle, Ampere QMD v3.0 & Linux sandbox guard (-W error)"
-	@echo "  make audit-cpu     Zero-CUDA 168,960-slot SM70 round-trip + all 3 CFG hazard auditors"
+	@echo "  make audit-cpu     Zero-CUDA 170,864-slot SM70 round-trip + all 3 CFG hazard auditors"
 	@echo "  make audit         CUDA 12.x nvdisasm independent differential oracle audit (fail-closed)"
 	@echo "  make hygiene       Verify LICENSE/NOTICE, zero leaked paths/IPs, valid doc links"
 	@echo "  make clean         Remove build/ directory and ./voltasm"

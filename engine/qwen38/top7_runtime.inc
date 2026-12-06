@@ -49,6 +49,10 @@ global g_df2_last_draft_ns, g_df2_last_verify_ns
 global q38_sam_init, q38_sam_reset, q38_sam_feed_prompt
 global q38_sam_step_anchor, q38_sam_decide, q38_sam_on_step_done, q38_sam_record_commit
 global df2_supp_build_inv, df2_supp_reset, df2_supp_note_tokens, df2_supp_sync_ctrl
+global g_kv_fp16q, g_kv_fp4_nope, g_kv_fp4_layer_bytes, g_kv_fp4_sub_off, g_bench_pr7
+global g_sampling_active, g_sampler_cfg, g_req_rng, g_presence_bitset
+global g_cli_temp, g_cli_top_p, g_cli_top_k, g_cli_pres_pen, g_cli_seed, g_cli_has_seed
+global g_pfx_last_df2_restored, g_df2_ring_synced, g_df2_last_prob_n_comm
 
 section .rodata
 align 8
@@ -133,6 +137,30 @@ alignb 64
 g_supp_vocab_ids:   resd DF2_SUPP_CAP
 g_supp_row_r0:      resd DF2_SUPP_CAP
 g_supp_row_r1:      resd DF2_SUPP_CAP
+
+; PR #7 runtime flags, sampling state & KV-FP4 layout
+alignb 8
+g_kv_fp16q:             resd 1
+g_kv_fp4_nope:          resd 1
+g_bench_pr7:            resd 1
+g_sampling_active:      resd 1
+g_pfx_last_df2_restored: resd 1
+g_df2_ring_synced:      resd 1
+g_df2_last_prob_n_comm: resd 1
+g_cli_temp:             resd 1
+g_cli_top_p:            resd 1
+g_cli_top_k:            resd 1
+g_cli_pres_pen:         resd 1
+g_cli_has_seed:         resd 1
+alignb 8
+g_cli_seed:             resq 1
+g_kv_fp4_layer_bytes:   resq 1
+g_kv_fp4_sub_off:       resq 6
+alignb 64
+g_sampler_cfg:          resb 32
+g_req_rng:              resb 16
+alignb 64
+g_presence_bitset:      resb 31040
 
 section .text
 %include "sam_cpu_x86.inc"
@@ -678,7 +706,9 @@ df2_supp_reset:
     mov     dword [rel g_supp_head], 0
     mov     dword [rel g_supp_cnt], 0
     mov     dword [rel g_supp_dirty], 1
-    ret
+    lea     rdi, [rel df2_qwen38_pinned_specials]
+    mov     esi, PR7_QWEN38_SPECIAL_COUNT
+    jmp     df2_supp_note_tokens
 
 ; void df2_supp_note_tokens(rdi = tok_ptr, esi = count)
 df2_supp_note_tokens:

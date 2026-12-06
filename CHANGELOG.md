@@ -4,6 +4,31 @@ All notable milestones in `voltasm` are documented here. Every release builds as
 zero-libc, zero-CUDA static ELF64 executable (`nasm` + `ld` only) and passes strict
 128-bit SM70 instruction round-trip and static CFG hazard verification.
 
+## v0.8.0 — Warm-URC `DFlash2`, Async Wire-TTFT, Lossless Probabilistic Sampling, SM70 Microarch Kernels & Silicon-Ops QA Gate
+
+Expands `./voltasm` to **`238` SM70 kernels** (`32` modules, `170,864` instruction slots, `2,733,824 B`
+[`2.607 MiB <= 3.000 MiB`] kernel `.rodata`, `3,031,576 B` stripped static ELF, **`+0` new warnings /
+`+0` new notes** across all 3 Volta auditors, `150` total tests / `82` strict `-W error` `emu-ci` tests)
+while maintaining `100%` backward compatibility with `diamond-vfp6-v1` and `UD-Q5_K_M.gguf` (`7/7`
+symmetric `ABBA` suites bit-exact within `<= 0.20%` noise band).
+
+### Added
+- **Warm-URC `DFlash2` 5-Layer KV Ring Snapshot (`engine/qwen38/urc_df2_ring.inc`, `prefix_cache_x86.inc`, `pr4_scale_runtime.inc`, `serve_runtime.inc`):**
+  - Appends the `20 MiB/GPU` 5-layer `DFlash2` KV ring (`PFX_SLF_HAS_DF2_RING`, `0.00 MiB` extra GPU VRAM) to DDR4 Hybrid URC slots so warm multi-turn prefix-cache hits stay on `DFlash2` (**`244.1–393.1 tok/s`**, `3.3×–5.2×` faster than `74.5 tok/s` `B=1` fallback) while cutting TTFT `4.1×–5.0×` (`694.6–975.5 ms -> 167.8–210.9 ms`, `96/96` bit-exact on `512`-aligned `cached=1536`).
+- **Async Wire-TTFT & `COPY4` KV Checkpoint Split (`engine/qwen38/serve_async_ttft.inc`, `engine/driver/nvrm.asm`, `serve_runtime.inc`):**
+  - Emits Token 1 on the wire *before* `q38_pfx_save_checkpoint_async`, saves mutable GDN+conv+DF2 ring+tail block synchronously, streams immutable completed 64-token KV blocks asynchronously on `COPY4` behind live decode (`PFX_SLF_DMA_INFLIGHT` eviction-safe, polled inside `gpu_wait_u64`), and defers `q38_df2_flush` + `q38_pfx_async_fence` past `[DONE]` (`sse-gap-probe` PASS: `0.015 ms` `[DONE]` tail, `0` violations, `388.6` SSE events/s).
+- **Real Stochastic Sampling & Lossless Probabilistic `DFlash2` Rejection (`engine/qwen38/sampler_x86.inc`, `http_openai.inc`, `serve_runtime.inc`, `dflash2_runtime.inc`, `main.asm`, `k_pr7_top20_merge_sm70`):**
+  - Wires `temperature`, `top_p`, `top_k`, `presence_penalty` (`[-2.0, +2.0]`), and `seed` (`SplitMix64` -> `xoshiro256**`) in both `--serve` and CLI (`--temp`, `--top-p`, `--top-k`, `--presence-penalty`, `--seed`), preserving `100%` bit-exact greedy fast path at `temperature == 0.0` (`80/80` exact vs plain).
+  - Live probabilistic `DFlash2` runs at `156.2–232.1 tok/s` (`T=0.7, top_p=0.95`), `163.3–188.2 tok/s` (`top_k=20, presence_penalty=1.0`), and `162.8–169.0 tok/s` (`T=1.0`) with `100%` identical repeatability for fixed `seed` and genuinely diverse coherent completions across distinct seeds.
+- **`FMNMX` `[-65504, 65504]` Residual Tap Guard & `FR-Spec` Qwen3.8 Special-Token Pinning (`k_pr7_tap_f32_to_f16_clamped_sm70`, `engine/qwen38/frspec_special_pin.inc`, `top7_runtime.inc`):**
+  - Prevents FP16 `±Inf`/NaN corruption in `DFlash2` residual taps (`regs=40`, Volta `+2` reserve verified) and pins all `33` Qwen3.8 special tokens (`248044..248076`) into the `FR-Spec` supplement (`43/43` bit-exact crossing `<think>`, `</think>`, `<|im_end|>` at `382.45 tok/s`, `tau=6.14`).
+- **7 Audited Volta `SM70` Microarchitecture Kernels & Opt-In Modes (`engine/kernels/kernels_pr7_v100_sm70.asm`, `fast_divmod_x86.inc`, `safetensors_vfp6.asm`, `tools/pr7_v2_codec.py`, `--bench-pr7`):**
+  - **`--kv-fp16q` (`k_pr7_flash_decode_fp16q_q8kv_sm70`):** `HMMA.884` FP16-Q + `V`-byte register prefetch FlashDecode cutting Layer-63 `Q8_0_64` `max_abs_err` **`42.7×`** (`0.125774 -> 0.002944`, eliminating `K9`), matching `--kv-fp16` `128/128` bit-exact, and beating `--kv-q8` on `L=4015` `DFlash2` (`+3.7%`) and `L=16012` prefill (`+1.4%`), while keeping `--kv-q8` (`IDP4A`) default for zero `B=1` long-context regression.
+  - **`--kv-fp4-nope` (`k_pr7_kv_pack_fp4_nope_sm70` + `k_pr7_flash_decode_q8rope_fp4nope_sm70`):** Asymmetric `Q8-RoPE + FP4-NoPE` KV (`-41.18%` KV VRAM, `640 B/tok/layer`) unlocking native **`512K` (`--max-seq 524288 --embed-host --rope-fp64`)** on `2× V100-16GB` (`75.87 tok/s` live).
+  - **`k_pr7_fast_divmod_u32_sm70`**, opt-in `diamond-vfp6-v2` `0x4800` scale-shifted codec (`tools/pr7_v2_codec.py`, `k_pr7_i8g64_v2_unpack_test_sm70`), and live `--bench-pr7` 6-suite Dual-V100 self-test (`6/6` PASS).
+- **Silicon-Ops QA Gate & 29 Pure-NASM/Python CI Tests (`tools/v100_ops_qa_gate.py`, `tests/test_pr7_sampler.py`, `tests/test_pr7_v100_upgrades.py`):**
+  - Adds hardware preflight, forced-decode KLD self-consistency, live SSE wire-TTFT/gap probe, and HF release audit tooling plus `29` strict `-W error` zero-`gcc` tests wired into `make test`, `make emu-ci`, and GitHub Actions CI.
+
 ## v0.7.2 — Zero-GPU Volta `SM70` Functional SASS Emulator, Ampere `SM80`/`SM86` QMD v3.00 & Linux Sandbox Guard
 
 Adds a zero-dependency CPU functional Volta `SM70` SASS warp emulator, a bit-exact
