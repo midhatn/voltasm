@@ -2026,10 +2026,11 @@ q38_df2_step:
     cmp     dword [rsp + 4], 1
     jle     .do_b1_plain_path
 
-    ; Under stochastic T>0 / presence_penalty sampling, always run full DFlash2 draft for exact q_j!
-    cmp     dword [rel g_sampling_active], 0
-    jne     .do_full_draft
-    ; M8-SAM Phase-A & Top7LmsCtrl (--sam / --spec auto) decision hook (STRICT invariant: DFlash2 stays k=7!)
+    ; M8-SAM Phase-A & Top7LmsCtrl (--sam / --spec auto) decision hook.
+    ; Active for both greedy (T=0) and stochastic (T>0 / presence_penalty) decoding;
+    ; when g_sampling_active != 0 and mode == 1, .do_sam_or_plain_sync populates exact
+    ; point-mass q_j = delta_{x_j} so pr7_df2_reject_sample stays strictly lossless.
+    ; (STRICT invariant: DFlash2 stays k=7!)
     mov     eax, [rel g_sam_enabled]
     or      eax, [rel g_spec_auto]
     jz      .do_full_draft
@@ -2082,7 +2083,41 @@ q38_df2_step:
     mov     rdi, [rsp + 8]
     mov     eax, [rel g_df2_anchor_tok]
     mov     [rdi], eax
-    jmp     .draft_done
+    ; Under T>0 / sampling with M8-SAM (mode == 1): populate exact lossless point-mass
+    ; proposal q_j(x_j) = 1.0f into g_df2_draft_{ids,probs}[j*20 + 0], padding slots
+    ; 1..19 with {0xFFFFFFFF, 0.0f}. Plain mode == 0 (B=1, k_draft=0) skips straight
+    ; to .draft_done so df2_verify_reject_block samples p_target[0] directly.
+    cmp     dword [rel g_sampling_active], 0
+    je      .draft_done
+    cmp     dword [rel g_df2_last_mode], 1
+    jne     .draft_done
+    mov     ecx, [rel g_df2_last_k]             ; k_draft in 1..7
+    test    ecx, ecx
+    jle     .draft_done
+    cmp     ecx, 7
+    jbe     .sam_pm_k_ok
+    mov     ecx, 7
+.sam_pm_k_ok:
+    lea     r10, [rel g_df2_draft_ids]
+    lea     r11, [rel g_df2_draft_probs]
+    xor     r8d, r8d                            ; j = 0..k_draft-1
+.sam_pm_lp:
+    cmp     r8d, ecx
+    jge     .draft_done
+    mov     eax, [rdi + r8*4 + 4]               ; x_j = verify_ids[j + 1]
+    mov     [r10], eax
+    mov     dword [r11], 0x3f800000             ; 1.0f
+    mov     edx, 1
+.sam_pm_pad:
+    mov     dword [r10 + rdx*4], 0xFFFFFFFF
+    mov     dword [r11 + rdx*4], 0
+    inc     edx
+    cmp     edx, 20
+    jl      .sam_pm_pad
+    add     r10, 80                             ; next row (20 * 4 bytes)
+    add     r11, 80
+    inc     r8d
+    jmp     .sam_pm_lp
 
 .do_full_draft:
     mov     ecx, [rel g_df2_n_ctx]
