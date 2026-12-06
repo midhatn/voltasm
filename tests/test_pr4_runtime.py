@@ -1497,6 +1497,7 @@ g_sampling_active: resd 1
 g_sampler_cfg: resb 32
 g_req_rng: resb 16
 g_presence_bitset: resb 31040
+g_kv_fp4_nope: resd 1
 
 section .text
 ; Minimal stubs for unused engine externs referenced by serve_runtime.inc

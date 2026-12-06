@@ -6254,7 +6254,8 @@ q38_engine_init:
     jmp     .b8_attn_kv_done
 
 .b8_attn_kvfp4:
-    ; Item #6d: Asymmetric RoPE-Q8 / NoPE-FP4-E2M1 KV Cache (-41.18% KV VRAM, 512K context!)
+    ; Item #6d: Asymmetric RoPE-Q8 / NoPE-FP4-E2M1 KV Cache (-41.18% KV VRAM, 512K context, full B=1..8!)
+    ; 1. Q-only RMSNorm + RoPE64 (grid = (12, B, 1) -> NEVER touches G_KV_VA!)
     EMIT_Q  k_qk_norm_rope_kv_256_batch_q38, 12, 1, 32, 48, 0x400
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_BUFA_OFF]
@@ -6278,49 +6279,14 @@ q38_engine_init:
     mov     [rdx + 0x1a8], r8
     mov     r8, [rel g_cur_state_va]
     mov     [rdx + 0x1b0], r8
-    EMIT_Q  k_qk_norm_rope_kv_256_batch_q38, 1, 1, 32, 48, 0x400
+    mov     rdi, rax
+    mov     esi, PT_GRID_Y_B
+    call    add_patch
+
+    ; 2. Fused K-RMSNorm + RoPE64 + Asymmetric RoPE-Q8/NoPE-FP4 KV Pack (grid = (2, B, 1))
+    EMIT_Q  k_pr7_kv_pack_fp4_nope_sm70, 2, 1, 256, 48, 0x400
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_BUFC_OFF]
-    mov     [rdx + 0x160], r8
-    mov     [rdx + 0x168], r8
-    mov     [rdx + 0x170], r8
-    lea     r8, [rcx + ACT_LOGITS_OFF]
-    mov     [rdx + 0x178], r8
-    mov     qword [rdx + 0x180], 0
-    mov     qword [rdx + 0x188], 0
-    mov     r9, [rsp + 8]
-    mov     r8, [r9 + SL_ATT_KNORM*GSLOT_SIZE + GSLOT_VA]
-    mov     [rdx + 0x190], r8
-    mov     [rdx + 0x198], r8
-    mov     r8, [r12 + G_ROPE_VA]
-    mov     [rdx + 0x1a0], r8
-    add     r8, [rel g_rope_sin_off]
-    mov     [rdx + 0x1a8], r8
-    mov     r8, [rel g_cur_state_va]
-    mov     [rdx + 0x1b0], r8
-    EMIT_Q  k_qk_norm_rope_kv_256_batch_q38, 1, 1, 32, 48, 0x400
-    mov     rcx, [r12 + G_ACT_VA]
-    lea     r8, [rcx + ACT_BUFC_OFF + 1024]
-    mov     [rdx + 0x160], r8
-    mov     [rdx + 0x168], r8
-    mov     [rdx + 0x170], r8
-    lea     r8, [rcx + ACT_LOGITS_OFF + 1024]
-    mov     [rdx + 0x178], r8
-    mov     qword [rdx + 0x180], 0
-    mov     qword [rdx + 0x188], 0
-    mov     r9, [rsp + 8]
-    mov     r8, [r9 + SL_ATT_KNORM*GSLOT_SIZE + GSLOT_VA]
-    mov     [rdx + 0x190], r8
-    mov     [rdx + 0x198], r8
-    mov     r8, [r12 + G_ROPE_VA]
-    mov     [rdx + 0x1a0], r8
-    add     r8, [rel g_rope_sin_off]
-    mov     [rdx + 0x1a8], r8
-    mov     r8, [rel g_cur_state_va]
-    mov     [rdx + 0x1b0], r8
-    EMIT_Q  k_pr7_kv_pack_fp4_nope_sm70, 2, 1, 256, 48, 0x100
-    mov     rcx, [r12 + G_ACT_VA]
-    lea     r8, [rcx + ACT_LOGITS_OFF]
     mov     [rdx + 0x160], r8
     lea     r8, [rcx + ACT_BUFY_OFF]
     mov     [rdx + 0x168], r8
@@ -6329,7 +6295,19 @@ q38_engine_init:
     mov     r8, [rel g_cur_state_va]
     mov     [rdx + 0x1a0], r8
     mov     dword [rdx + 0x1a8], 0
-    mov     dword [rdx + 0x1ac], 1
+    mov     dword [rdx + 0x1ac], 0
+    mov     r9, [rsp + 8]
+    mov     r8, [r9 + SL_ATT_KNORM*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1b0], r8
+    mov     r8, [r12 + G_ROPE_VA]
+    mov     [rdx + 0x1b8], r8
+    add     r8, [rel g_rope_sin_off]
+    mov     [rdx + 0x1c0], r8
+    mov     rdi, rax
+    mov     esi, PT_GRID_Y_B
+    call    add_patch
+
+    ; 3. Split-K=32 Asymmetric RoPE-Q8 / NoPE-FP4 FlashDecode (full B=1..8 causal!)
     EMIT_Q  k_pr7_flash_decode_q8rope_fp4nope_sm70, 12, 32, 32, 64, 0
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_SK_OFF]
@@ -6342,7 +6320,9 @@ q38_engine_init:
     mov     [rdx + 0x1a0], r8
     mov     dword [rdx + 0x1a8], 32
     mov     dword [rdx + 0x1ac], 0
-    mov     dword [rdx + 0x1b0], 1
+    mov     dword [rdx + 0x1b0], 0
+
+    ; 4. Split-K Online LSE Reduce + Attention Gate -> ACT_XF16_OFF (grid = (12, B, 1))
     EMIT_Q  k_flash_decode_q8_0_64_red_sm70, 12, 1, 32, 48, 0
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_XF16_OFF]
@@ -6356,6 +6336,9 @@ q38_engine_init:
     mov     dword [rdx + 0x180], 32
     mov     dword [rdx + 0x184], 0
     mov     dword [rdx + 0x188], 0
+    mov     rdi, rax
+    mov     esi, PT_GRID_Y_B
+    call    add_patch
 .b8_attn_kv_done:
 %ifdef PROFILE_QMD
     cmp     r14d, 3
@@ -7049,6 +7032,7 @@ q38_forward_batch:
     call    q38_loop_forward_batch
     jmp     .fb_ret
 .fb_loop_chunk:
+    mov     r13d, [rel g_sampling_active]
     xor     ebx, ebx
     xor     r12d, r12d
 .fb_lp_chk:
@@ -7059,6 +7043,13 @@ q38_forward_batch:
     jle     .fb_lp_ok
     mov     eax, 8
 .fb_lp_ok:
+    xor     edx, edx
+    lea     ecx, [ebx + eax]
+    cmp     ecx, r15d
+    jl      .fb_lp_sm
+    mov     edx, r13d
+.fb_lp_sm:
+    mov     [rel g_sampling_active], edx
     push    rax
     lea     rdi, [r14 + rbx*4]
     mov     esi, eax
@@ -7071,38 +7062,47 @@ q38_forward_batch:
     add     ebx, ecx
     jmp     .fb_lp_chk
 .fb_lp_dn:
+    mov     [rel g_sampling_active], r13d
     mov     eax, r12d
     jmp     .fb_ret
 .fb_lp_err:
+    mov     [rel g_sampling_active], r13d
     mov     eax, -1
     jmp     .fb_ret
 .fb_no_loop:
-    ; Under --kv-fp4-nope with B > 1: route through B=1 asymmetric FP4-NoPE KV graph!
+    ; Under --kv-fp4-nope with B > 8: route through B<=8 asymmetric FP4-NoPE KV graph!
     cmp     dword [rel g_kv_fp4_nope], 0
     je      .fb_no_fp4_chunk
-    cmp     r15d, 1
+    cmp     r15d, 8
     jle     .fb_no_fp4_chunk
     mov     r13d, [rel g_sampling_active]
     xor     ebx, ebx
     xor     r12d, r12d
 .fb_fp4_lp:
-    cmp     ebx, r15d
-    jge     .fb_fp4_dn
-    xor     eax, eax
-    lea     ecx, [ebx + 1]
+    mov     eax, r15d
+    sub     eax, ebx
+    jle     .fb_fp4_dn
+    cmp     eax, 8
+    jle     .fb_fp4_sz
+    mov     eax, 8
+.fb_fp4_sz:
+    xor     edx, edx
+    lea     ecx, [ebx + eax]
     cmp     ecx, r15d
     jl      .fb_fp4_sm
-    mov     eax, r13d
+    mov     edx, r13d
 .fb_fp4_sm:
-    mov     [rel g_sampling_active], eax
+    mov     [rel g_sampling_active], edx
+    push    rax
     lea     rdi, [r14 + rbx*4]
-    mov     esi, 1
+    mov     esi, eax
     lea     edx, [ebp + ebx]
     call    q38_forward_batch
     mov     r12d, eax
+    pop     rcx
     test    r12d, r12d
     js      .fb_fp4_err
-    inc     ebx
+    add     ebx, ecx
     jmp     .fb_fp4_lp
 .fb_fp4_dn:
     mov     [rel g_sampling_active], r13d
@@ -7130,6 +7130,7 @@ q38_forward_batch:
     mov     [rel g_kv_fp16_valid_end], eax
     jmp     .fb_no_lc_chunk
 .fb_do_lc_chunk:
+    mov     r13d, [rel g_sampling_active]
     xor     ebx, ebx
     xor     r12d, r12d
 .fb_lc_lp:
@@ -7140,6 +7141,13 @@ q38_forward_batch:
     jle     .fb_lc_ok
     mov     eax, 8
 .fb_lc_ok:
+    xor     edx, edx
+    lea     ecx, [ebx + eax]
+    cmp     ecx, r15d
+    jl      .fb_lc_sm
+    mov     edx, r13d
+.fb_lc_sm:
+    mov     [rel g_sampling_active], edx
     push    rax
     lea     rdi, [r14 + rbx*4]
     mov     esi, eax
@@ -7152,9 +7160,11 @@ q38_forward_batch:
     add     ebx, ecx
     jmp     .fb_lc_lp
 .fb_lc_done:
+    mov     [rel g_sampling_active], r13d
     mov     eax, r12d
     jmp     .fb_ret
 .fb_lc_err:
+    mov     [rel g_sampling_active], r13d
     mov     eax, -1
     jmp     .fb_ret
 .fb_no_lc_chunk:
@@ -8481,7 +8491,7 @@ q38_sync_lmh_t20_mode:
 .slt_r0:
     lea     r9, [r8 + 0x40000]
 .slt_vas_ok:
-    ; Patch g_pf_lmh_qmd[rank], g_b8_lmh_qmd[rank], g_spec_lmh_qmd[rank]
+    ; Patch g_pf_lmh_qmd[rank], g_b8_lmh_qmd[rank], g_spec_lmh_qmd[rank], and Loop LM-head QMDs
     lea     rdx, [rel g_pf_lmh_qmd]
     mov     rbx, [rdx + rcx*8]
     call    .slt_patch_one
@@ -8491,15 +8501,27 @@ q38_sync_lmh_t20_mode:
     lea     rdx, [rel g_spec_lmh_qmd]
     mov     rbx, [rdx + rcx*8]
     call    .slt_patch_one
-    ; Invalidate constant cache on G_SPEC_FIRST_QMD too (PF/B8 handled via g_dec_inv_all=1)
+    lea     rdx, [rel g_loop_main_lmh_qmd]
+    mov     rbx, [rdx + rcx*8]
+    call    .slt_patch_one
+    lea     rdx, [rel g_loop_spec_lmh_qmd]
+    mov     rbx, [rdx + rcx*8]
+    call    .slt_patch_one
+    ; Invalidate constant cache on G_SPEC_FIRST_QMD & Loop first QMDs too
     mov     rax, rcx
     imul    rax, G_STRIDE
     lea     rdx, [rel g_dev]
     mov     rbx, [rdx + rax + G_SPEC_FIRST_QMD]
-    test    rbx, rbx
-    jz      .slt_rk_nx
-    or      dword [rbx + 5*4],  QMD_DW5_INV_CONST
-    or      dword [rbx + 33*4], QMD_DW33_CBUF0_INV
+    call    .slt_inv_one
+    lea     rdx, [rel g_loop_main_first]
+    mov     rbx, [rdx + rcx*8]
+    call    .slt_inv_one
+    lea     rdx, [rel g_loop_main_l0_norm]
+    mov     rbx, [rdx + rcx*8]
+    call    .slt_inv_one
+    lea     rdx, [rel g_loop_spec_first]
+    mov     rbx, [rdx + rcx*8]
+    call    .slt_inv_one
 .slt_rk_nx:
     inc     ecx
     cmp     ecx, 2
@@ -8518,6 +8540,13 @@ q38_sync_lmh_t20_mode:
     pop     rbx
 .slt_ret:
     ret
+.slt_inv_one:
+    test    rbx, rbx
+    jz      .slt_io_ret
+    or      dword [rbx + 5*4],  QMD_DW5_INV_CONST
+    or      dword [rbx + 33*4], QMD_DW33_CBUF0_INV
+.slt_io_ret:
+    ret
 .slt_patch_one:
     test    rbx, rbx
     jz      .slt_po_ret
@@ -8526,8 +8555,11 @@ q38_sync_lmh_t20_mode:
     or      dword [rbx + 5*4],  QMD_DW5_INV_CONST
     or      dword [rbx + 33*4], QMD_DW33_CBUF0_INV
     test    r13d, r13d
-    jz      .slt_po_ret
+    jz      .slt_po_clr
     mov     dword [rbx + 11*4], QMD_DW11_SYSMEMBAR
+    ret
+.slt_po_clr:
+    mov     dword [rbx + 11*4], 0
 .slt_po_ret:
     ret
 
@@ -9136,6 +9168,9 @@ q38_run_bench_pr7:
     mov     qword [rax + 0x1a0], 0
     mov     [rax + 0x1a8], ebx
     mov     dword [rax + 0x1ac], 1
+    mov     qword [rax + 0x1b0], 0
+    mov     qword [rax + 0x1b8], 0
+    mov     qword [rax + 0x1c0], 0
     call    _pr7_exec_qmd
     test    rax, rax
     js      .bpr7_fail

@@ -305,6 +305,8 @@ g_loop_bench_last:      resq 2
 
 g_loop_cd_qmd:          resq 2
 g_loop_spec_cd_qmd:     resq 2
+g_loop_main_lmh_qmd:    resq 2
+g_loop_spec_lmh_qmd:    resq 2
 g_loop_commit_ntwy:     resd 2
 g_loop_commit_twy_qmds: resq (2 * LP_MAX_COMMIT_TWY)
 
@@ -4378,6 +4380,14 @@ lp_build_graphs_for_rank:
 .lbg_lmh_q22b:
     EMIT_Q  k_lmhead_b8_hmma_q6k_rd32_sm70, Q19_LM_VER_GRID, 1, 256, 64, 0x2a00
 .lbg_lmh_q6_args:
+    cmp     dword [rsp + 12], 0
+    jne     .lbg_rec_q6_spec
+    mov     [g_loop_main_lmh_qmd + r13*8], rax
+    jmp     .lbg_rec_q6_dn
+.lbg_rec_q6_spec:
+    mov     [g_loop_spec_lmh_qmd + r13*8], rax
+.lbg_rec_q6_dn:
+    mov     dword [rel g_lmh_t20_patched], -1
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_SK_OFF]
     mov     [rdx + 0x160], r8
@@ -4405,6 +4415,14 @@ lp_build_graphs_for_rank:
 
 .lbg_lmh_diamond:
     EMIT_Q  k_lmhead_b8_hmma_i8g64_8w_sm70, Q19_LM_VER_GRID, 1, 256, 64, 0x2a00
+    cmp     dword [rsp + 12], 0
+    jne     .lbg_rec_dia_spec
+    mov     [g_loop_main_lmh_qmd + r13*8], rax
+    jmp     .lbg_rec_dia_dn
+.lbg_rec_dia_spec:
+    mov     [g_loop_spec_lmh_qmd + r13*8], rax
+.lbg_rec_dia_dn:
+    mov     dword [rel g_lmh_t20_patched], -1
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_SK_OFF]
     mov     [rdx + 0x160], r8
@@ -5754,6 +5772,8 @@ q38_loop_forward_batch:
     call    q38_loop_ensure_compiled_t
     test    eax, eax
     js      .lfb_err
+    mov     edi, [rel g_sampling_active]
+    call    q38_sync_lmh_t20_mode
 
     ; Vision Layer-0 splice for multimodal looped chunks (0.00 ns when text-only!)
     mov     dword [rel g_vis_chunk_spliced], 0
@@ -5902,6 +5922,13 @@ q38_loop_forward_batch:
     js      .lfb_err
 
     lfence
+    cmp     dword [rel g_sampling_active], 0
+    je      .lfb_greedy
+    mov     edi, r15d
+    lea     esi, [r15d - 1]
+    call    q38_sample_target_row
+    jmp     .lfb_ret_eax
+.lfb_greedy:
     mov     eax, r15d
     dec     eax
     shl     eax, 3
@@ -5917,6 +5944,7 @@ q38_loop_forward_batch:
     mov     edx, [r9 + rax + 4]
 .lfb_g0:
     mov     eax, edx
+.lfb_ret_eax:
     add     rsp, 24
     pop     r15
     pop     r14
@@ -5951,6 +5979,8 @@ q38_loop_spec_verify:
     mov     r15d, esi
     mov     ebp, edx
     inc     qword [rel g_loop_total_calls]
+    mov     edi, [rel g_sampling_active]
+    call    q38_sync_lmh_t20_mode
 
     call    lp_resolve_cur_omega
     mov     [rsp + 0], eax

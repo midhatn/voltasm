@@ -82,7 +82,7 @@ implemented, isolated, and evaluated via thermally-balanced 6-sample `ABBA` on D
 ## `K7` `[open]` — Advisory Scoreboard Warnings & Notes in `toolchain/sass.py`
 
 Running `toolchain/sass.py verify --arch SM70 build/kernels_all_q38.o` reports **`0` errors**,
-**`97` advisory warnings**, and **`1,453` register-bank notes** across `238` kernels / `170,864`
+**`97` advisory warnings**, and **`1,453` register-bank notes** across `238` kernels / `170,928`
 instruction slots (`+0` new warnings and `+0` new notes from the `7` new serving/microarch kernels).
 
 - **Cause:** `toolchain/hazards.py` performs conservative static fixpoint analysis without

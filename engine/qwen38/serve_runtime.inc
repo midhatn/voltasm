@@ -2049,7 +2049,13 @@ serve_handle_one_request:
     jbe     .sho_pp_c2
     mov     eax, ecx
 .sho_pp_c2:
-    ; Respect --kv-q8 <=4K / B<=8 chunking invariant
+    ; Respect --kv-fp4-nope B<=8 and --kv-q8 <=4K / B<=8 chunking invariants (exact DFlash2 taps!)
+    cmp     dword [rel g_kv_fp4_nope], 0
+    je      .sho_pp_chk_q8
+    cmp     eax, 8
+    ja      .sho_pp_cap8
+    jmp     .sho_pp_go
+.sho_pp_chk_q8:
     cmp     dword [rel g_kv_q8], 0
     je      .sho_pp_go
     cmp     eax, 8

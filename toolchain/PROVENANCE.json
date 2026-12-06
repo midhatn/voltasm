@@ -23,9 +23,9 @@
     "object": "build/kernels_all_q38.o",
     "kernel_modules": 32,
     "kernel_count": 238,
-    "instruction_slots": 170864,
-    "rodata_bytes": 2733824,
-    "rodata_sha256": "c25e0ec0526429f69cb6420ff33c022b8b40885de4c5ca3e14261ebe86eab99a",
+    "instruction_slots": 170928,
+    "rodata_bytes": 2734848,
+    "rodata_sha256": "93a27e11700156abee81b7f3eb26e33a4c32a586ec207226703a356234a73044",
     "per_module_counts": {
       "kernels_dequant_sm70.asm": 6,
       "kernels_diamond_fast_sm70.asm": 9,

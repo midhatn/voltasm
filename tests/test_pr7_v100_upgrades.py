@@ -271,7 +271,7 @@ class TestPr7Sm70KernelsAndAudit(unittest.TestCase):
             check=False,
         )
         self.assertEqual(r2.returncode, 0, f"audit_sass_sm70 failed:\n{r2.stdout}\n{r2.stderr}")
-        self.assertIn("7 kernels, 1904 SM70 slots, 30464 bytes, 0 illegal opcodes, 0 stall/yield errors, 0 XU barrier reuses", r2.stdout)
+        self.assertIn("7 kernels, 1968 SM70 slots, 31488 bytes, 0 illegal opcodes, 0 stall/yield errors, 0 XU barrier reuses", r2.stdout)
 
         r3 = subprocess.run(
             [sys.executable, "-B", str(tc / "check_raw_sm70.py"), "--disasm", "builtin", str(self.obj_path)],
@@ -690,6 +690,59 @@ class TestPr7Sm70KernelsAndAudit(unittest.TestCase):
                 max_err = max(max_err, max(abs(a - b) for a, b in zip(o_got, o_ref)))
 
         self.assertLess(max_err, 5e-4, f"Asymmetric RoPE-Q8/NoPE-FP4 FlashDecode max_abs_err={max_err:.6e}")
+
+        # 3. Fused K-RMSNorm(256, eps=1e-6) + split-half RoPE64(dims 0..63) mode (c0[0x1b0/0x1b8/0x1c0] != 0)
+        B_fus, pos0_fus = 2, 5
+        k_raw = [[[v2_codec.f32_round(rng.uniform(-2.0, 2.0)) for _ in range(hd)] for _ in range(n_kh)] for _ in range(B_fus)]
+        v_raw = [[[v2_codec.f32_round(rng.uniform(-1.5, 1.5)) for _ in range(hd)] for _ in range(n_kh)] for _ in range(B_fus)]
+        k_norm_w = [v2_codec.f32_round(rng.uniform(0.5, 1.5)) for _ in range(hd)]
+        rope_cos = [[v2_codec.f32_round(math.cos((p + 1) * (j + 1) * 0.03)) for j in range(32)] for p in range(pos0_fus + B_fus)]
+        rope_sin = [[v2_codec.f32_round(math.sin((p + 1) * (j + 1) * 0.03)) for j in range(32)] for p in range(pos0_fus + B_fus)]
+        mem_f = emu.GlobalMemory()
+        knw_va, rcos_va, rsin_va = 0x600000, 0x610000, 0x620000
+        mem_f.map_region(k_in_va, struct.pack(f"<{B_fus * n_kh * hd}f", *[x for t in k_raw for h in t for x in h]), readonly=True)
+        mem_f.map_region(v_in_va, struct.pack(f"<{B_fus * n_kh * hd}f", *[x for t in v_raw for h in t for x in h]), readonly=True)
+        mem_f.map_region(knw_va, struct.pack(f"<{hd}f", *k_norm_w), readonly=True)
+        mem_f.map_region(rcos_va, struct.pack(f"<{(pos0_fus + B_fus) * 32}f", *[x for row in rope_cos for x in row]), readonly=True)
+        mem_f.map_region(rsin_va, struct.pack(f"<{(pos0_fus + B_fus) * 32}f", *[x for row in rope_sin for x in row]), readonly=True)
+        tot_pos = pos0_fus + B_fus
+        for va, sz in [(kr_q8_va, tot_pos * 128), (kr_sc_va, tot_pos * 8), (kn_fp4_va, tot_pos * 192), (kn_sc_va, tot_pos * 24), (v_fp4_va, tot_pos * 256), (v_sc_va, tot_pos * 32)]:
+            mem_f.map_region(va, sz)
+        cb_fus = struct.pack(
+            "<QQQQQQQQQIIQQQ",
+            k_in_va, v_in_va, kr_q8_va, kr_sc_va, kn_fp4_va, kn_sc_va, v_fp4_va, v_sc_va,
+            0, pos0_fus, B_fus, knw_va, rcos_va, rsin_va,
+        )
+        self._run_kernel("k_pr7_kv_pack_fp4_nope_sm70", (n_kh, B_fus, 1), (256, 1, 1), cb_fus, mem_f, smem_size=1024)
+        for t in range(B_fus):
+            pos = pos0_fus + t
+            for kh in range(n_kh):
+                vec = list(k_raw[t][kh])
+                inv_rms = 1.0 / math.sqrt(sum(x * x for x in vec) / 256.0 + 1e-6)
+                kn = [vec[d] * inv_rms * k_norm_w[d] for d in range(hd)]
+                for j in range(32):
+                    x0, x1 = kn[j], kn[j + 32]
+                    c, s = rope_cos[pos][j], rope_sin[pos][j]
+                    kn[j] = x0 * c - x1 * s
+                    kn[j + 32] = x1 * c + x0 * s
+                got_k = (
+                    mem_f.read_raw(kr_q8_va + (pos * 2 + kh) * 64, 64)
+                    + mem_f.read_raw(kr_sc_va + (pos * 2 + kh) * 4, 4)
+                    + mem_f.read_raw(kn_fp4_va + (pos * 2 + kh) * 96, 96)
+                    + mem_f.read_raw(kn_sc_va + (pos * 2 + kh) * 12, 12)
+                )
+                got_v = (
+                    mem_f.read_raw(v_fp4_va + (pos * 2 + kh) * 128, 128)
+                    + mem_f.read_raw(v_sc_va + (pos * 2 + kh) * 16, 16)
+                )
+                k_dec, _ = v2_codec.unpack_kv_token_q8rope_fp4nope(got_k, got_v)
+                exp_k, exp_v = v2_codec.pack_kv_token_q8rope_fp4nope(kn, v_raw[t][kh])
+                k_ref, _ = v2_codec.unpack_kv_token_q8rope_fp4nope(exp_k, exp_v)
+                self.assertEqual(got_v, exp_v, f"Fused V mismatch at pos={pos}, kh={kh}")
+                max_k_diff = max(abs(a - b) for a, b in zip(k_dec, k_ref))
+                self.assertLess(max_k_diff, 5e-2, f"Fused K-RMSNorm+RoPE64 mismatch pos={pos}, kh={kh}: {max_k_diff}")
+                max_rope_diff = max(abs(a - b) for a, b in zip(k_dec[:64], k_ref[:64]))
+                self.assertLess(max_rope_diff, 5e-3, f"Fused RoPE64 Q8 mismatch pos={pos}, kh={kh}: {max_rope_diff}")
 
         # Regression: OCP FP4-E2M1 round-to-nearest-even midpoints & large amax=500000 FP16 scale clamp!
         mem_edge = emu.GlobalMemory()

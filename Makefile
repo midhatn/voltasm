@@ -187,7 +187,7 @@ help:
 	@echo "  make verify-static Assert 0 INTERP, 0 DYNAMIC, GNU_STACK RW, stripped static ELFs & --help"
 	@echo "  make test          Run all unit, emulator, QMD, sandbox, runtime, auditor tests, .sass examples & provenance"
 	@echo "  make emu-ci        Zero-GPU SM70 SASS emulator oracle, Ampere QMD v3.0 & Linux sandbox guard (-W error)"
-	@echo "  make audit-cpu     Zero-CUDA 170,864-slot SM70 round-trip + all 3 CFG hazard auditors"
+	@echo "  make audit-cpu     Zero-CUDA 170,928-slot SM70 round-trip + all 3 CFG hazard auditors"
 	@echo "  make audit         CUDA 12.x nvdisasm independent differential oracle audit (fail-closed)"
 	@echo "  make hygiene       Verify LICENSE/NOTICE, zero leaked paths/IPs, valid doc links"
 	@echo "  make clean         Remove build/ directory and ./voltasm"

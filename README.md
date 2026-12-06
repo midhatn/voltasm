@@ -14,7 +14,7 @@ assembly using **only `nasm` and `ld`**.
 It talks directly to `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia1`, and `/dev/nvidia-uvm`
 via raw Linux syscalls, drives Dual Tesla V100 GPUs over NVLink 2.0 + dedicated 5-PCE Async
 Copy Engines (`COPY4` / `NVC3B5`), and dispatches **`238` hand-assembled Volta `SM70` SASS
-kernels** (`170,864` instruction slots, `2.607 MiB` kernel `.rodata`) via hardware `QMDv02_02`
+kernels** (`170,928` instruction slots, `2.608 MiB` kernel `.rodata`) via hardware `QMDv02_02`
 `DEPENDENT_QMD` graphs — paired with a zero-dependency Python 3 stdlib SASS assembler, decoder,
 and 3-layer static hazard auditor.
 
@@ -77,11 +77,11 @@ and 3-layer static hazard auditor.
   codec), `FR-Spec` Qwen3.8 special-token pinning (`248044..248076`), live `--bench-pr7` silicon self-test,
   and `tools/v100_ops_qa_gate.py` (preflight, KLD self-consistency, live SSE gap probe & HF release audit).
 - **Zero-GPU Volta `SM70` Functional SASS Emulator, Ampere `SM80`/`SM86` QMD v3.00 & Linux Sandbox Guard:**
-  - [`toolchain/emu_sm70.py`](toolchain/emu_sm70.py) independently decodes all **`170,864 / 170,864` SM70 instruction slots** across all `238` NASM ELF `.rodata` kernels (`0` diffs vs `codec.py`) and functionally executes 32-lane Volta warps (`HMMA.884`, `BAR.SYNC`, ITS `BSSY`/`BSYNC`/`WARPSYNC`, FP64, non-FTZ FP16x2, 32-bank SMEM conflict counter, dynamic scoreboard hazard traps, and per-lane uninit/OOB/alignment traps) directly on CPU.
+  - [`toolchain/emu_sm70.py`](toolchain/emu_sm70.py) independently decodes all **`170,928 / 170,928` SM70 instruction slots** across all `238` NASM ELF `.rodata` kernels (`0` diffs vs `codec.py`) and functionally executes 32-lane Volta warps (`HMMA.884`, `BAR.SYNC`, ITS `BSSY`/`BSYNC`/`WARPSYNC`, FP64, non-FTZ FP16x2, 32-bank SMEM conflict counter, dynamic scoreboard hazard traps, and per-lane uninit/OOB/alignment traps) directly on CPU.
   - [`toolchain/qmd_ampere.py`](toolchain/qmd_ampere.py) and [`docs/AMPERE_SM80_SM86_PORTING.md`](docs/AMPERE_SM80_SM86_PORTING.md) provide bit-exact Ampere `NVC7C0_QMDV03_00` (`SM80`/`SM86`/`SM87`) and Volta `NVC3C0_QMDV02_02` (`SM70`) pack/unpack builders, hardware `reg_count >= max_gpr + 3` validation, SMEM carveout encoding, zero-CPU-stall `release0`/`release1` PTIMER profiling rings, `warp_esr[15:0]` enum decoding, and minimal NVK `0xC7C0` pushbuffer helpers.
   - [`tools/sandbox_guard.py`](tools/sandbox_guard.py) provides generation-pinned `{pid, pidfd, boot_uuid}` worker ownership with PID-reuse immunity and orphan SHM reclamation, 72-thread-safe circuit-breaker health slots, and declarative Linux `PR_SET_NO_NEW_PRIVS` / `RLIMIT_*` / Landlock LSM / SHA-256 subprocess isolation.
-- **`170,864 / 170,864` Strict 128-Bit SM70 Round-Trip (Gated on Every Push):** Every 128-bit
-  instruction word across all **`238` kernels** (`2,733,824 B` kernel `.rodata`, `32` kernel modules)
+- **`170,928 / 170,928` Strict 128-Bit SM70 Round-Trip (Gated on Every Push):** Every 128-bit
+  instruction word across all **`238` kernels** (`2,734,848 B` kernel `.rodata`, `32` kernel modules)
   decodes, prints, re-parses, and re-encodes bit-identically on CPU CI (zero CUDA required),
   matches NVIDIA CUDA `12.9.2` `nvdisasm -b SM70 -hex` 1:1, and passes all three static auditors
   with **`0` illegal opcodes, `0` stall/yield errors, `0` XU barrier reuses, and `0` CFG RAW/WAR
@@ -121,7 +121,7 @@ make all prof examples
 # 2. Verify pure static ELF invariants (0 INTERP, 0 DYNAMIC, GNU_STACK RW, stripped) & ./voltasm --help
 make verify-static
 
-# 3. Run unit tests (150 tests incl. SM70 emulator, Ampere QMD v3.0, sandbox guard, sampler, Warm-URC DF2, Diamond-Loop, server, URC, Vision, HGCA & batching), examples, provenance & 170,864-slot audit
+# 3. Run unit tests (150 tests incl. SM70 emulator, Ampere QMD v3.0, sandbox guard, sampler, Warm-URC DF2, Diamond-Loop, server, URC, Vision, HGCA & batching), examples, provenance & 170,928-slot audit
 make test emu-ci audit-cpu hygiene
 
 # 4. (Optional) Independent CUDA 12.x NVIDIA differential oracle (fails closed if absent)
@@ -189,7 +189,7 @@ python3 toolchain/sass.py verify --arch SM70 build/nvlink.bin
 | `make verify-static` | Asserts `0 INTERP`, `0 DYNAMIC`, `GNU_STACK RW`, non-empty `.rodata`, stripped ELF & `./voltasm --help` |
 | `make test` | Runs `150` unit/emulator/QMD/sandbox/sampler/upgrades/loop/server/URC/HGCA/batch/tokenizer/auditor/238-kernel tests, `examples/*.sass` round-trips, and `tests/check_provenance.py` |
 | `make emu-ci` | Runs the `82`-test strict `-W error` suite (`test_emu_sm70`, `test_qmd_ampere`, `test_sandbox_guard`, `test_pr7_sampler`, `test_pr7_v100_upgrades`; `0` skipped) |
-| `make audit-cpu` | Zero-CUDA `170,864`-slot SM70 round-trip + all 3 CFG hazard auditors (`--disasm builtin`) |
+| `make audit-cpu` | Zero-CUDA `170,928`-slot SM70 round-trip + all 3 CFG hazard auditors (`--disasm builtin`) |
 | `make audit` | Independent CUDA `12.x` `nvdisasm` differential oracle across all 3 auditors (`--disasm nvdisasm`) |
 | `make hygiene` | Verifies `LICENSE`/`NOTICE`, zero leaked paths/IPs/secrets, zero CRLF, valid relative doc links |
 | `make clean` / `help` | Removes `build/` and `./voltasm`, or prints target summary |
@@ -278,13 +278,13 @@ and `A100-40GB` (`SM80`) verification matrix.
 
 ```text
 voltasm/
-├── .github/workflows/ci.yml   # Zero-CUDA ubuntu-24.04 build, static ELF, test & 170,864-slot audit
+├── .github/workflows/ci.yml   # Zero-CUDA ubuntu-24.04 build, static ELF, test & 170,928-slot audit
 ├── Makefile                   # all (./voltasm), prof, examples, verify-static, test, emu-ci, audit-cpu, audit, hygiene
 ├── engine/
 │   ├── driver/                # Direct Volta GV100 NVRM/UVM 580.x + 5-PCE Async CE (COPY4 / NVC3B5)
 │   ├── runtime/               # Minimal zero-libc x86-64 runtime, 256K BPE tokenizer & loop_runtime.inc
 │   ├── qwen38/                # Qwen3.8-27B TP=2 engine, Diamond-Loop, OpenAI server, sampler, Warm-URC DF2, async TTFT, Vision, CLI
-│   └── kernels/               # sass_sm70.inc + 32 kernel modules (238 SM70 kernels, 170,864 slots)
+│   └── kernels/               # sass_sm70.inc + 32 kernel modules (238 SM70 kernels, 170,928 slots)
 ├── tools/                     # v100_ops_qa_gate.py, pr7_v2_codec.py, sandbox_guard.py & diamond_loop/
 ├── toolchain/                 # Standalone Python 3 stdlib SM70/SM86 assembler, decoder, SM70 emulator, Ampere QMD v3.0 & 3 auditors
 ├── tests/                     # Toolchain, SM70 emulator, Ampere QMD, sandbox, Diamond-Loop, server/URC/HGCA/batch/Vision & hygiene gates

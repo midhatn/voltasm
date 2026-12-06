@@ -4,6 +4,27 @@ All notable milestones in `voltasm` are documented here. Every release builds as
 zero-libc, zero-CUDA static ELF64 executable (`nasm` + `ld` only) and passes strict
 128-bit SM70 instruction round-trip and static CFG hazard verification.
 
+## v0.8.1 — Adversarial Silicon Hardening (`--kv-fp4-nope` `B=1..8` + URC Isolation, Looped `T>0` Sampling, `diamond-vfp6-v2` Guard & Python 3.14 `-W error`)
+
+Hardens `v0.8.0` across **`238` SM70 kernels** (`32` modules, `170,928` instruction slots [`+64`], `2,734,848 B` [`2.608 MiB <= 3.000 MiB`] kernel `.rodata`, `3,032,872 B` stripped static ELF, **`0` errors / `97` warnings (`+0`) / `1,453` notes (`+0`)** across all 3 CUDA `12.9.2` `nvdisasm` auditors) after live Dual-V100 adversarial review:
+
+### Fixed
+- **Full `B=1..8` `--kv-fp4-nope` + Fused K-RMSNorm/RoPE64 (`engine/kernels/kernels_pr7_v100_sm70.asm`, `qwen38_engine.asm`, `main.asm`, `serve_runtime.inc`):**
+  - Added optional fused K-RMSNorm(`256`, `eps=1e-6`) + split-half RoPE64(`0..63`) gated on uniform `c0[0x1b0] k_norm_va != 0` (`smem=0x400`; `0` keeps exact `smem=0x100` raw mode) to `k_pr7_kv_pack_fp4_nope_sm70` with disjoint SMEM regions (`0x0080`/`0x0100`).
+  - Replaced the broken `B=1`-hardcoded K-norm Q-branch hack in `.b8_attn_kvfp4` with `PT_GRID_Y_B`-patched `B=1..8` graphs, eliminating `--kv-fp4-nope --dflash2` output corruption (`24/24` and `11/11` bit-exact vs plain `--kv-fp4-nope`, `153.68 tok/s` `DFlash2` on short decode) and lifting `1054`-token prefill `6.36×` (`74.69 -> 475.07 tok/s` plain / `471.03 tok/s` `DFlash2`, exact needle recall `849271`).
+  - Capped `--kv-fp4-nope` prefill chunks to `B <= 8` in both `main.asm` and `serve_runtime.inc` so `q38_df2_ingest_tap_slice` receives exact per-chunk taps.
+- **`--kv-fp4-nope` Hybrid DDR4 Prefix-Cache (`URC`) Save/Restore (`engine/qwen38/pr4_scale_runtime.inc`):**
+  - Added native `FP4-NoPE` (`40,960 B/blk/layer`, 16 layers × 6 sub-planes = 96 bare 1D `NVC3B5` DMAs = `3,488 B <= 12 KiB` pushbuffer) support to `q38_pfx_init_engine`, `pr4_pfx_ce_submit_kv_blk`, and `q38_pfx_lookup_and_restore` (`g_kv_fp16_valid_end = 0`), eliminating cross-user KV cache leakage on warm prefix-cache hits under `--serve --kv-fp4-nope --prefix-cache` (`10.4×–11.9×` warm TTFT reduction with isolated `User A` / `User B` recall and warm `DFlash2` sampling).
+- **Project Diamond-Loop (`T >= 2`) Stochastic Sampling & Probabilistic `DFlash2` (`engine/qwen38/loop_engine.inc`, `qwen38_engine.asm`):**
+  - Recorded `g_loop_main_lmh_qmd` and `g_loop_spec_lmh_qmd` in `lp_build_graph` (invalidating `g_lmh_t20_patched = -1` on dynamic `T` graph rebuild), synced via `q38_sync_lmh_t20_mode` in `q38_loop_forward_batch` and `q38_loop_spec_verify`, and dispatched `q38_sample_target_row` when `g_sampling_active != 0` — fixing silently-ignored `T > 0` sampling in plain looped mode and `<|endoftext|>` (`248044`) corruption under looped `--dflash2` (both CLI and `--serve` warm URC hits).
+  - Suppressed `g_sampling_active` on intermediate `B > 8` chunks in `.fb_loop_chunk` and `.fb_do_lc_chunk`, and restored `QMD_DW11 = 0` in `q38_sync_lmh_t20_mode` when toggling back to greedy (`T == 0`).
+- **Fail-Closed `diamond-vfp6-v2` & `--loop-adapter --kv-fp4-nope` Guards (`engine/qwen38/main.asm`):**
+  - Rejects `diamond-vfp6-v2` (`0x4800` scale-shifted) checkpoints on normal inference launch (preventing silent `128×` scale mis-decode by `v1` kernels) unless `--bench-pr7` is specified, and cleanly rejects unsupported `--loop-adapter` + `--kv-fp4-nope` combinations.
+- **Python 3.14 `-W error` `ctypes` Struct Layout (`tools/sandbox_guard.py`):**
+  - Added `_layout_ = "ms"` alongside `_pack_ = 1` on `_LandlockPathBeneathAttr` so `make emu-ci` passes with `0` warnings under Python 3.14 as well as Python 3.12.
+- **PRNG Documentation Accuracy (`CHANGELOG.md`, `docs/KERNEL_ARCHITECTURE.md`):**
+  - Corrected PRNG reference from `xoshiro256**` to `xorshift128+` matching `engine/qwen38/sampler_x86.inc`.
+
 ## v0.8.0 — Warm-URC `DFlash2`, Async Wire-TTFT, Lossless Probabilistic Sampling, SM70 Microarch Kernels & Silicon-Ops QA Gate
 
 Expands `./voltasm` to **`238` SM70 kernels** (`32` modules, `170,864` instruction slots, `2,733,824 B`
@@ -18,7 +39,7 @@ symmetric `ABBA` suites bit-exact within `<= 0.20%` noise band).
 - **Async Wire-TTFT & `COPY4` KV Checkpoint Split (`engine/qwen38/serve_async_ttft.inc`, `engine/driver/nvrm.asm`, `serve_runtime.inc`):**
   - Emits Token 1 on the wire *before* `q38_pfx_save_checkpoint_async`, saves mutable GDN+conv+DF2 ring+tail block synchronously, streams immutable completed 64-token KV blocks asynchronously on `COPY4` behind live decode (`PFX_SLF_DMA_INFLIGHT` eviction-safe, polled inside `gpu_wait_u64`), and defers `q38_df2_flush` + `q38_pfx_async_fence` past `[DONE]` (`sse-gap-probe` PASS: `0.015 ms` `[DONE]` tail, `0` violations, `388.6` SSE events/s).
 - **Real Stochastic Sampling & Lossless Probabilistic `DFlash2` Rejection (`engine/qwen38/sampler_x86.inc`, `http_openai.inc`, `serve_runtime.inc`, `dflash2_runtime.inc`, `main.asm`, `k_pr7_top20_merge_sm70`):**
-  - Wires `temperature`, `top_p`, `top_k`, `presence_penalty` (`[-2.0, +2.0]`), and `seed` (`SplitMix64` -> `xoshiro256**`) in both `--serve` and CLI (`--temp`, `--top-p`, `--top-k`, `--presence-penalty`, `--seed`), preserving `100%` bit-exact greedy fast path at `temperature == 0.0` (`80/80` exact vs plain).
+  - Wires `temperature`, `top_p`, `top_k`, `presence_penalty` (`[-2.0, +2.0]`), and `seed` (`SplitMix64` -> `xorshift128+`) in both `--serve` and CLI (`--temp`, `--top-p`, `--top-k`, `--presence-penalty`, `--seed`), preserving `100%` bit-exact greedy fast path at `temperature == 0.0` (`80/80` exact vs plain).
   - Live probabilistic `DFlash2` runs at `156.2–232.1 tok/s` (`T=0.7, top_p=0.95`), `163.3–188.2 tok/s` (`top_k=20, presence_penalty=1.0`), and `162.8–169.0 tok/s` (`T=1.0`) with `100%` identical repeatability for fixed `seed` and genuinely diverse coherent completions across distinct seeds.
 - **`FMNMX` `[-65504, 65504]` Residual Tap Guard & `FR-Spec` Qwen3.8 Special-Token Pinning (`k_pr7_tap_f32_to_f16_clamped_sm70`, `engine/qwen38/frspec_special_pin.inc`, `top7_runtime.inc`):**
   - Prevents FP16 `±Inf`/NaN corruption in `DFlash2` residual taps (`regs=40`, Volta `+2` reserve verified) and pins all `33` Qwen3.8 special tokens (`248044..248076`) into the `FR-Spec` supplement (`43/43` bit-exact crossing `<think>`, `</think>`, `<|im_end|>` at `382.45 tok/s`, `tau=6.14`).

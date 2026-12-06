@@ -18,7 +18,7 @@ extern q38_gguf_load, q38_engine_init, q38_engine_reset, q38_forward_batch
 extern df2_gguf_load, q38_df2_ingest_tap_slice, q38_df2_begin_decode
 extern q38_df2_step, q38_df2_commit_meta, q38_df2_flush
 extern g_df2_steps, g_df2_acc_total, g_df2_draft_ns, g_df2_verify_ns
-extern st_vfp6_load_dir
+extern st_vfp6_load_dir, g_vfp6_i8g64_v2
 extern g_vfp6_dir, g_tok_gguf_path, g_prompt_ids_str
 %define SCFG_TEMPERATURE        0
 %define SCFG_TOP_P              4
@@ -1244,6 +1244,15 @@ _start:
     cmp     dword [rel g_kv_fp4_nope], 0
     je      .usage
 .mseq_lim_ok:
+    ; Reject incompatible --loop-adapter + --kv-fp4-nope cleanly (Loop extra-pass KV supports FP16/Q8_0_64)
+    cmp     dword [rel g_kv_fp4_nope], 0
+    je      .fp4_loop_ok
+    cmp     qword [rel g_loop_path], 0
+    je      .fp4_loop_ok
+    lea     rdi, [rel m_err_fp4_loop]
+    call    sys_write_str
+    jmp     .die
+.fp4_loop_ok:
     ; 1. Auto-detect Diamond .safetensors dir/file vs GGUF (zero GGUF regression!)
     cmp     qword [rel g_vfp6_dir], 0
     jne     .load_diamond
@@ -1292,6 +1301,14 @@ _start:
     call    st_vfp6_load_dir
     test    rax, rax
     js      .die
+    cmp     dword [rel g_vfp6_i8g64_v2], 0
+    je      .vfp6_ver_ok
+    cmp     dword [rel g_bench_pr7], 0
+    jne     .vfp6_ver_ok
+    lea     rdi, [rel m_err_vfp6_v2]
+    call    sys_write_str
+    jmp     .die
+.vfp6_ver_ok:
     ; Tokenizer: explicit --tokenizer <gguf> override OR native HF vocab.json + merges.txt!
     mov     rdi, [rel g_tok_gguf_path]
     test    rdi, rdi
@@ -1661,6 +1678,13 @@ _start:
     jbe     .pp_sz2
     mov     rax, rdx
 .pp_sz2:
+    ; Under --kv-fp4-nope: cap prefill chunk <= 8 for exact B<=8 FP4-NoPE KV & DFlash2 tap ingestion!
+    cmp     dword [rel g_kv_fp4_nope], 0
+    je      .pp_chk_q8
+    cmp     rax, 8
+    ja      .pp_cap8
+    jmp     .pp_sz3
+.pp_chk_q8:
     ; Under --kv-q8: align prefill chunk to 4096 boundary and use B<=8 directly when >4K or after B<=8 decode
     ; (guarantees 100% exact Q8_0_64 KV attention AND exact per-chunk DFlash2 tap ingestion!)
     cmp     dword [rel g_kv_q8], 0
@@ -2844,6 +2868,8 @@ parse_f32_arg:
     pop     rbx
     ret
 section .rodata
+m_err_fp4_loop: db "[ERR] --kv-fp4-nope is not supported with --loop-adapter (use default Q8_0_64 or --kv-fp16).", 10, 0
+m_err_vfp6_v2:  db "[ERR] diamond-vfp6-v2 checkpoint detected: inference kernels expect diamond-vfp6-v1 (0x6400); pass --bench-pr7 to verify the opt-in 0x4800 v2 unpack kernel.", 10, 0
 align 8
 pf_d_10:    dq 10.0
 pf_d_01:    dq 0.1
