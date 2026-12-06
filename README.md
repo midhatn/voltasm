@@ -313,6 +313,7 @@ voltasm/
 ### Documentation Index
 
 - [`docs/RECIPES.md`](docs/RECIPES.md) — Quick-pick decision table, recommended main `--serve` recipe, and verified CLI playbooks for coding agents, `256K–512K` context (`kv_v_center.safetensors`), ACE/GEPA reasoning, sampled generation, vision, `B=16` batching, GGUF, looping, and diagnostics
+- [`docs/ROADMAP_V2.md`](docs/ROADMAP_V2.md) — Future Hugging Face Diamond v2 / `Qwen4-27B` model checkpoint roadmap (`V100-FP6` v2 re-quant, opt-in D-LSA sparse-attention sidecar, optional open-gate loop adapter)
 
 - [`docs/VOLTA_SM70_HARDWARE_LAWS.md`](docs/VOLTA_SM70_HARDWARE_LAWS.md) — Silicon-measured GV100 microarchitecture, non-FTZ FP6-E2M3, FP64, NVLink 2.0, and Async CE laws
 - [`docs/AMPERE_SM80_SM86_PORTING.md`](docs/AMPERE_SM80_SM86_PORTING.md) — Ampere `SM80`/`SM86`/`SM87` QMD v3.00 (`NVC7C0`), `max_gpr + 3` law, zero-stall PTIMER profiling, `warp_esr[15:0]` enum table & NVK pushbuffer guide
