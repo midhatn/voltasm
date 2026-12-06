@@ -88,6 +88,13 @@
 %define CARDINFO_FB_SIZE        48
 %define CARDINFO_MINOR          56
 
+; NVOS00_PARAMETERS (16 bytes, IOCTL_NV_RM_FREE)
+%define NVOS00_SIZE             16
+%define NVOS00_HROOT            0
+%define NVOS00_HPARENT          4
+%define NVOS00_HOLD             8
+%define NVOS00_STATUS           12
+
 ; NVOS21_PARAMETERS (32 bytes)
 %define NVOS21_SIZE             32
 %define NVOS21_HROOT            0
@@ -249,6 +256,11 @@
 %define UVM_EXTRANGE_BASE       0
 %define UVM_EXTRANGE_LENGTH     8
 %define UVM_EXTRANGE_STATUS     16
+
+%define UVM_FREE_SIZE           24
+%define UVM_FREE_BASE           0
+%define UVM_FREE_LENGTH         8
+%define UVM_FREE_STATUS         16
 
 %define UVM_PEER_SIZE           36
 %define UVM_PEER_UUIDA          0

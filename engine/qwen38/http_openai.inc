@@ -313,6 +313,7 @@
 %define HSRV_REQ_SEQ                208
 %define HSRV_SIG_INSTALLED          216
 %define HSRV_TOK_EFD_ARMED          220
+%define HSRV_POISONED               224
 %define HSRV_SIZE                   256
 
 ; --- Per-Connection Metadata Slot (640 bytes x 64 = 40 KiB; hottest scalars < 128 for disp8) ---
@@ -530,6 +531,7 @@ http_f32_one:           dd 0x3f800000           ; 1.0f
 %define SID_T_CONN_VALS             85
 %define SID_K_IMAGE_URL             86
 %define SID_IMG_TAG                 87
+%define SID_ERR_503_POISON          88
 
 ; Static NUL-terminated HTTP responses (exact Content-Length verified!)
 http_str_base:
@@ -589,6 +591,11 @@ http_err_503:
     db "Access-Control-Allow-Origin: *", 13, 10, "Connection: close", 13, 10
     db "Content-Length: 53", 13, 10, 13, 10
     db '{"error":{"message":"Engine busy","type":"overload"}}', 0
+http_err_503_poison:
+    db "HTTP/1.1 503 Service Unavailable", 13, 10, "Content-Type: application/json", 13, 10
+    db "Access-Control-Allow-Origin: *", 13, 10, "Connection: close", 13, 10
+    db "Content-Length: 105", 13, 10, 13, 10
+    db '{"error":{"message":"GPU wait timed out; server is poisoned and requires restart","type":"server_error"}}', 0
 
 ; Compact NUL-separated string tables (terminated by double NUL) for _http_str_idx!
 t_methods:              db "GET", 0, "POST", 0, "OPTIONS", 0, 0
@@ -714,6 +721,7 @@ http_str_offs:
     dw t_methods - http_str_base, t_paths - http_str_base, t_hdrs - http_str_base
     dw t_top_keys - http_str_base, t_roles - http_str_base, t_msg_keys - http_str_base
     dw t_conn_vals - http_str_base, s_k_image_url - http_str_base, s_img_tag - http_str_base
+    dw http_err_503_poison - http_str_base
 
 ; ============================================================================
 ; Code Section (Compact Pure x86-64 NASM, < 16 KiB .text)
@@ -4312,11 +4320,14 @@ _http_process_tok_event:
 
     test    dword [r12 + HTOK_FLAGS], HTTP_TOK_ERROR
     jz      .pte_ne
+    mov     ecx, SID_ERR_503
+    cmp     dword [rbx + HSRV_POISONED], 0
+    je      .pte_e503
+    mov     cl, SID_ERR_503_POISON
+.pte_e503:
     mov     rdi, rbx
     mov     rsi, r14
     mov     edx, r13d
-    push    byte SID_ERR_503
-    pop     rcx
     call    _http_send_err_id
     jmp     .pte_ret
 
@@ -5276,6 +5287,8 @@ _http_try_parse_hdr:
     jmp     .tph_ret
 .tph_gh:
     call    .tph_sh
+    cmp     dword [rbx + HSRV_POISONED], 0
+    jne     .tph_503p
     lea     rcx, [rel http_resp_health_body]
     mov     r8d, 15
     call    .tph_s200
@@ -5295,6 +5308,8 @@ _http_try_parse_hdr:
     mov     [r12 + HC_ENDPOINT], eax
     call    .tph_chk_auth
     jc      .tph_401
+    cmp     dword [rbx + HSRV_POISONED], 0
+    jne     .tph_503p
     test    r15d, 3
     jz      .tph_400
     call    _http_now_ns
@@ -5401,6 +5416,9 @@ _http_try_parse_hdr:
     jmp     .tph_ep
 .tph_503:
     push    byte SID_ERR_503
+    jmp     .tph_ep
+.tph_503p:
+    push    byte SID_ERR_503_POISON
 .tph_ep:
     pop     rcx
 .tph_serr:

@@ -130,9 +130,10 @@ def encode(op, pc, labels, control, arch="SM86"):
     if name == "IMAD.MOV.U32":
         # IMAD can also spell MOV when both multiplicands are RZ.
         forms = [*forms, *FORMS["IMAD.U32"]]
-    for form in forms:
-        if arch not in form.arches:
-            continue
+    arch_forms = [form for form in forms if arch in form.arches]
+    if forms and not arch_forms:
+        raise ValueError(f"{name} is not available on {arch}")
+    for form in arch_forms:
         match = form.operands.fullmatch(operands)
         if match is None:
             continue

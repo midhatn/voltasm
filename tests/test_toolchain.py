@@ -12,7 +12,7 @@ if str(TOOLCHAIN_DIR) not in sys.path:
 
 from codec import Control, assemble, instructions
 from hazards import audit
-from images import Image
+from images import Image, read_image
 from isa import FORMS
 from sass import differential
 
@@ -140,6 +140,51 @@ class CodecTests(unittest.TestCase):
             assemble("HMMA.884.F32.F32.STEP0 R64, R0.ROW, R16.COL, R64", arch="SM86")
         with self.assertRaises(ValueError):
             assemble("IMMA.16832.S8.S8 R16, R8.ROW, R4.COL, RZ", arch="SM70")
+
+    def test_arch_mismatch_error_message(self):
+        # Mnemonics defined only on another architecture report a targeted arch error.
+        with self.assertRaisesRegex(ValueError, r"LDSM\.16\.M88\.2 is not available on SM70"):
+            assemble("LDSM.16.M88.2 R0, [R2]", arch="SM70")
+        with self.assertRaisesRegex(ValueError, r"IMMA\.16832\.S8\.S8 is not available on SM70"):
+            assemble("IMMA.16832.S8.S8 R16, R8.ROW, R4.COL, RZ", arch="SM70")
+        with self.assertRaisesRegex(ValueError, r"HMMA\.884\.F32\.F32\.STEP0 is not available on SM86"):
+            assemble("HMMA.884.F32.F32.STEP0 R64, R0.ROW, R16.COL, R64", arch="SM86")
+        # Completely unknown mnemonics and bad operand syntax keep the generic message.
+        with self.assertRaisesRegex(ValueError, r"unknown instruction or operand form"):
+            assemble("MAGIC R1", arch="SM70")
+        with self.assertRaisesRegex(ValueError, r"unknown instruction or operand form"):
+            assemble("IADD3 R0, R1", arch="SM70")
+
+    def test_read_image_deduplicates_aliased_k_symbols(self):
+        import shutil
+        if not (shutil.which("nasm") and shutil.which("nm") and shutil.which("objcopy")):
+            self.skipTest("requires nasm, nm, and objcopy")
+        exit_word = assemble("EXIT", arch="SM70")
+        lo = int.from_bytes(exit_word[:8], "little")
+        hi = int.from_bytes(exit_word[8:], "little")
+        asm = (
+            "bits 64\n"
+            "section .rodata\n"
+            "align 16\n"
+            "global sass_kernels_start, sass_kernels_end\n"
+            "global k_alpha, k_alpha_alias, k_beta\n"
+            "sass_kernels_start:\n"
+            "k_alpha:\n"
+            "k_alpha_alias:\n"
+            f"    dq 0x{lo:016x}, 0x{hi:016x}\n"
+            "k_beta:\n"
+            f"    dq 0x{lo:016x}, 0x{hi:016x}\n"
+            "sass_kernels_end:\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "alias.asm"
+            obj = Path(tmp) / "alias.o"
+            src.write_text(asm, encoding="utf-8")
+            subprocess.run(["nasm", "-Werror", "-f", "elf64", "-o", str(obj), str(src)], check=True)
+            img = read_image(obj)
+            self.assertEqual([off for off, _ in img.entries], [0, 16])
+            self.assertEqual(len(img.entries), 2)
+            self.assertEqual(img.entries[1][1], "k_beta")
 
 
 class AuditTests(unittest.TestCase):

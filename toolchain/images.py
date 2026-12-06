@@ -23,6 +23,7 @@ def read_image(path):
     ro = {name: addr for addr, kind, name in defined if kind in ("R", "r")}
     raw_entries = sorted((addr, name) for addr, kind, name in defined
                          if kind == "R" and name.startswith("k_"))
+    # De-duplicate aliased k_* symbols at the same address.
     entries = []
     for addr, name in raw_entries:
         if not entries or entries[-1][0] != addr:

@@ -44,7 +44,7 @@
 ; External symbols from tokenizer / engine / pr4_scale_runtime.inc
 extern tok_decode_to_buf
 extern gg_im_end, gg_tok_think_open, gg_tok_think_close, gg_tok_tool_open, gg_tok_tool_close
-extern g_serve_mode, g_pfx_budget_mib, g_pfx_active
+extern g_serve_mode, g_pfx_budget_mib, g_pfx_active, g_gpu_poisoned
 extern g_pfx_last_restore_ns, g_pfx_last_save_ns, g_pfx_last_cached_toks, g_pfx_last_slot_id
 extern q38_pfx_lookup_and_restore, q38_pfx_save_checkpoint, q38_pfx_save_checkpoint_async
 extern q38_pfx_async_fence, q38_async_kv_poll_hook, q38_pr4_shutdown
@@ -1803,12 +1803,14 @@ serve_handle_one_request:
     mov     [rsp + 0], eax
     mov     eax, [rel g_http_req + HREQ_CONN_GEN]
     mov     [rsp + 4], eax
+    mov     dword [rsp + 104], 0            ; need_df2_flush = 0 (must init before early .sho_err503!)
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .sho_err503
     mov     dword [rel srv_tc_in_tool], 0
     mov     dword [rel srv_tc_raw_len], 0
     mov     qword [rsp + 64], 0
     mov     dword [rsp + 72], 0
     mov     dword [rsp + 76], 0             ; client_aborted = 0
-    mov     dword [rsp + 104], 0            ; need_df2_flush = 0
     mov     dword [rsp + 108], 0            ; need_pe_save = 0
     mov     dword [rsp + 112], 0            ; req_wants_sampling = 0
     mov     dword [rel g_sampling_active], 0
@@ -2535,6 +2537,10 @@ serve_handle_one_request:
     jmp     .sho_cleanup
 
 .sho_err503:
+    ; Latch sticky HTTP poison state whenever a GPU timeout occurred so all subsequent
+    ; inference and /health requests fail-closed with 503 Service Unavailable.
+    mov     eax, [rel g_gpu_poisoned]
+    or      [rel g_http_srv + HSRV_POISONED], eax
     lea     rax, [rel g_http_ev]
     mov     ecx, [rsp + 0]
     mov     [rax + HTOK_CONN_IDX], ecx
@@ -2552,11 +2558,17 @@ serve_handle_one_request:
 
 .sho_cleanup:
     ; Deferred post-[DONE] flush & async KV fence (0.0 ms added to wire TTFT or [DONE] tail!)
+    ; Never submit/fence fresh GPU work once poisoned by a GPU wait timeout.
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .sho_cln_poisoned
     cmp     dword [rsp + 104], 0
     je      .sho_cln_no_df2
     call    q38_df2_flush
 .sho_cln_no_df2:
     call    q38_pfx_async_fence
+.sho_cln_poisoned:
+    mov     eax, [rel g_gpu_poisoned]
+    or      [rel g_http_srv + HSRV_POISONED], eax
     mov     dword [rel g_sampling_active], 0
     mov     dword [rel g_df2_ring_synced], 0
     mov     dword [rel g_loop_req_t_override], 0
@@ -2725,6 +2737,8 @@ serve_run_openai_loop:
 
     ; Main serving event loop!
 .sro_loop:
+    mov     eax, [rel g_gpu_poisoned]
+    or      [rel g_http_srv + HSRV_POISONED], eax
     cmp     qword [rel http_sig_stop_flag], 0
     jne     .sro_shutdown
     cmp     dword [rel g_http_srv + HSRV_STOP_FLAG], 0
@@ -2754,6 +2768,10 @@ serve_run_openai_loop:
     call    http_server_destroy
     call    q38_pr4_shutdown
     xor     eax, eax
+    cmp     dword [rel g_gpu_poisoned], 0
+    je      .sro_ret_clean
+    mov     rax, -1
+.sro_ret_clean:
     pop     r12
     pop     rbx
     ret
