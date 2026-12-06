@@ -82,16 +82,16 @@ implemented, isolated, and evaluated via thermally-balanced 6-sample `ABBA` on D
 ## `K7` `[open]` — Advisory Scoreboard Warnings & Notes in `toolchain/sass.py`
 
 Running `toolchain/sass.py verify --arch SM70 build/kernels_all_q38.o` reports **`0` errors**,
-**`97` advisory warnings**, and **`1,453` register-bank notes** across `216` kernels / `160,432`
+**`97` advisory warnings**, and **`1,453` register-bank notes** across `220` kernels / `162,416`
 instruction slots.
 
 - **Cause:** `toolchain/hazards.py` performs conservative static fixpoint analysis without
   tracking predicate correlations or cross-iteration loop-entry barrier invariants in deeply
   double-buffered unrolled K-loops, and uses a conservative `24`-cycle tensor issue-window
   estimate (`TENSOR_LATENCY = 24`).
-- **Verification:** All `216` kernels pass `audit_sass_sm70.py` (`0` errors),
+- **Verification:** All `220` kernels pass `audit_sass_sm70.py` (`0` errors),
   `check_raw_sm70.py` (`0` CFG fixed-latency RAW errors, `0` CFG MIO addr/src WAR errors),
-  and real Dual-V100 lossless text + vision parity + `156.9 MiB` bitwise-deterministic GDN state checks.
+  and real Dual-V100 lossless text + vision + continuous-batching parity + `156.9 MiB` bitwise-deterministic GDN state checks.
   Refining predicate-correlated double-buffer tracking in `toolchain/hazards.py` to separate
   loop-carried barriers cleanly remains open.
 
@@ -100,10 +100,30 @@ instruction slots.
 ## `K8` `[documented]` — Vision Input Format (`P6` PPM) & `+2 MiB/GPU` NVRM UVM PTE Metadata
 
 - **Image Format:** Because `./voltasm` has zero C/libc/libpng/libjpeg dependencies, `--image`
-  ingests raw binary PPM (`P6`) files directly via Linux syscalls (convert PNG/JPEG with
-  `ffmpeg`, ImageMagick, or Pillow before passing to `--image`).
+  and `--serve` `image_url` (`data:` base64 URIs or local file paths) ingest raw binary PPM (`P6`)
+  images directly via Linux syscalls (convert PNG/JPEG with `ffmpeg`, ImageMagick, or Pillow first).
 - **VRAM Accounting:** The vision engine allocates `0.00 MiB` of explicit `NV01_MEMORY_LOCAL_USER`
   VRAM (`898 MiB` weights live in NUMA Node-0 DDR4 and stream over `COPY4` DMA into existing
   scratch buffers). `nvidia-smi` reports a constant `+2 MiB/GPU` delta (`11,812 -> 11,814 MiB`)
   independent of resolution (`256p`–`4K`) from NVIDIA UVM 4 KiB page-table (PTE) metadata for the
   pinned sysmem mapping, and `0 MiB` delta when `--image` is omitted.
+
+---
+
+## `K9` `[documented]` — Continuous Batching VRAM Delta, `HGCA-Exact` Thread Scaling & OpenAI Serving Scope
+
+- **Continuous Batching VRAM (`--batch-max 16`):** Enabling `B_max = 16` allocates per-slot GDN
+  states, per-slot `Q8_0_64` KV slices, and a `4 MiB` batch QMD arena (**`+2,224 MiB/GPU`** over
+  `B=1` + `DFlash2`, totaling `14,892 MiB/GPU` on `V100-16GB`). When `--batch-max` is unset (`1`),
+  extra batch VRAM allocation is **`0 MiB`**.
+- **`HGCA-Exact` DDR4 Thread Scaling:** On dual-socket Xeon E5-2695 v4 (`36C/72T`), host DDR4
+  bandwidth peaks at **`36` physical cores (`30.81 GB/s`, `9.26 ms` @ `L=16,384`)** rather than
+  `72` SMT threads (`22.09 GB/s`, `12.91 ms`) due to hyperthread/cross-NUMA contention. Also,
+  comparing `HGCA-Exact` FP32-Q attention against GPU `k_flash_decode_q8_0_64_idp4a_sm70` shows
+  `mean_abs_err = 0.003138` (`max_abs_err = 0.125774`) solely because the GPU `IDP4A` kernel
+  quantizes `Q` to INT8, whereas `HGCA-Exact` matches an exact FP64 reference to `< 1e-4`.
+- **Single-Connection Loop in `--serve`:** The pure-NASM HTTP/1.1 server processes requests
+  sequentially on a single worker loop (with non-blocking `poll` + Slowloris `408` timeouts and
+  multi-turn DDR4 Hybrid URC reuse) rather than dispatching concurrent HTTP clients into the
+  `--batch-max N` continuous-batching scheduler; `--bench-batch` exercises multi-slot `B=2..16`
+  continuous batching, Sarathi, `TETRIS`, and `ReplaySSM` directly on Dual-V100.

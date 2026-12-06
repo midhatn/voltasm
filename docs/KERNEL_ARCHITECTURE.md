@@ -1,10 +1,10 @@
-# Kernel & Execution Graph Architecture (`216` SM70 Kernels)
+# Kernel & Execution Graph Architecture (`220` SM70 Kernels)
 
 `voltasm` executes **Qwen3.8-27B** (`64` transformer layers: `48` Gated DeltaNet linear-attention
 layers + `16` full gated attention layers, `D = 5120`, `F = 17408`, `V = 248,320`, plus the
 `27`-block Vision Transformer) across **Dual NVIDIA Tesla V100-SXM2-16GB (`TP=2`)** using
-**`216` hand-assembled Volta `SM70` kernels** (`160,432` instruction slots = `2,566,912` bytes of
-`.rodata` across `29` kernel modules) orchestrated by a pure x86-64 NASM `QMDv02_02` graph
+**`220` hand-assembled Volta `SM70` kernels** (`162,416` instruction slots = `2,598,656` bytes of
+kernel `.rodata` across `30` kernel modules) orchestrated by a pure x86-64 NASM `QMDv02_02` graph
 runtime (`engine/qwen38/qwen38_engine.asm`).
 
 ---
@@ -18,10 +18,15 @@ runtime (`engine/qwen38/qwen38_engine.asm`).
    │     ├── df2_safetensors.inc: co-quantized V100-FP6 / FP8-E4M3 DFlash2 drafters
    │     ├── gguf_qwen38.asm + gguf_dflash2.asm: GGUF unified & --decode-compact RD32 loaders
    │     └── vision_runtime.inc: dual-source ViT loader (Diamond visual.* / mmproj-F16.gguf) in DDR4
+   ├── Serving, Hybrid Prefix Cache & Scale Runtime
+   │     ├── http_openai.inc + serve_runtime.inc: pure-NASM OpenAI HTTP/1.1 + SSE server (< 16 KiB .text)
+   │     ├── prefix_cache_x86.inc + pr4_scale_runtime.inc: 121 GiB 256K Hybrid URC + overlapped NVC3B5 DMA
+   │     ├── parallel_batch_runtime.inc: B=2..16 continuous batching, Sarathi, TETRIS & ReplaySSM
+   │     └── hgca_avx2.inc: zero-libc SYS_clone+futex AVX2 HGCA-Exact host-RAM attention
    ├── Direct NVRM/UVM 580.x + NVLink 2.0 Driver (nvrm.asm, nvrm_consts.inc)
    │     ├── GPU 0 & GPU 1 VOLTA_COMPUTE_A (0xC3C0) QMDv02_02 DEPENDENT_QMD chains
    │     └── Dedicated 5-PCE Async Copy Engine COPY4 / NVC3B5 (async_ce_nvrm.inc)
-   └── 216 Hand-Assembled SM70 SASS Kernels (engine/kernels/kernels_all_q38.asm, 29 modules)
+   └── 220 Hand-Assembled SM70 SASS Kernels (engine/kernels/kernels_all_q38.asm, 30 modules)
 ```
 
 ---
@@ -80,11 +85,39 @@ Implemented in `engine/kernels/kernels_vision_sm70.asm` (`9` kernels),
    - `GELU(tanh)` / exact `erf` `2×2` spatial `PatchMerger`
    - Zero-branch `lane % 3` 3D `mRoPE` (`k_mrope_3d_interleaved_sm70`) with zero overhead on text-only runs
 4. **`SHA-256` DDR4 Embedding Cache:** Caches merged `[N_merged, 5120]` FP16 visual embeddings in
-   host DDR4 keyed by image content hash (`0.00 ms` warm cache hit).
+   host DDR4 keyed by `SHA256(SHA256(RGB24) || le32(w_in) || le32(h_in))` (`0.00 ms` warm cache hit,
+   immune to identical-byte different-geometry collisions).
 
 ---
 
-## 4. `256K` Long-Context Stack, GGUF `RD32` Decode, 1-QMD Fused GDN & Lossless `DFlash2`
+## 4. OpenAI HTTP/SSE Serving, Hybrid DDR4 Prefix Cache, Continuous Batching & `HGCA-Exact`
+
+- **Pure-NASM OpenAI HTTP/1.1 + SSE Server (`engine/qwen38/http_openai.inc`, `engine/qwen38/serve_runtime.inc`):**
+  Zero-libc TCP server (`15.87 KiB < 16 KiB` `.text`) exposing `/v1/chat/completions`,
+  `/v1/completions`, `/v1/models`, and `/health` with streaming `<think>` (`delta.reasoning_content`),
+  Hermes/Cursor/Cline `<tool_call>` (`delta.tool_calls` up to `16 KiB` + multi-turn assistant
+  `tool_calls` and `role: "tool"` rendering), multimodal `image_url` (`data:` URI, local PPM, and
+  agentic `crop_zoom` ROI), `usage.prompt_tokens_details.cached_tokens`, CORS, Slowloris `408`,
+  and clean `SIGTERM`/`SIGINT` shutdown.
+- **Hybrid Unified Radix Cache + Overlapped `NVC3B5` Async DMA (`engine/qwen38/prefix_cache_x86.inc`, `engine/qwen38/pr4_scale_runtime.inc`):**
+  NUMA Node-0 (`SYS_mbind`) DDR4 pool (up to `121 GiB`, `MAP_HUGETLB` with graceful fallback,
+  `vmovntdq` non-temporal stores, AVX2 prefix verification, 3-way `namespace_salt`, signed
+  `i32 rope_delta`, `PFX_SLF_PROMPT_END` exempt from `Δ=2048` spacing, and 4-path
+  `PFX_SLF_DMA_INFLIGHT` eviction protection) backed by layer-wise overlapped concurrent Dual-GPU
+  `NVC3B5` async DMA (`26.7–27.2 ms` restore).
+- **Continuous Batching (`B=2..16`), `BN=16/32` `TETRIS`, Sarathi & `ReplaySSM` (`engine/kernels/kernels_q26_bn16_bn32_sm70.asm` [`4` kernels], `engine/qwen38/parallel_batch_runtime.inc`):**
+  Adds `k_gemv_bn16_vfp6_rd32_sm70`, `k_gemv_bn32_vfp6_rd32_sm70`, `k_gemv_bn16_i8g64_rd32_sm70`,
+  and `k_gemv_bn32_i8g64_rd32_sm70` (`1,984` SM70 slots) for multi-slot continuous batching
+  (`543.19 tok/s` at `B=16`, `7.92×` vs `B=1`), Sarathi chunked prefill + decode piggybacking
+  (`543.11 tok/s`), uneven `TETRIS` draft verification, and `0.49 ms` `ReplaySSM` rollback.
+- **72-Thread AVX2 `HGCA-Exact` (`engine/qwen38/hgca_avx2.inc`) & `--tp-asym auto`:**
+  Zero-libc `SYS_clone` + `futex` worker pool computing exact FP32 online-softmax attention + LSE
+  shard merge over `Q8_0_64` host-RAM KV cache (`< 1e-4` vs FP64 exact reference, `30.81 GB/s` at
+  36 physical cores), plus live batched `COPY4` HBM2 bandwidth ratio probing (`r >= 1.030` guard).
+
+---
+
+## 5. `256K` Long-Context Stack, GGUF `RD32` Decode, 1-QMD Fused GDN & Lossless `DFlash2`
 
 - **`256K` Context (`kernels_diamond_vfp6_sm70.asm`, `kernels_top7_sm70.asm`):** `Q8_0_64` RoPE/NoPE-isolated
   KV cache (`17.0 KiB/tok/GPU` → `4.25 GiB/GPU` @ `256K`) + cooperative `IDP4A` FlashDecoding,
@@ -109,7 +142,7 @@ Implemented in `engine/kernels/kernels_vision_sm70.asm` (`9` kernels),
 
 ---
 
-## 5. Complete Module Inventory (`29` Kernel Modules, `216` Kernels)
+## 6. Complete Module Inventory (`30` Kernel Modules, `220` Kernels)
 
 | Module (`engine/kernels/`) | Kernels | Primary Role |
 |---|---:|---|
@@ -133,6 +166,7 @@ Implemented in `engine/kernels/kernels_vision_sm70.asm` (`9` kernels),
 | `kernels_q20_h884_sm70.asm` | 5 | `256×128` `HMMA.884.F16.F16` (`h884`) TDP-optimal prefill GEMMs |
 | `kernels_trackb_128x256_sm70.asm` | 5 | `128×256` FP16 Tensor Core GEMMs |
 | `kernels_nvlink_q38_sm70.asm` | 4 | Dual-V100 NVLink 2.0 release/acquire AllReduce & P2P reductions |
+| `kernels_q26_bn16_bn32_sm70.asm` | 4 | `BN=16/32` `V100-FP6` & `INT8 g=64` continuous-batching, Sarathi & `TETRIS` Tensor Core kernels |
 | `kernels_q3_conv_ab_sm70.asm` | 3 | Depthwise Conv1d + `alpha`/`beta` GDN staging kernels |
 | `kernels_q4_gdn_wy_sm70.asm` | 2 | Chunkwise WY GDN triangular solve & state update |
 | `kernels_q6_streamk_sm70.asm` | 2 | Stream-K persistent GEMM & cross-CTA reduction |
@@ -142,4 +176,4 @@ Implemented in `engine/kernels/kernels_vision_sm70.asm` (`9` kernels),
 | `kernels_gemm_f16_128x128_4w_sm70.asm` | 1 | `128×128` 4-warp FP16 Tensor Core GEMM |
 | `kernels_q8_fa2_256_sm70.asm` | 1 | `256`-wide FlashAttention-2 kernel |
 | `kernels_q23_m6lite_sm70.asm` | 1 | 1-QMD fused 48-layer Gated DeltaNet decode micro-megakernel (`k_gdn_decode_fused_b8_sm70`) |
-| **Total** | **216** | **`160,432` 128-bit SM70 slots (`2,566,912 B` `.rodata`)** |
+| **Total** | **220** | **`162,416` 128-bit SM70 slots (`2,598,656 B` `.rodata`)** |

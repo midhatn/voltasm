@@ -8,12 +8,13 @@
 
 ## What voltasm Does
 
-`voltasm` builds a **`2.59 MiB` (`2,720,080 B`)** statically linked Linux x86-64 ELF64 multimodal
-inference engine (`./voltasm`) directly from pure NASM assembly using **only `nasm` and `ld`**.
+`voltasm` builds a **`2.69 MiB` (`2,821,216 B`)** statically linked Linux x86-64 ELF64 multimodal
+inference engine and OpenAI-compatible HTTP/SSE server (`./voltasm`) directly from pure NASM
+assembly using **only `nasm` and `ld`**.
 It talks directly to `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia1`, and `/dev/nvidia-uvm`
 via raw Linux syscalls, drives Dual Tesla V100 GPUs over NVLink 2.0 + dedicated 5-PCE Async
-Copy Engines (`COPY4` / `NVC3B5`), and dispatches **`216` hand-assembled Volta `SM70` SASS
-kernels** (`160,432` instruction slots, `2.448 MiB` `.rodata`) via hardware `QMDv02_02`
+Copy Engines (`COPY4` / `NVC3B5`), and dispatches **`220` hand-assembled Volta `SM70` SASS
+kernels** (`162,416` instruction slots, `2.478 MiB` kernel `.rodata`) via hardware `QMDv02_02`
 `DEPENDENT_QMD` graphs — paired with a zero-dependency Python 3 stdlib SASS assembler, decoder,
 and 3-layer static hazard auditor.
 
@@ -41,8 +42,24 @@ and 3-layer static hazard auditor.
   block-diffusion drafters with nested `FR-Spec 32K+512 / 64K` draft-head pruning, CPU suffix
   automaton (`--sam`), and adaptive NLMS + Beta-Binomial controller (`--spec auto`), reaching up to
   **`489.31 tok/s` (`11.6×` `llama.cpp`)** at **100% bit-exact greedy parity**.
-- **`160,432 / 160,432` Strict 128-Bit SM70 Round-Trip (Gated on Every Push):** Every 128-bit
-  instruction word across all **`216` kernels** (`2,566,912 B` `.rodata`, `29` kernel modules)
+- **Pure-NASM OpenAI HTTP/1.1 + SSE Server (`--serve`) & `121 GiB` Hybrid Unified Radix Cache (`--prefix-cache`):**
+  Zero-libc TCP server (`http_openai.inc`, `15.87 KiB < 16 KiB` `.text`) exposing
+  `/v1/chat/completions`, `/v1/completions`, `/v1/models`, and `/health` for both `V100-FP6-Diamond`
+  and GGUF (`UD-Q5_K_M` + `--mmproj` + `--dflash2`) with streaming `delta.reasoning_content`,
+  Hermes/Cursor/Cline `delta.tool_calls` (up to `16 KiB` + multi-turn tool history), multimodal
+  `image_url` (`data:` URI, local PPM, and agentic `crop_zoom` ROI), `usage.prompt_tokens_details.cached_tokens`,
+  CORS, Slowloris `408` timeouts, and clean `SIGTERM`/`SIGINT` exit — backed by a `256K`-capable
+  NUMA Node-0 DDR4 Hybrid Unified Radix Cache with **Layer-Wise Overlapped Dual-GPU `NVC3B5` Async DMA**
+  (`26.7–27.2 ms` restore, `89.8%–91.4%` warm hit rate, cutting multi-turn TTFT `276.6 -> 174.2 ms`).
+- **Continuous Batching (`B=2..16`), `BN=16/32` `TETRIS`, Sarathi, `ReplaySSM`, 72T AVX2 `HGCA-Exact` & `--tp-asym auto`:**
+  Four new Volta `BN=16/32` Tensor Core kernels (`kernels_q26_bn16_bn32_sm70.asm`) scale continuous
+  batching from **`68.58 tok/s` (`B=1`) to `543.19 tok/s` (`B=16`, `7.92×`, `16/16` bit-exact)**
+  plus Sarathi chunked prefill + decode piggybacking (`543.11 tok/s`, `8/8` bit-exact), `TETRIS`
+  uneven draft verification (`4/4` bit-exact), and `0.49 ms` `ReplaySSM` rollback, paired with
+  zero-libc `SYS_clone`+`futex` AVX2 `HGCA-Exact` host-RAM attention (`30.81 GB/s` at 36 physical
+  cores) and silicon-lottery asymmetric `TP=2` auto-detection (`r >= 1.030` guard).
+- **`162,416 / 162,416` Strict 128-Bit SM70 Round-Trip (Gated on Every Push):** Every 128-bit
+  instruction word across all **`220` kernels** (`2,598,656 B` kernel `.rodata`, `30` kernel modules)
   decodes, prints, re-parses, and re-encodes bit-identically on CPU CI (zero CUDA required),
   matches NVIDIA CUDA `12.9.2` `nvdisasm -b SM70 -hex` 1:1, and passes all three static auditors
   with **`0` illegal opcodes, `0` stall/yield errors, `0` XU barrier reuses, and `0` CFG RAW/WAR
@@ -59,6 +76,8 @@ and 3-layer static hazard auditor.
 | **`256K` Context (`--max-seq 262144 --embed-host`)** | **`292.05 tok/s`** (`plen=4,277`) | `15,767 MiB` (`617 MiB` margin) | — | Exact needle recall (`63194`) |
 | **Live Vision OCR `576×576` (`B=1` / `DFlash2`)** | **`157.91 ms` ViT · `76.80` / `289.07 tok/s`** | `11,814 MiB` (`B=1`) · `0.00 MiB` explicit ViT (`+2 MiB` UVM PTE) | — | `81/81` bit-exact, `0.9999998` cos vs `mmproj-F16` |
 | **Live Vision `1080p` (`8,160→2,040`, 1 pass) / `4K`** | **`463.62 ms`** / **`452.35 ms`** (`0.00 ms` cached) | `11,814 MiB` (`+2 MiB` UVM PTE) | — | `96/96` bit-exact across `4K`/`8K`/`256K` |
+| **Continuous Batching `B=16` (`BN16`) / Sarathi (`16+8`, `BN32`)** | **`543.19 tok/s`** / **`543.11 tok/s`** | `14,892 MiB` (`+2,224 MiB` for `B_max=16`) | **`7.92×`** vs `B=1` | `16/16` (`B=16`) & `8/8` (Sarathi) bit-exact |
+| **Live `--serve` + `--prefix-cache` (Cold → Warm Multi-Turn)** | **`276.6 → 174.2 ms` TTFT** (`27.21 ms` `NVC3B5` restore) | `12,670 MiB` (`+0 MiB` ViT) | — | `89.8%` cached (`473/527`), valid SSE thinking + tool calls + OCR |
 
 *Cross-generation `A100-SXM4-40GB` (`SM80`) real-weight validation:* `0.0` bit-exact E2M3 unpack,
 `0` spills, `31.85 dB` SQNR, **`1.94×` `B=1`** (`24.51` vs `47.45 ms`, up to `2.12×` on `ffn_gate_up`)
@@ -80,7 +99,7 @@ make all prof examples
 # 2. Verify pure static ELF invariants (0 INTERP, 0 DYNAMIC, GNU_STACK RW, stripped) & ./voltasm --help
 make verify-static
 
-# 3. Run unit tests (48 tests incl. PR #111 tokenizer test), .sass examples, provenance & 160,432-slot audit
+# 3. Run unit tests (54 tests incl. OpenAI server, URC, Vision FIX1-7, HGCA & batching), examples, provenance & 162,416-slot audit
 make test audit-cpu hygiene
 
 # 4. (Optional) Independent CUDA 12.x NVIDIA differential oracle (fails closed if absent)
@@ -116,6 +135,16 @@ python3 toolchain/sass.py verify --arch SM70 build/nvlink.bin
 ./voltasm Qwen3.8-27B-UD-Q5_K_M.gguf --decode-compact \
   --dflash2 Qwen3.8-27B-DFlash2-Q8_0.gguf --mmproj mmproj-F16.gguf \
   --image image.ppm -p "Describe this image." -n 128
+
+# 6. Pure-NASM OpenAI HTTP/SSE Server + DDR4 Hybrid Unified Radix Cache (Hermes/Cursor/Cline)
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond \
+  --dflash2 Qwen3.8-27B-V100-FP6-Diamond/dflash2 \
+  --serve 127.0.0.1:8080 --prefix-cache 8192
+
+# 7. Continuous Batching (B=1..16 + Sarathi + TETRIS + ReplaySSM) & 72T AVX2 HGCA-Exact Benchmarks
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond \
+  --dflash2 Qwen3.8-27B-V100-FP6-Diamond/dflash2 --batch-max 16 --bench-batch
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --hgca --hgca-threads 36 --bench-hgca
 ```
 
 ---
@@ -130,8 +159,8 @@ python3 toolchain/sass.py verify --arch SM70 build/nvlink.bin
 | `make prof` | Builds hardware QMDv02_02 nanosecond profiler ELF `build/voltasm-prof` (`-DPROFILE_QMD`) |
 | `make examples` | Builds bare-metal static NVRM/NVLink smoke ELFs `build/test_hello` & `build/test_nvlink` |
 | `make verify-static` | Asserts `0 INTERP`, `0 DYNAMIC`, `GNU_STACK RW`, non-empty `.rodata`, stripped ELF & `./voltasm --help` |
-| `make test` | Runs `48` unit/tokenizer/auditor/216-kernel tests, `examples/*.sass` round-trips, and `tests/check_provenance.py` |
-| `make audit-cpu` | Zero-CUDA `160,432`-slot SM70 round-trip + all 3 CFG hazard auditors (`--disasm builtin`) |
+| `make test` | Runs `54` unit/server/URC/HGCA/batch/tokenizer/auditor/220-kernel tests, `examples/*.sass` round-trips, and `tests/check_provenance.py` |
+| `make audit-cpu` | Zero-CUDA `162,416`-slot SM70 round-trip + all 3 CFG hazard auditors (`--disasm builtin`) |
 | `make audit` | Independent CUDA `12.x` `nvdisasm` differential oracle across all 3 auditors (`--disasm nvdisasm`) |
 | `make hygiene` | Verifies `LICENSE`/`NOTICE`, zero leaked paths/IPs/secrets, zero CRLF, valid relative doc links |
 | `make clean` / `help` | Removes `build/` and `./voltasm`, or prints target summary |
@@ -159,6 +188,14 @@ python3 toolchain/sass.py verify --arch SM70 build/nvlink.bin
 | `--sam` / `--sam-min-len N` / `--spec auto\|sam` | `M8-SAM` CPU suffix automaton and `Top7LmsCtrl` adaptive NLMS + Beta-Binomial speculative controller |
 | `--decode-compact` / `--decode-raw` | GGUF Register-Direct Planar (`RD32`) decode (`-3.80 GiB/GPU`) or unfused reference decode path |
 | `--df2-flush-at N` / `--repeat N` / `--turn2 "..."` | Flush speculative draft context at token `N` / multi-run determinism / multi-turn cache validation |
+| `--serve [host:port]` | Pure-NASM OpenAI HTTP/1.1 + SSE server (default `127.0.0.1:8080`): `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health` |
+| `--api-key <secret>` / `--model-id <name>` / `--max-body-mb N` | Optional Bearer auth (`401`), custom OpenAI model ID string, and max HTTP request body size (`1..256` MiB) |
+| `--prefill-think` / `--no-prefill-think` / `--no-think-dfa` / `--no-tool-dfa` | Control `<think>` prefill and streaming `<think>` / `<tool_call>` SSE parsers |
+| `--prefix-cache [MiB]` | NUMA Node-0 DDR4 `256K` Hybrid Unified Radix Cache + layer-wise overlapped `NVC3B5` async DMA (up to `121 GiB`) |
+| `--batch-max N` / `--bench-batch` | Continuous batching slots (`1..16`, `BN=16/32` `TETRIS` + Sarathi + `ReplaySSM`) / run full batching benchmark suite |
+| `--hgca` / `--hgca-threads N` / `--bench-hgca` | Zero-libc AVX2 `HGCA-Exact` host-RAM attention (`1..72` threads, `SYS_clone+futex`) / parity & DDR4 bandwidth benchmark |
+| `--tp-asym auto\|off` | Live Dual-V100 HBM2 bandwidth ratio probe (`r >= 1.030` MLP guard; stays symmetric below threshold) |
+| `--vision-max-pixels N` / `--vision-max-patches N` | Override smart-resize pixel budget or patch cap (`u32`-saturated, default `8192` patches) |
 | `--bench-pp B` `--bench-warm W` `--bench-iters N` | Pure prefill benchmark harness printing per-iteration nanosecond timing and next token |
 | `--dump-state <path>` / `--dump-taps <path>` | Binary GDN state (`-DDUMP_GDN_STATE`) or `DFlash2` tap (`-DDUMP_DF2_TAPS`) parity dumps |
 | `EXTRA_NASMFLAGS=-DQ23_FUSED_GDN=0` / `-DPROFILE_QMD` | Disable 1-QMD fused 48L GDN ablation (`1` by default) / enable QMDv02_02 profiler (`make prof`) |
@@ -205,15 +242,15 @@ and `A100-40GB` (`SM80`) verification matrix.
 
 ```text
 voltasm/
-├── .github/workflows/ci.yml   # Zero-CUDA ubuntu-24.04 build, static ELF, test & 160,432-slot audit
+├── .github/workflows/ci.yml   # Zero-CUDA ubuntu-24.04 build, static ELF, test & 162,416-slot audit
 ├── Makefile                   # all (./voltasm), prof, examples, verify-static, test, audit-cpu, audit, hygiene
 ├── engine/
 │   ├── driver/                # Direct Volta GV100 NVRM/UVM 580.x + 5-PCE Async CE (COPY4 / NVC3B5)
 │   ├── runtime/               # Minimal zero-libc x86-64 host runtime + 256K non-truncating BPE tokenizer
-│   ├── qwen38/                # Qwen3.8-27B TP=2 QMDv02_02 engine, Diamond safetensors, GGUF, DFlash2, Vision, CLI
-│   └── kernels/               # sass_sm70.inc + 29 kernel modules (216 SM70 kernels, 160,432 slots)
+│   ├── qwen38/                # Qwen3.8-27B TP=2 engine, OpenAI server, Hybrid URC, Batching, HGCA-Exact, Vision, CLI
+│   └── kernels/               # sass_sm70.inc + 30 kernel modules (220 SM70 kernels, 162,416 slots)
 ├── toolchain/                 # Standalone Python 3 stdlib SM70/SM86 assembler, decoder & 3 static auditors
-├── tests/                     # Toolchain, PR #111 tokenizer, negative SM70 auditor, 216-kernel, ELF & hygiene gates
+├── tests/                     # Toolchain, server/URC/HGCA/batch/Vision, tokenizer, negative SM70 auditor, 220-kernel & hygiene gates
 ├── examples/                  # Standalone .sass kernels + bare-metal Dual-V100 NVRM/NVLink smoke binaries
 └── docs/                      # Deep engineering references (7 focused documents)
 ```
@@ -223,7 +260,7 @@ voltasm/
 - [`docs/VOLTA_SM70_HARDWARE_LAWS.md`](docs/VOLTA_SM70_HARDWARE_LAWS.md) — Silicon-measured GV100 microarchitecture, non-FTZ FP6-E2M3, FP64, NVLink 2.0, and Async CE laws
 - [`docs/ENCODER_AND_HAZARD_GUARDS.md`](docs/ENCODER_AND_HAZARD_GUARDS.md) — Complete fail-closed error/warning specification for all 3 static auditors
 - [`docs/SM70_CONTROL_WORD.md`](docs/SM70_CONTROL_WORD.md) — 128-bit instruction layout, 23-bit scheduling control word, and NASM/`sass.py` polarity map
-- [`docs/KERNEL_ARCHITECTURE.md`](docs/KERNEL_ARCHITECTURE.md) — Diamond fused `V100-FP6`/`INT8 g=64` prefill & decode, 4-pillar Pure-SASS Vision, `256K` KV/RoPE, `DFlash2`, and 29-module inventory
+- [`docs/KERNEL_ARCHITECTURE.md`](docs/KERNEL_ARCHITECTURE.md) — Diamond fused `V100-FP6`/`INT8 g=64` prefill & decode, OpenAI server, Hybrid URC, `BN=16/32` continuous batching, `HGCA-Exact`, Vision, and 30-module inventory
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — Dual-V100 (`SM70`) Text + Vision + `256K` benchmarks, `A100-40GB` (`SM80`) real-weight proof, Zero-Lie Quality Eval, and reproduction commands
 - [`docs/KNOWN_ISSUES.md`](docs/KNOWN_ISSUES.md) — Driver ABI scope, CUDA 13 `SM70` note, ECC-off disclosure, Vision UVM PTE metadata, and rejected negative results
 - [`docs/TESTS.md`](docs/TESTS.md) — CPU CI, CUDA `12.x` oracle, and Dual-V100 silicon verification suites

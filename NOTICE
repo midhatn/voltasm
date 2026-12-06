@@ -39,15 +39,16 @@ File-Level Attribution
        engine/driver/nvrm.asm (Volta SM70 & dual-GPU extensions)
        engine/driver/nvrm_consts.inc (Volta 580.x ABI & class constants)
        engine/driver/async_ce_nvrm.inc
-   - Pure-NASM Volta SM70 SASS macro-assembler and all 216 hand-assembled
-     Qwen3.8-27B SM70 SASS kernels across 29 kernel modules:
+   - Pure-NASM Volta SM70 SASS macro-assembler and all 220 hand-assembled
+     Qwen3.8-27B SM70 SASS kernels across 30 kernel modules:
        engine/kernels/sass_sm70.inc
        engine/kernels/hmma_64x64_sm70.inc
        engine/kernels/kernels_all_q38.asm
-       engine/kernels/kernels_*_sm70.asm (29 modules, 216 kernels, 160,432 slots)
+       engine/kernels/kernels_*_sm70.asm (30 modules, 220 kernels, 162,416 slots)
    - Qwen3.8-27B TP=2 QMDv02_02 graph engine, V100-FP6-Diamond safetensors loader,
      HF BPE tokenizer, GGUF loaders, lossless DFlash2 + FR-Spec + M8-SAM + Top7LmsCtrl
-     runtime, 4-pillar Pure-SASS Vision engine, and ./voltasm CLI driver:
+     runtime, 4-pillar Pure-SASS Vision engine, pure-NASM OpenAI HTTP/SSE server,
+     Hybrid Unified Radix Cache, continuous batching, AVX2 HGCA-Exact, and ./voltasm CLI driver:
        engine/qwen38/main.asm
        engine/qwen38/qwen38_engine.asm
        engine/qwen38/safetensors_vfp6.asm
@@ -58,6 +59,12 @@ File-Level Attribution
        engine/qwen38/sam_cpu_x86.inc
        engine/qwen38/vision_runtime.inc
        engine/qwen38/vision_engine.inc
+       engine/qwen38/http_openai.inc
+       engine/qwen38/serve_runtime.inc
+       engine/qwen38/prefix_cache_x86.inc
+       engine/qwen38/hgca_avx2.inc
+       engine/qwen38/parallel_batch_runtime.inc
+       engine/qwen38/pr4_scale_runtime.inc
        engine/qwen38/gguf_qwen38.asm
        engine/qwen38/gguf_dflash2.asm
    - Volta SM70 ISA extensions (76 SM70-specific forms in toolchain/isa.py),
@@ -71,6 +78,7 @@ File-Level Attribution
    - Standalone verification tests, examples, CI, and documentation:
        tests/test_auditors_sm70.py
        tests/test_engine_runtime.py
+       tests/test_pr4_runtime.py
        tests/check_provenance.py
        tests/check_hygiene.py
        tests/verify_static_elf.sh

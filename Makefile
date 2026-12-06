@@ -40,7 +40,8 @@ KERNEL_SRCS := \
 	engine/kernels/kernels_diamond_vfp6_sm70.asm \
 	engine/kernels/kernels_diamond_fast_sm70.asm \
 	engine/kernels/kernels_top7_sm70.asm \
-	engine/kernels/kernels_vision_sm70.asm
+	engine/kernels/kernels_vision_sm70.asm \
+	engine/kernels/kernels_q26_bn16_bn32_sm70.asm
 
 COMMON_OBJS := \
 	$(BUILD)/nvrm.o \
@@ -80,16 +81,16 @@ $(BUILD)/gguf_dflash2.o: engine/qwen38/gguf_dflash2.asm engine/qwen38/df2_safete
 $(BUILD)/safetensors_vfp6.o: engine/qwen38/safetensors_vfp6.asm engine/runtime/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/qwen38_engine.o: engine/qwen38/qwen38_engine.asm engine/qwen38/top7_runtime.inc engine/qwen38/sam_cpu_x86.inc engine/qwen38/dflash2_runtime.inc engine/qwen38/vision_runtime.inc engine/qwen38/vision_engine.inc engine/driver/async_ce_nvrm.inc engine/driver/nvrm_consts.inc | $(BUILD)
+$(BUILD)/qwen38_engine.o: engine/qwen38/qwen38_engine.asm engine/qwen38/top7_runtime.inc engine/qwen38/sam_cpu_x86.inc engine/qwen38/dflash2_runtime.inc engine/qwen38/vision_runtime.inc engine/qwen38/vision_engine.inc engine/qwen38/prefix_cache_x86.inc engine/qwen38/hgca_avx2.inc engine/qwen38/parallel_batch_runtime.inc engine/qwen38/pr4_scale_runtime.inc engine/driver/async_ce_nvrm.inc engine/driver/nvrm_consts.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/qwen38_engine_prof.o: engine/qwen38/qwen38_engine.asm engine/qwen38/top7_runtime.inc engine/qwen38/sam_cpu_x86.inc engine/qwen38/dflash2_runtime.inc engine/qwen38/vision_runtime.inc engine/qwen38/vision_engine.inc engine/driver/async_ce_nvrm.inc engine/driver/nvrm_consts.inc | $(BUILD)
+$(BUILD)/qwen38_engine_prof.o: engine/qwen38/qwen38_engine.asm engine/qwen38/top7_runtime.inc engine/qwen38/sam_cpu_x86.inc engine/qwen38/dflash2_runtime.inc engine/qwen38/vision_runtime.inc engine/qwen38/vision_engine.inc engine/qwen38/prefix_cache_x86.inc engine/qwen38/hgca_avx2.inc engine/qwen38/parallel_batch_runtime.inc engine/qwen38/pr4_scale_runtime.inc engine/driver/async_ce_nvrm.inc engine/driver/nvrm_consts.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -DPROFILE_QMD -o $@ $<
 
-$(BUILD)/main.o: engine/qwen38/main.asm engine/qwen38/hf_tokenizer.inc engine/runtime/constants.inc | $(BUILD)
+$(BUILD)/main.o: engine/qwen38/main.asm engine/qwen38/hf_tokenizer.inc engine/qwen38/http_openai.inc engine/qwen38/serve_runtime.inc engine/runtime/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/main_prof.o: engine/qwen38/main.asm engine/qwen38/hf_tokenizer.inc engine/runtime/constants.inc | $(BUILD)
+$(BUILD)/main_prof.o: engine/qwen38/main.asm engine/qwen38/hf_tokenizer.inc engine/qwen38/http_openai.inc engine/qwen38/serve_runtime.inc engine/runtime/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -DPROFILE_QMD -o $@ $<
 
 $(BUILD)/tokenizer_gguf.o: engine/runtime/tokenizer_gguf.asm engine/runtime/pretokenizer.inc engine/runtime/unicode_categories.inc engine/runtime/constants.inc | $(BUILD)
@@ -175,7 +176,7 @@ help:
 	@echo "  make examples      Build bare-metal NVRM/NVLink smoke ELFs (test_hello, test_nvlink)"
 	@echo "  make verify-static Assert 0 INTERP, 0 DYNAMIC, GNU_STACK RW, stripped static ELFs & --help"
 	@echo "  make test          Run unit tests, tokenizer truncation test, auditor tests, .sass examples, provenance"
-	@echo "  make audit-cpu     Zero-CUDA 160,432-slot SM70 round-trip + all 3 CFG hazard auditors"
+	@echo "  make audit-cpu     Zero-CUDA 162,416-slot SM70 round-trip + all 3 CFG hazard auditors"
 	@echo "  make audit         CUDA 12.x nvdisasm independent differential oracle audit (fail-closed)"
 	@echo "  make hygiene       Verify LICENSE/NOTICE, zero leaked paths/IPs, valid doc links"
 	@echo "  make clean         Remove build/ directory and ./voltasm"

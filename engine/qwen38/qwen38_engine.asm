@@ -141,6 +141,8 @@ extern k_delta128_prefill_f16_sm70, k_rmsnorm_swiglu_heads_4w_f16in_q38
 extern k_vit_resize_patchify_sm70, k_vit_pos_interp_add_sm70, k_vit_layernorm_f16_sm70
 extern k_vit_rope2d_qkv_sm70, k_vit_fa2_d72_varlen_sm70, k_vit_bias_gelu_tanh_sm70
 extern k_vit_bias_res_add_sm70, k_vit_merger_gelu_erf_sm70, k_mrope_3d_interleaved_sm70
+extern k_gemv_bn16_hmma_vfp6_sm70, k_gemv_bn16_hmma_i8g64_sm70
+extern k_gemv_bn32_hmma_vfp6_sm70, k_gemv_bn32_hmma_i8g64_sm70
 
 global q38_engine_init
 global q38_engine_reset
@@ -478,6 +480,7 @@ global q38_print_profile
 %define ACT_DF2_DUMMY_ST_OFF  0x41E4000
 %define ACT_SK_CTR_OFF        0x41F0000         ; [80] u32 = 320 B P1-4 self-resetting HSK counters
 %define ACT_Q23_GDN_SYNC_OFF  0x41F1000         ; 10 KiB Q23 monotonic L2 sync flags + ab/rms partials (+0 MiB VRAM)
+%define ACT_BSLOT_OFF         0x41F4000         ; 1 KiB BSlotTable[16] (disjoint from ACT_Q23_GDN_SYNC_OFF!)
 
 section .rodata
 align 8
@@ -3025,6 +3028,10 @@ patch_sp_mode:
     cmp     edi, [rel g_last_sp_active]
     setne   al
     mov     [rsp + 4], eax                      ; mode_changed (0 or 1)
+    test    eax, eax
+    jz      .psm_no_inv
+    mov     dword [rel g_dec_inv_all], 1        ; llm.asm 1948c13a: invalidate C$ after QMD rebake!
+.psm_no_inv:
 
     ; Precompute GPU prog_va for sp256, v2_640, and b8_sm70
     lea     rcx, [rel sass_kernels_start]
@@ -3308,10 +3315,17 @@ q38_engine_init:
     ; Precompute exact RoPE tables once into [g_zero_stage]
     call    build_rope_tables
     sfence
-    ; Backup clean 1D base RoPE table (1 MiB host anon) only when --image is active
+    ; Backup clean 1D base RoPE table (1 MiB host anon) when --image, --mmproj, or --serve (Diamond/mmproj) active
     mov     qword [rel g_vis_rope1d_host], 0
     cmp     dword [rel g_vis_n_images], 0
+    jne     .do_vis_rope_bak
+    cmp     qword [rel g_vis_mmproj_path], 0
+    jne     .do_vis_rope_bak
+    cmp     dword [rel g_serve_mode], 0
     je      .no_vis_rope_bak
+    cmp     qword [rel g_vfp6_dir], 0
+    je      .no_vis_rope_bak
+.do_vis_rope_bak:
     mov     rdi, (1 << 20)
     call    sys_mmap_anon
     test    rax, rax
@@ -3431,6 +3445,10 @@ q38_engine_init:
       mov     eax, [rel g_decode_raw]
       or      eax, [rel g_decode_compact]
       or      eax, [rel g_vis_n_images]
+      cmp     qword [rel g_vis_mmproj_path], 0
+      je      .wf16_chk_dia
+      or      eax, 1                            ; Vision mmproj uses G_WF16_VA scratch in --serve / --image!
+.wf16_chk_dia:
       cmp     qword [rel g_vfp6_dir], 0
       je      .wf16_chk_zero
       or      eax, 1                            ; Diamond uses G_WF16_VA for prefill DQ & lm_head logits!
@@ -6640,6 +6658,9 @@ q38_engine_init:
     call    q38_vision_init
     test    rax, rax
     js      .init_fail
+    call    q38_pr4_init
+    test    rax, rax
+    js      .init_fail
 
 %ifdef PROFILE_QMD
     mov     eax, [rel g_prof_marks + 8*4]
@@ -6822,9 +6843,17 @@ q38_forward_batch:
     mov     eax, [rel g_ce_call_seq]
     mov     [rbx + QSLOT_CBUF_OFF + 0x190], eax ; Q18: k_embed writes state_va[+60] = ce_call_seq!
 
+    ; llm.asm 1948c13a: invalidate constant cache on head QMD whenever QMD rebake occurred
+    cmp     dword [rel g_dec_inv_all], 0
+    je      .pf_chk_b
+    or      dword [rbx + 5*4],  QMD_DW5_INV_CONST
+    or      dword [rbx + 33*4], QMD_DW33_CBUF0_INV
+.pf_chk_b:
     ; Q10c: Skip all scattered BAR1 grid/bypass writes when B == g_last_patched_B!
     cmp     r15d, [rel g_last_patched_B]
     je      .pt_done
+    or      dword [rbx + 5*4],  QMD_DW5_INV_CONST
+    or      dword [rbx + 33*4], QMD_DW33_CBUF0_INV
 
     ; Patch dynamic grids
     lea     edx, [r15d + 15]
@@ -7094,6 +7123,7 @@ q38_forward_batch:
     cmp     r13d, 2
     jl      .patch_rank
     mov     [rel g_last_patched_B], r15d
+    mov     dword [rel g_dec_inv_all], 0
 %ifndef DUMP_DF2_TAPS
     xor     eax, eax
     cmp     r15d, 257
@@ -7335,8 +7365,16 @@ q38_forward_batch:
     mov     eax, [rel g_conv_parity]
     mov     [rbx + QSLOT_CBUF_OFF + 0x18c], eax
 
+    ; llm.asm 1948c13a: invalidate constant cache on head QMD whenever QMD rebake occurred
+    cmp     dword [rel g_dec_inv_all], 0
+    je      .b8_chk_b
+    or      dword [rbx + 5*4],  QMD_DW5_INV_CONST
+    or      dword [rbx + 33*4], QMD_DW33_CBUF0_INV
+.b8_chk_b:
     cmp     r15d, [rel g_last_b8_patched_B]
     je      .b8_pt_done
+    or      dword [rbx + 5*4],  QMD_DW5_INV_CONST
+    or      dword [rbx + 33*4], QMD_DW33_CBUF0_INV
 
     mov     ecx, [r12 + G_B8_NPATCH]
     mov     rax, r13
@@ -7383,6 +7421,7 @@ q38_forward_batch:
     cmp     r13d, 2
     jl      .b8_patch_rank
     mov     [rel g_last_b8_patched_B], r15d
+    mov     dword [rel g_dec_inv_all], 0
     inc     dword [rel g_call_seq]
     xor     dword [rel g_conv_parity], 1
     sfence
@@ -7462,6 +7501,13 @@ q38_forward_batch:
 %ifdef PROFILE_QMD
 ; Helper: get_ts(edi = mark_id) -> rax = u64 GPU nanosecond timestamp
 get_prof_ts:
+    ; FIX7 (alesha-pro/llm.asm#151 40eb00d): visually spliced chunks skip mark 0 (k_embed) -> fallback to mark 1
+    test    edi, edi
+    jnz     .gpt_id_ok
+    cmp     dword [rel g_vis_chunk_spliced], 0
+    je      .gpt_id_ok
+    mov     edi, 1
+.gpt_id_ok:
     mov     edx, [rel g_last_run_was_b8]
     cmp     edx, 0
     je      .gpt_pf
@@ -7805,3 +7851,7 @@ q38_dump_gdn_state:
 %include "dflash2_runtime.inc"
 %include "vision_runtime.inc"
 %include "vision_engine.inc"
+%include "prefix_cache_x86.inc"
+%include "hgca_avx2.inc"
+%include "parallel_batch_runtime.inc"
+%include "pr4_scale_runtime.inc"

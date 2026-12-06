@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-and-audit-cpu:
-    name: Zero-CUDA Build, Static ELF, Unit Tests & 160,432-Slot SM70 Audit
+    name: Zero-CUDA Build, Static ELF, Unit Tests & 162,416-Slot SM70 Audit
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -30,10 +30,10 @@ jobs:
       - name: Verify pure static ELF invariants (0 INTERP, 0 DYNAMIC, GNU_STACK RW) & ./voltasm --help
         run: make verify-static
 
-      - name: Run unit tests, PR #111 tokenizer truncation test, auditor tests, .sass examples & provenance gate
+      - name: Run unit tests, server/URC/HGCA/batch/tokenizer/auditor tests, .sass examples & provenance gate
         run: make test
 
-      - name: Run full 160,432-slot SM70 round-trip & 3-layer CFG hazard audit (CPU-only)
+      - name: Run full 162,416-slot SM70 round-trip & 3-layer CFG hazard audit (CPU-only)
         run: make audit-cpu
 
       - name: Run repository hygiene, attribution, and documentation link check

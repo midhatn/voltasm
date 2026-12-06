@@ -63,7 +63,58 @@ on text-only runs.
 
 ---
 
-## 5. Cross-Generation Proof — `A100-SXM4-40GB` (`SM80`) Real-Weight Cold-L2 Benchmarks
+## 5. Dual-V100 (`SM70`, `TP=2`) — OpenAI `--serve`, Hybrid URC, Continuous Batching & `HGCA-Exact` (`v0.6.0`)
+
+### 5.1 Live OpenAI HTTP/SSE Server (`--serve`) & Layer-Wise Overlapped `NVC3B5` Prefix Cache (`--prefix-cache`)
+
+Measured end-to-end over live HTTP/1.1 + SSE on idle Dual Tesla V100 (`0% / 0 MiB` preflight, clean `SIGTERM` shutdown returning `rc=0` and `0% / 0 MiB`):
+
+| Model & Serving Scenario | Cold TTFT | Warm URC TTFT | `NVC3B5` Restore / Save | Cached Tokens | Peak VRAM / GPU | Verification |
+|---|---:|---:|---:|---:|---:|---|
+| **Diamond + `dflash2/`** — SSE Thinking (`enable_thinking: true`) | **`114.0 ms`** | — | — | — | `12,670 MiB` | `62/62` valid SSE JSON chunks, clean `reasoning_content` + `content`, `0` `<think>` leak |
+| **Diamond + `dflash2/`** — Multi-turn Hermes `<tool_call>` + `role: "tool"` | **`276.6 ms`** | **`174.2 ms`** (`-37.0%`) | **`27.21 ms` / `19.53 ms`** | **`473 / 527` (`89.8%`)** | `12,670 MiB` | Valid `delta.tool_calls` (`finish_reason="tool_calls"`) + warm URC restore |
+| **Diamond + `dflash2/`** — Multimodal `image_url` (`ocr_code_576.ppm` `data:` URI) | **`436.8 ms`** (`160.08 ms` ViT) | **`273.1 ms`** (`0.00 ms` ViT cache) | — | — | `12,670 MiB` (`+0.00 MiB` ViT) | Verbatim `847291`, `def fib(n)`, `1379`; repeat turn `0.00 ms` SHA-256 cache hit |
+| **Unsloth `UD-Q5_K_M` + `mmproj-F16` + `DFlash2-Q8_0`** — Multi-turn URC (`kv=FP16`) | **`189.4 ms`** | **`129.6 ms`** (`-31.6%`) | **`26.66 ms` / `16.40 ms`** | **`234 / 256` (`91.4%`)** | — | Recalled `ZEBRA42`, `reasoning_content` + `content` clean |
+| **Unsloth `UD-Q5_K_M` + `mmproj-F16`** — `image_url` OCR & Agentic `crop_zoom` ROI | `160.07 ms` ViT | — | — | — | — | Full OCR (`350` tok): verbatim `847291`/`def fib(n)`/`1379`; `crop_zoom [0,0,576,256]`: `166` tok top-half only |
+
+### 5.2 Continuous Batching (`B=1..16`), Sarathi, `TETRIS` & `ReplaySSM` (`--batch-max 16 --bench-batch`)
+
+Measured on `V100-FP6-Diamond` + `dflash2/` (`+2,224 MiB/GPU` VRAM for `B_max=16` per-slot GDN + `Q8_0_64` KV + 4 MiB QMD arena):
+
+| Batching Workload | Kernel Tile | Step Latency | Aggregate Throughput | Speedup vs `B=1` | Parity |
+|---|---|---:|---:|---:|---|
+| **`B=1` decode** | `BN=16` | `14.58 ms` | **`68.58 tok/s`** | `1.00×` | `16/16` bit-exact |
+| **`B=2` continuous batch** | `BN=16` | `15.71 ms` | **`127.27 tok/s`** | `1.86×` | `16/16` bit-exact |
+| **`B=4` continuous batch** | `BN=16` | `17.54 ms` | **`227.99 tok/s`** | `3.32×` | `16/16` bit-exact |
+| **`B=8` continuous batch** | `BN=16` | `21.60 ms` | **`370.32 tok/s`** | `5.40×` | `16/16` bit-exact |
+| **`B=16` continuous batch** | `BN=16` | `29.46 ms` | **`543.19 tok/s`** | **`7.92×`** | `16/16` bit-exact |
+| **Sarathi (`C_prefill=16` + `B_decode=8`, `B_tot=24`)** | `BN=32` | `44.19 ms` | **`543.11 tok/s`** | **`7.92×`** | `8/8` decode bit-exact |
+| **`TETRIS` uneven verify (`K={4,3,2,1}`, `B_tot=10`)** | `BN=16` | `24.42 ms` | — | — | `4/4` bit-exact |
+| **`ReplaySSM` rollback (`K=8`, `acc=3`, `rej=5`)** | — | **`0.49 ms`** | — | — | `1/1` bit-exact (`next_tok=220`) |
+
+### 5.3 Zero-Libc AVX2 `HGCA-Exact` Host-RAM Attention (`--bench-hgca`) & `--tp-asym auto`
+
+- **Live Layer-63 `Q8_0_64` Parity (`L=257`, `12` Q-heads, real GPU tensors, `||Q||_2 = 55.43`):**
+  `mean_abs_err = 0.003138`, `max_abs_err = 0.125774` vs GPU `INT8 IDP4A` FlashDecoding (which quantizes `Q` to INT8; against an exact FP64 reference, `hgca_attn_q8_0_64_avx2` achieves `< 1e-4` max error even under `1000.0` RoPE outlier scales).
+- **Real-KV-Tiled DDR4 Bandwidth (`L=16,384`, 16 layers × 2 KV heads = `278.5 MiB`, Dual Xeon E5-2695 v4 36C/72T):**
+  - `T=1`: `146.92 ms` (`1.94 GB/s`) · `T=18`: `16.34 ms` (`17.45 GB/s`) · **`T=36` (36 physical cores, optimal)**: **`9.26 ms` (`30.81 GB/s`)** · `T=72` (SMT): `12.91 ms` (`22.09 GB/s`, cross-NUMA/HT contention).
+- **`--tp-asym auto` Bandwidth Probe:** `GPU0 = 353.42 GB/s`, `GPU1 = 353.24 GB/s`, `ratio = 1.00 (< 1.030 guard)` → stays symmetric (`8704/8704`).
+
+### 5.4 Idle-GPU Symmetric `ABBA` Text-Only Zero-Regression (`v0.6.0` vs `v0.5.0`)
+
+| Workload (Idle-GPU Symmetric `ABBA`) | `v0.5.0` Baseline | `v0.6.0` (`PR #4`) | Delta | Token Parity |
+|---|---:|---:|---:|---|
+| **Diamond `pp512`** | `3,556.61 tok/s` | **`3,558.73 tok/s`** | `+0.06%` | `next_tok = 314` (exact) |
+| **Diamond `B=1` `tg128`** | `77.56 tok/s` | **`77.56 tok/s`** | `+0.00%` | `128/128` bit-exact |
+| **Diamond `DFlash2` `p0`** | `211.19 tok/s` | **`211.25 tok/s`** | `+0.03%` | `128/128` bit-exact |
+| **Diamond `DFlash2` `p4`** | `282.65 tok/s` | **`282.70 tok/s`** | `+0.02%` | `128/128` bit-exact |
+| **Unsloth `UD-Q5_K_M` `pp512`** | `3,480.66 tok/s` | **`3,480.76 tok/s`** | `+0.00%` | `next_tok = 314` (exact) |
+| **Unsloth `UD-Q5_K_M` `B=1` `tg128` (unified)** | `50.98 tok/s` | **`50.99 tok/s`** | `+0.03%` | `128/128` bit-exact |
+| **Unsloth `UD-Q5_K_M` `DFlash2` (unified)** | `153.62 tok/s` | **`153.67 tok/s`** | `+0.03%` | `128/128` bit-exact |
+
+---
+
+## 6. Cross-Generation Proof — `A100-SXM4-40GB` (`SM80`) Real-Weight Cold-L2 Benchmarks
 
 `V100-FP6 (E2M3)` Distance-8 bitplanes rely exclusively on FP16 Tensor Cores and integer bit-ops,
 generalizing across pre-FP8 NVIDIA Tensor Core generations (**`SM70` Volta, `SM75` Turing, `SM80`
@@ -89,7 +140,7 @@ SQNR, `< 2.5e-4` unit-norm parity vs `F.linear(x, W_deq)`):
 
 ---
 
-## 6. Zero-Lie Quality Evaluation (`BF16` Teacher vs `V100-FP6-Diamond`)
+## 7. Zero-Lie Quality Evaluation (`BF16` Teacher vs `V100-FP6-Diamond`)
 
 Evaluated on Colab `A100-80GB` across **`4,096` strictly disjoint unseen 4-domain tokens** (`8 × 512`:
 GSM8K math, Python code, WikiText-103, UltraChat SFT) using bit-exact SM70 non-FTZ unpacking
@@ -105,7 +156,7 @@ GSM8K math, Python code, WikiText-103, UltraChat SFT) using bit-exact SM70 non-F
 
 ---
 
-## 7. Reproduction Commands
+## 8. Reproduction Commands
 
 ```bash
 # Build release binary (./voltasm) and hardware QMDv02_02 nanosecond profiler (build/voltasm-prof)
@@ -133,4 +184,13 @@ make clean && make all prof
 ./voltasm Qwen3.8-27B-UD-Q5_K_M.gguf --bench-pp 512 --bench-warm 2 --bench-iters 6
 ./voltasm Qwen3.8-27B-UD-Q5_K_M.gguf --decode-compact --dflash2 Qwen3.8-27B-DFlash2-Q8_0.gguf --raw -p "The capital of France is" -n 128
 ./build/voltasm-prof -m Qwen3.8-27B-V100-FP6-Diamond --raw -p "The capital of France is" -n 128
+
+# 6. OpenAI HTTP/SSE Server + Hybrid DDR4 Prefix Cache, Continuous Batching & HGCA-Exact
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond \
+  --dflash2 Qwen3.8-27B-V100-FP6-Diamond/dflash2 \
+  --serve 127.0.0.1:8088 --prefix-cache 8192
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond \
+  --dflash2 Qwen3.8-27B-V100-FP6-Diamond/dflash2 --batch-max 16 --bench-batch
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --hgca --hgca-threads 36 --bench-hgca
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --tp-asym auto -n 1 -p "Hi"
 ```
