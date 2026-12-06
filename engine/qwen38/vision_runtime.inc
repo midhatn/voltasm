@@ -3728,7 +3728,7 @@ vis_smart_resize:
     ret
 
 .sr_shrink:
-    ; beta = sqrt((h_in * w_in) / max_pixels)
+    ; beta = max(1.0, sqrt((h_in * w_in) / max_pixels)) (FIX3: prevent narrow strips like 3200x16 from growing!)
     mov     eax, edi
     mov     r10d, esi
     imul    rax, r10                    ; h_in * w_in
@@ -3737,6 +3737,7 @@ vis_smart_resize:
     cvtsi2sd xmm1, rax
     divsd   xmm0, xmm1
     sqrtsd  xmm0, xmm0                  ; beta
+    maxsd   xmm0, [rel vis_f64_one]     ; clamp beta >= 1.0
     ; h_bar = max(32, floor(h_in / beta / 32) * 32)
     mov     eax, edi
     cvtsi2sd xmm1, rax
@@ -3748,7 +3749,7 @@ vis_smart_resize:
     jae     .sr_sh_ok
     mov     eax, 32
 .sr_sh_ok:
-    mov     [r8], eax
+    mov     r11d, eax                   ; r11d = h_bar
     mov     eax, esi
     cvtsi2sd xmm1, rax
     divsd   xmm1, xmm0
@@ -3759,7 +3760,40 @@ vis_smart_resize:
     jae     .sr_sw_ok
     mov     eax, 32
 .sr_sw_ok:
-    mov     [r9], eax
+    mov     r10d, eax                   ; r10d = w_bar
+    ; Enforce h_bar * w_bar <= max_pixels by capping the larger dim to multiple of 32 (FIX3)
+    mov     eax, r11d
+    imul    rax, r10                    ; h_bar * w_bar (64-bit)
+    mov     edx, ecx                    ; zero-extend max_pixels into rdx
+    cmp     rax, rdx
+    jbe     .sr_sh_done
+    cmp     r11d, r10d
+    jae     .sr_cap_h
+    ; w_bar > h_bar: w_bar = max(32, floor((max_pixels / h_bar) / 32) * 32)
+    mov     eax, ecx
+    xor     edx, edx
+    div     r11d
+    and     eax, ~31
+    cmp     eax, 32
+    jae     .sr_cap_w_ok
+    mov     eax, 32
+.sr_cap_w_ok:
+    mov     r10d, eax
+    jmp     .sr_sh_done
+.sr_cap_h:
+    ; h_bar >= w_bar: h_bar = max(32, floor((max_pixels / w_bar) / 32) * 32)
+    mov     eax, ecx
+    xor     edx, edx
+    div     r10d
+    and     eax, ~31
+    cmp     eax, 32
+    jae     .sr_cap_h_ok
+    mov     eax, 32
+.sr_cap_h_ok:
+    mov     r11d, eax
+.sr_sh_done:
+    mov     [r8], r11d
+    mov     [r9], r10d
     xor     eax, eax
     ret
 

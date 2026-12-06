@@ -6,6 +6,8 @@ extern gg_add_bos, gg_bos
 extern gg_tokens, gg_types, gg_merges, gg_arch, g_ctx
 extern sys_mmap_anon, tok_encode_bpe, str_len
 global gg_tokenizer_init, gg_encode_prompt, gg_im_end, gg_newline
+global gg_im_start, gg_tok_think_open, gg_tok_think_close, gg_tok_tool_open, gg_tok_tool_close
+global gg_lookup_token
 section .bss
 word_index: resd 524288
 word_ptr: resq 262144
@@ -18,12 +20,22 @@ special_count: resd 1
 special_initial: resb 256
 gg_im_end: resd 1
 gg_newline: resd 1
+gg_im_start: resd 1
+gg_tok_think_open: resd 1
+gg_tok_think_close: resd 1
+gg_tok_tool_open: resd 1
+gg_tok_tool_close: resd 1
 section .rodata
 eot: db "<|endoftext|>"
 llama_end: db "<|eot_id|>"
 llama_prefix: db "<|start_header_id|>user<|end_header_id|>",10,10,0
 llama_suffix: db "<|eot_id|><|start_header_id|>assistant<|end_header_id|>",10,10,0
 im_end: db "<|im_end|>"
+im_start_tok: db "<|im_start|>"
+tok_think_open_s: db "<think>"
+tok_think_close_s: db "</think>"
+tok_tool_open_s: db "<tool_call>"
+tok_tool_close_s: db "</tool_call>"
 prefix: db "<|im_start|>user",10,0
 suffix: db "<|im_end|>",10,"<|im_start|>assistant",10,0
 think: db "<think>",10,10,"</think>",10,10,0
@@ -67,6 +79,12 @@ word_find:
 .miss:
     mov eax, -1
     ret
+
+; int32_t gg_lookup_token(const char *str [rdi], uint64_t len [rsi]) -> eax (token_id or -1)
+gg_lookup_token:
+    mov rcx, rsi
+    mov rsi, rdi
+    jmp word_find
 
 gg_tokenizer_init:
     push rbp
@@ -250,6 +268,30 @@ gg_tokenizer_init:
     mov ecx, 10
     call word_find
     mov [gg_im_end], eax
+    test eax, eax
+    js .sp_extra
+    mov [rbp+CTX_EOS_1], rax
+.sp_extra:
+    lea rsi, [im_start_tok]
+    mov ecx, 12
+    call word_find
+    mov [gg_im_start], eax
+    lea rsi, [tok_think_open_s]
+    mov ecx, 7
+    call word_find
+    mov [gg_tok_think_open], eax
+    lea rsi, [tok_think_close_s]
+    mov ecx, 8
+    call word_find
+    mov [gg_tok_think_close], eax
+    lea rsi, [tok_tool_open_s]
+    mov ecx, 11
+    call word_find
+    mov [gg_tok_tool_open], eax
+    lea rsi, [tok_tool_close_s]
+    mov ecx, 12
+    call word_find
+    mov [gg_tok_tool_close], eax
     mov r12, [gg_merges]
     mov r14, [r12]
     add r12, 8

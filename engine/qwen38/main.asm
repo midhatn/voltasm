@@ -29,10 +29,12 @@ extern g_df2_last_draft_ns, g_df2_last_verify_ns
 extern q38_sam_init, q38_sam_reset, q38_sam_feed_prompt
 extern q38_sam_step_anchor, q38_sam_on_step_done, q38_sam_record_commit
 extern g_vis_mmproj_path, g_vis_dump_emb_path
-extern g_vis_resident, g_vis_max_pixels, g_vis_max_patches
+extern g_vis_max_pixels, g_vis_max_patches
 extern g_vis_n_images, g_vis_img_paths, g_vis_img_nm
 extern g_vis_rope_delta, g_vis_last_ns, g_vis_last_hits, g_vis_last_patches, g_vis_last_merged
 extern q38_vision_prepare_images, q38_vision_encode_all, q38_vision_setup_mrope
+extern g_batch_max, g_bench_batch, g_hgca_enabled, g_hgca_threads, g_bench_hgca
+extern g_tp_asym_mode, q38_run_bench_batch, q38_run_bench_hgca
 %ifdef PROFILE_QMD
 extern q38_print_profile
 %endif
@@ -47,7 +49,7 @@ extern q38_dump_gdn_state
 %endif
 
 section .rodata
-m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--kv-q8|--kv-fp16] [--max-seq N] [--rope-fp64] [--embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--bench-pp B]", 10, 0
+m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--serve [host:port]] [--prefix-cache [MiB]] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--kv-q8|--kv-fp16] [--max-seq N] [--rope-fp64] [--embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-hgca]", 10, 0
 m_fl_help:  db "--help", 0
 m_fl_h:     db "-h", 0
 m_def_p:    db "The capital of France is", 0
@@ -80,9 +82,25 @@ m_fl_ehst:  db "--embed-host", 0
 m_fl_img:   db "--image", 0
 m_fl_mmp:   db "--mmproj", 0
 m_fl_dve:   db "--dump-vision-emb", 0
-m_fl_vres:  db "--vision-resident", 0
 m_fl_vmpx:  db "--vision-max-pixels", 0
 m_fl_vmpt:  db "--vision-max-patches", 0
+m_fl_srv:   db "--serve", 0
+m_fl_akey:  db "--api-key", 0
+m_fl_mid:   db "--model-id", 0
+m_fl_pth:   db "--prefill-think", 0
+m_fl_npth:  db "--no-prefill-think", 0
+m_fl_ntd:   db "--no-think-dfa", 0
+m_fl_ntld:  db "--no-tool-dfa", 0
+m_fl_mbmb:  db "--max-body-mb", 0
+m_fl_pfx:   db "--prefix-cache", 0
+m_fl_bmax:  db "--batch-max", 0
+m_fl_bbat:  db "--bench-batch", 0
+m_fl_hgca:  db "--hgca", 0
+m_fl_hthr:  db "--hgca-threads", 0
+m_fl_bhgc:  db "--bench-hgca", 0
+m_fl_tpa:   db "--tp-asym", 0
+m_def_srv:  db "127.0.0.1:8080", 0
+m_err_mmov: db "[ERR] Multimodal prompt exceeds --max-seq limit or failed to encode", 10, 0
 m_vis_x:    db "X", 0
 m_vis_y:    db "Y", 0
 m_vis_tag:  db "<image>", 0
@@ -212,10 +230,24 @@ _start:
     mov     qword [rel cfg_has_tok], 0
     mov     qword [rel g_vis_mmproj_path], 0
     mov     qword [rel g_vis_dump_emb_path], 0
-    mov     dword [rel g_vis_resident], 0
     mov     dword [rel g_vis_max_pixels], 16777216
     mov     dword [rel g_vis_max_patches], 65536
     mov     dword [rel g_vis_n_images], 0
+    mov     dword [rel g_serve_mode], 0
+    mov     qword [rel cfg_serve_addr], 0
+    mov     qword [rel cfg_api_key], 0
+    mov     qword [rel cfg_model_id], 0
+    mov     dword [rel cfg_prefill_think], 1
+    mov     dword [rel cfg_no_think_dfa], 0
+    mov     dword [rel cfg_no_tool_dfa], 0
+    mov     dword [rel cfg_max_body_mb], 16
+    mov     dword [rel g_pfx_budget_mib], 0
+    mov     dword [rel g_batch_max], 1
+    mov     dword [rel g_bench_batch], 0
+    mov     dword [rel g_hgca_enabled], 0
+    mov     dword [rel g_hgca_threads], 0
+    mov     dword [rel g_bench_hgca], 0
+    mov     dword [rel g_tp_asym_mode], 0
 %ifdef DUMP_GDN_STATE
     mov     qword [rel cfg_dst_path], 0
 %endif
@@ -618,20 +650,12 @@ _start:
     lea     rsi, [rel m_fl_dve]
     call    str_eq
     test    rax, rax
-    jz      .chk_vres
+    jz      .chk_vmpx
     inc     rbx
     cmp     rbx, r12
     jge     .usage
     mov     rax, [r13 + rbx*8]
     mov     [rel g_vis_dump_emb_path], rax
-    jmp     .arg_next
-.chk_vres:
-    mov     rdi, r14
-    lea     rsi, [rel m_fl_vres]
-    call    str_eq
-    test    rax, rax
-    jz      .chk_vmpx
-    mov     dword [rel g_vis_resident], 1
     jmp     .arg_next
 .chk_vmpx:
     mov     rdi, r14
@@ -644,6 +668,10 @@ _start:
     jge     .usage
     mov     rdi, [r13 + rbx*8]
     call    parse_u64
+    ; FIX4 (alesha-pro/llm.asm#151 40eb00d): saturate u64 -> u32 (0xffffffff)
+    mov     ecx, 0xffffffff
+    cmp     rax, rcx
+    cmova   rax, rcx
     mov     [rel g_vis_max_pixels], eax
     jmp     .arg_next
 .chk_vmpt:
@@ -651,13 +679,202 @@ _start:
     lea     rsi, [rel m_fl_vmpt]
     call    str_eq
     test    rax, rax
-    jz      .chk_extra_fl
+    jz      .chk_srv
     inc     rbx
     cmp     rbx, r12
     jge     .usage
     mov     rdi, [r13 + rbx*8]
     call    parse_u64
+    ; FIX4: saturate u64 -> u32 (0xffffffff)
+    mov     ecx, 0xffffffff
+    cmp     rax, rcx
+    cmova   rax, rcx
     mov     [rel g_vis_max_patches], eax
+    jmp     .arg_next
+.chk_srv:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_srv]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_akey
+    mov     dword [rel g_serve_mode], 1
+    lea     rax, [rel m_def_srv]
+    mov     [rel cfg_serve_addr], rax
+    lea     rcx, [rbx + 1]
+    cmp     rcx, r12
+    jge     .arg_next
+    mov     rax, [r13 + rcx*8]
+    cmp     byte [rax], '-'
+    je      .arg_next
+    mov     rbx, rcx
+    mov     [rel cfg_serve_addr], rax
+    jmp     .arg_next
+.chk_akey:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_akey]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_mid
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rax, [r13 + rbx*8]
+    mov     [rel cfg_api_key], rax
+    jmp     .arg_next
+.chk_mid:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_mid]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_pth
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rax, [r13 + rbx*8]
+    mov     [rel cfg_model_id], rax
+    jmp     .arg_next
+.chk_pth:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_pth]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_npth
+    mov     dword [rel cfg_prefill_think], 1
+    jmp     .arg_next
+.chk_npth:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_npth]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_ntd
+    mov     dword [rel cfg_prefill_think], 0
+    jmp     .arg_next
+.chk_ntd:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_ntd]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_ntld
+    mov     dword [rel cfg_no_think_dfa], 1
+    jmp     .arg_next
+.chk_ntld:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_ntld]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_mbmb
+    mov     dword [rel cfg_no_tool_dfa], 1
+    jmp     .arg_next
+.chk_mbmb:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_mbmb]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_pfx
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_u64
+    mov     [rel cfg_max_body_mb], eax
+    jmp     .arg_next
+.chk_pfx:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_pfx]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_bmax
+    mov     dword [rel g_pfx_budget_mib], 8192
+    lea     rcx, [rbx + 1]
+    cmp     rcx, r12
+    jge     .arg_next
+    mov     rdi, [r13 + rcx*8]
+    movzx   eax, byte [rdi]
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      .arg_next
+    mov     rbx, rcx
+    call    parse_u64
+    mov     [rel g_pfx_budget_mib], eax
+    jmp     .arg_next
+.chk_bmax:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_bmax]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_bbat
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_u64
+    cmp     rax, 16
+    jbe     .bm_ok
+    mov     rax, 16
+.bm_ok:
+    mov     [rel g_batch_max], eax
+    jmp     .arg_next
+.chk_bbat:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_bbat]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_hgca
+    mov     dword [rel g_bench_batch], 1
+    jmp     .arg_next
+.chk_hgca:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_hgca]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_hthr
+    mov     dword [rel g_hgca_enabled], 1
+    jmp     .arg_next
+.chk_hthr:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_hthr]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_bhgc
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_u64
+    mov     [rel g_hgca_threads], eax
+    jmp     .arg_next
+.chk_bhgc:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_bhgc]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_tpa
+    mov     dword [rel g_bench_hgca], 1
+    jmp     .arg_next
+.chk_tpa:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_tpa]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_extra_fl
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    push    rdi
+    lea     rsi, [rel m_val_auto]
+    call    str_eq
+    pop     rdi
+    test    rax, rax
+    jz      .tpa_off
+    mov     dword [rel g_tp_asym_mode], 1
+    jmp     .arg_next
+.tpa_off:
+    lea     rsi, [rel m_val_off]
+    call    str_eq
+    test    rax, rax
+    jz      .usage
+    mov     dword [rel g_tp_asym_mode], 0
     jmp     .arg_next
 .chk_extra_fl:
 %ifdef DUMP_DF2_TAPS
@@ -781,6 +998,38 @@ _start:
     test    rax, rax
     js      .die
 
+    ; 2a. Branch to --serve (OpenAI HTTP/SSE Server), --bench-batch, or --bench-hgca if requested!
+    cmp     dword [rel g_serve_mode], 0
+    je      .chk_bench_batch_mode
+    call    serve_run_openai_loop
+    test    rax, rax
+    js      .die
+    xor     edi, edi
+    call    sys_exit_group
+.chk_bench_batch_mode:
+    cmp     dword [rel g_bench_batch], 0
+    je      .chk_bench_hgca_mode
+    call    q38_run_bench_batch
+    push    rax
+    call    q38_pr4_shutdown
+    pop     rax
+    test    eax, eax
+    js      .die
+    xor     edi, edi
+    call    sys_exit_group
+.chk_bench_hgca_mode:
+    cmp     dword [rel g_bench_hgca], 0
+    je      .no_pr4_modes
+    call    q38_run_bench_hgca
+    push    rax
+    call    q38_pr4_shutdown
+    pop     rax
+    test    eax, eax
+    js      .die
+    xor     edi, edi
+    call    sys_exit_group
+.no_pr4_modes:
+
     ; 2b. Load & smart-resize --image PPM files (no-op when text-only)
     cmp     dword [rel g_vis_n_images], 0
     je      .no_vis_prep
@@ -854,7 +1103,12 @@ _start:
     mov     rcx, [rel cfg_raw]
     call    encode_multimodal_prompt
     test    rax, rax
-    jle     .die
+    jg      .enc_vis_ok
+    ; FIX5 (alesha-pro/llm.asm#151 40eb00d): explicit [ERR] on multimodal prompt overflow
+    lea     rdi, [rel m_err_mmov]
+    call    sys_write_str
+    jmp     .die
+.enc_vis_ok:
     mov     r12, rax
 .enc_done:
 
@@ -918,7 +1172,11 @@ _start:
     mov     rcx, [rel cfg_raw]
     call    encode_multimodal_prompt
     test    rax, rax
-    jle     .die
+    jg      .rep_vis_ok
+    lea     rdi, [rel m_err_mmov]
+    call    sys_write_str
+    jmp     .die
+.rep_vis_ok:
     mov     r12, rax
 .rep_no_rst:
     cmp     dword [rel g_vis_n_images], 0
@@ -2067,3 +2325,5 @@ vis_encode_plain_seg:
     ret
 
 %include "hf_tokenizer.inc"
+%include "http_openai.inc"
+%include "serve_runtime.inc"

@@ -11,14 +11,15 @@
 
 | Suite / Command | Scope | Pass Criterion |
 |---|---|---|
-| `make all prof examples` | Assembles all engine NASM files + `2` bare-metal examples (`-Werror`) and links `./voltasm` (`2,720,080 B`), `build/voltasm-prof` (`2,725,648 B`), `build/test_hello` (`14,688 B`), `build/test_nvlink` (`14,752 B`) | `0` warnings, `0` link errors |
+| `make all prof examples` | Assembles all engine NASM files + `2` bare-metal examples (`-Werror`) and links `./voltasm` (`2,821,216 B`), `build/voltasm-prof` (`2,826,784 B`), `build/test_hello` (`14,688 B`), `build/test_nvlink` (`14,752 B`) | `0` warnings, `0` link errors |
 | `make verify-static` (`tests/verify_static_elf.sh`) | Inspects all `4` ELFs with `file` and `readelf` + invokes `./voltasm --help` | `ELF64 x86-64`, statically linked, stripped, `0` `PT_INTERP`, `0` `PT_DYNAMIC`, `GNU_STACK RW`, non-empty `.rodata`, `./voltasm --help` exits `0` |
 | `tests/test_toolchain.py` (`16` tests) | 128-bit golden words, labels, FP32 hex bit-patterns, memory offsets, `SM70`/`SM86` arch gates, Volta FP64 + `F2I.TRUNC.NTZ` + `CS2R` + `STG.E.128.STRONG.SYS` round-trip, control round-trip, malformed input rejection, CLI round-trip, XU barrier reuse, CFG merge/back-edge, LSU RAW/WAR, Volta `.64.SYS`/`.128.SYS` bundle alignment & `HMMA.884` latency, tensor latency & bank notes | `15` passed + `1` skipped (`test_nvidia_every_form` when `NVDISASM` unset) |
 | `tests/test_auditors_sm70.py` (`28` tests) | **Synthetic negative & boundary tests** proving `--disasm builtin` catches every fault in `audit_sass_sm70.py` (illegal opcode, `stall>=12 && yield=0`, `HADD2.F32 <8c`, `IADD3->FP32 <5c`, `IMAD.WIDE->LDG/STG <4c`, straight-line, loop & `FRND.F64`/`DMUL`/`DADD`/`DFMA`/`POPC` XU barrier reuse, linked `.rodata` mismatch) and `check_raw_sm70.py` (`<4c` ALU, `<6c` cross-pipe/MIO/SHFL, `<9c` `HADD2.F32` & FP64 `DMUL`/`DADD` incl. upper reg, `<12c` pred->BRA, `<6c` pred->SEL, back-edge RAW, `LDG`/`LDS`/`STG`/`STS`/`STG.E.128.STRONG.SYS` WAR), `--disasm auto` & mock-`nvdisasm` backend tests, non-executable `NVDISASM` fail-closed tests, unstripped ELF rejection, and SM70 example checks | `28 / 28` passed |
-| `tests/test_engine_runtime.py` (`4` tests) | **PR #111 BPE tokenizer non-truncation test** (assembles & executes real `engine/runtime/tokenizer.asm` on `12,000 B -> 3,000` merged tokens, overflow-clamping with `0xDEADBEEF` canary, zero-len/zero-cap edge cases, `MAX_PROMPT_TOKENS == 262144`), `./voltasm` static-ELF & `-h`/`--help`/no-args CLI test, and full **`216`-kernel (`160,432`-slot) round-trip + 3-auditor `.rodata` integrity test** | `4 / 4` passed |
+| `tests/test_engine_runtime.py` (`4` tests) | **PR #111 BPE tokenizer non-truncation test** (assembles & executes real `engine/runtime/tokenizer.asm` on `12,000 B -> 3,000` merged tokens, overflow-clamping with `0xDEADBEEF` canary, zero-len/zero-cap edge cases, `MAX_PROMPT_TOKENS == 262144`), `./voltasm` static-ELF & `-h`/`--help`/no-args CLI test, and full **`220`-kernel (`162,416`-slot) round-trip + 3-auditor `.rodata` integrity test** | `4 / 4` passed |
+| `tests/test_pr4_runtime.py` (`6` tests) | **Executable PR #4 CPU runtime tests:** live loopback TCP server test for `http_openai.inc` (`.text = 16,251 B < 16 KiB`, `/health`, `/v1/models`, auth `401`, `400`/`404`/`405`, CORS, streaming SSE `<think>` + `<tool_call>` + `cached_tokens` + multimodal `<image>`), `prefix_cache_x86.inc` COW/salt/`rope_delta`/`PFX_SLF_DMA_INFLIGHT` 4-path eviction guard, Vision `FIX2` SHA-256 geometry mix + `FIX3` `vis_smart_resize(3200, 16) <= 65536`, `hgca_avx2.inc` single-pass & 2-shard LSE merge `< 1e-4` vs FP64 on `L=131` with `1000.0` RoPE scales, `parallel_batch_runtime.inc` `B=16` & `BN1/16/32` scheduling, and CLI bounds + `FIX6` `--vision-resident` removal | `6 / 6` passed |
 | `examples/*.sass` CLI round-trips | `sass.py asm` + `dis` + `verify` on `examples/hello.sass` (`SM86`, `8` slots), `examples/nvlink_add1_sm70.sass` (`SM70`, `20` slots), and `examples/hmma_884_sm70.sass` (`SM70`, `20` slots) | `0` errors, `0` warnings, `0` notes |
-| `tests/check_provenance.py` | Validates `toolchain/PROVENANCE.json` against `toolchain/isa.py` (SHA-256 + `167` SM70 / `197` total forms), all `29` kernel `.asm` modules (`216` `global k_*`), and built `build/kernels_all_q38.o` (`160,432` slots, `2,566,912 B` `.rodata`, exact `.rodata` SHA-256) | Exact match across all hashes and counts |
-| `make audit-cpu` | Runs `sass.py verify --arch SM70`, `audit_sass_sm70.py --disasm builtin`, and `check_raw_sm70.py --disasm builtin` over all `216` kernels / `160,432` slots | **`160,432 / 160,432`** bit-exact round-trip, **`0` errors** across all 3 auditors |
+| `tests/check_provenance.py` | Validates `toolchain/PROVENANCE.json` against `toolchain/isa.py` (SHA-256 + `167` SM70 / `197` total forms), all `30` kernel `.asm` modules (`220` `global k_*`), and built `build/kernels_all_q38.o` (`162,416` slots, `2,598,656 B` `.rodata`, exact `.rodata` SHA-256) | Exact match across all hashes and counts |
+| `make audit-cpu` | Runs `sass.py verify --arch SM70`, `audit_sass_sm70.py --disasm builtin`, and `check_raw_sm70.py --disasm builtin` over all `220` kernels / `162,416` slots | **`162,416 / 162,416`** bit-exact round-trip, **`0` errors** across all 3 auditors |
 | `make hygiene` (`tests/check_hygiene.py`) | Checks sole MIT `LICENSE` (`Midhat Nashar`), `THIRD_PARTY_LICENSES.md`, `NOTICE` (`alesha-pro/llm.asm @ cb3d23c`), zero private IPs / local paths / secrets, zero CRLF, zero opaque roadmap labels or banned strings in docs, and validates every relative doc link | `0` hygiene violations |
 
 ---
@@ -28,10 +29,10 @@
 When a CUDA `12.x` `nvdisasm` binary (for example CUDA `12.9.2`) is available:
 
 ```bash
-# Exercises test_nvidia_every_form across all 197 ISA forms -> 16/16 toolchain tests (48/48 total)
+# Exercises test_nvidia_every_form across all 197 ISA forms -> 16/16 toolchain tests (54/54 total)
 NVDISASM=/usr/local/cuda-12.9/bin/nvdisasm make test
 
-# Byte-exact nvdisasm -b SM70 -hex differential check + independent nvdisasm audit across all 160,432 slots
+# Byte-exact nvdisasm -b SM70 -hex differential check + independent nvdisasm audit across all 162,416 slots
 NVDISASM=/usr/local/cuda-12.9/bin/nvdisasm make audit
 ```
 
@@ -55,6 +56,9 @@ On a Dual Tesla V100-SXM2-16GB host with proprietary NVIDIA `580.x` drivers:
    (`96/96` bit-exact across `4K`, `--rope-fp64`, `8K`, `DFlash2 8K`, `DFlash2 256K`), `4K`
    automatic downscale, `0.00 ms` warm `SHA-256` cache hit, and simultaneous `75 KB` prompt needle
    + visual OCR (`12,765` tokens).
-4. **Cross-generation `A100-SXM4-40GB` (`SM80`) real-weight validation:** Exhaustive `4,096`-pair
+4. **Live OpenAI `--serve`, Hybrid URC, Continuous Batching, `HGCA-Exact` & Vision Hardening (`FIX1`–`FIX7`):**
+   - End-to-end live HTTP/1.1 + SSE serving on BOTH `V100-FP6-Diamond + dflash2/` and Unsloth `UD-Q5_K_M.gguf + mmproj-F16.gguf + DFlash2-Q8_0.gguf`: `/health`, `/v1/models`, streaming `delta.reasoning_content` (0 `<think>` leak), Hermes multi-turn `delta.tool_calls` + warm DDR4 URC hit (`89.8%` / `91.4%` cached tokens, `26.7–27.2 ms` overlapped `NVC3B5` restore), `image_url` OCR (`847291`, `def fib(n)`, `1379`) + repeat `0.00 ms` SHA-256 hit + agentic `crop_zoom` ROI (`350 -> 166` tokens), and clean `SIGTERM` (`rc=0`, GPUs back to `0% / 0 MiB`).
+   - Continuous batching `--bench-batch` (`B=1,2,4,8,16` up to `543.19 tok/s`, `16/16` bit-exact; Sarathi `543.11 tok/s`, `8/8` bit-exact; uneven `TETRIS` `4/4` bit-exact; `ReplaySSM` `0.49 ms`, `1/1` bit-exact), `--bench-hgca` (live Layer-63 `Q8_0_64` parity + `30.81 GB/s` 36C DDR4 bandwidth), `--tp-asym auto` (`ratio = 1.00 < 1.030`), live `FIX1` (non-vision GGUF rejected `rc=1`), `FIX2` (`250x260` vs `260x250` `hits=0/2`), `FIX5` (unwritable `--dump-vision-emb` `rc=1`), `FIX7` (`voltasm-prof --image ... -n 0` clean profile), and idle-GPU symmetric `ABBA` zero-regression (`0.0%` delta, `128/128` bit-exact across Diamond & Unsloth).
+5. **Cross-generation `A100-SXM4-40GB` (`SM80`) real-weight validation:** Exhaustive `4,096`-pair
    `0.0` bit-exact E2M3 unpack, `0` spills, `31.83–31.85 dB` SQNR, cold-L2 `B=1` (`1.94×`) and
    `B=8` Tensor Core (`1.59×`) vs `cuBLAS FP16`.

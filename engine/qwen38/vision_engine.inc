@@ -70,13 +70,15 @@
 
 ; Exported symbols for main.asm and dflash2_runtime.inc
 global g_vis_mmproj_path, g_vis_dump_emb_path
-global g_vis_resident, g_vis_max_pixels, g_vis_max_patches
+global g_vis_max_pixels, g_vis_max_patches, g_vis_inited
 global g_vis_n_images, g_vis_img_paths, g_vis_img_nm
+global g_vis_mem_ptrs, g_vis_mem_lens
 global g_vis_active, g_vis_rope_dirty, g_vis_rope_delta, g_vis_prompt_len
 global g_vis_thw_host, g_vis_rope1d_host
 global g_vis_last_ns, g_vis_last_hits, g_vis_last_patches, g_vis_last_merged
 global q38_vision_init, q38_vision_prepare_images, q38_vision_encode_all
 global q38_vision_setup_mrope, q38_vision_restore_rope1d
+global q38_vision_clear_request, q38_vision_get_hash_salt, _vis_mmap_ro
 
 section .rodata
 align 8
@@ -87,6 +89,9 @@ f_vis_pos_max_idx:      dd 47.0                         ; pos_grid_side - 1
 msg_vis_need_mmproj:    db "[ERR] --image requires --mmproj <mmproj.gguf> for GGUF models", 10, 0
 msg_vis_alloc_fail:     db "[ERR] Vision pinned host arena allocation failed", 10, 0
 msg_vis_load_fail:      db "[ERR] Failed to load vision weights (rc=", 0
+msg_vis_incomplete:     db "[ERR] Incomplete/invalid vision weights (tensors=", 0
+msg_vis_incomp2:        db ", blocks_mask=", 0
+msg_vis_dump_fail:      db "[ERR] Failed to open/write --dump-vision-emb file", 10, 0
 msg_vis_load_ok1:       db "[Vision] Loaded ", 0
 msg_vis_load_ok2:       db " visual tensors into Socket-0 pinned DDR4 (0.00 MiB VRAM)", 10, 0
 msg_vis_img_fail:       db "[ERR] Failed to load/parse PPM P6 image (rc=", 0
@@ -101,9 +106,10 @@ section .bss
 alignb 64
 g_vis_mmproj_path:      resq 1
 g_vis_dump_emb_path:    resq 1
-g_vis_resident:         resd 1
 g_vis_max_pixels:       resd 1
 g_vis_max_patches:      resd 1
+g_vis_mem_ptrs:         resq VIS_MAX_IMAGES
+g_vis_mem_lens:         resq VIS_MAX_IMAGES
 g_vis_n_images:         resd 1
 g_vis_inited:           resd 1
 g_vis_active:           resd 1
@@ -664,6 +670,13 @@ vis_emit_gemm_f16:
 q38_vision_init:
     cmp     dword [rel g_vis_n_images], 0
     jne     .vi_do
+    cmp     qword [rel g_vis_mmproj_path], 0
+    jne     .vi_do
+    cmp     dword [rel g_serve_mode], 0
+    je      .vi_noop
+    cmp     qword [rel g_vfp6_dir], 0
+    jne     .vi_do
+.vi_noop:
     xor     eax, eax
     ret
 .vi_do:
@@ -751,10 +764,51 @@ q38_vision_init:
     xor     edx, edx
     call    vis_load_auto
     test    eax, eax
-    jz      .vi_load_ok
+    jz      .vi_chk_complete
+    ; In --serve auto-detect mode (no explicit --image or --mmproj), allow text-only Diamond dirs cleanly
+    cmp     dword [rel g_vis_n_images], 0
+    jne     .vi_load_err
+    cmp     qword [rel g_vis_mmproj_path], 0
+    jne     .vi_load_err
+    cmp     dword [rel g_serve_mode], 0
+    je      .vi_load_err
+    xor     eax, eax
+    jmp     .vi_ret
+.vi_load_err:
     mov     esi, eax
     lea     rdi, [rel msg_vis_load_fail]
     call    vis_print_err_rc
+    mov     rax, -1
+    jmp     .vi_ret
+.vi_chk_complete:
+    ; FIX1 (alesha-pro/llm.asm#151 40eb00d): Enforce VW_TENSORS_LOADED >= 333 && VW_BLOCKS_MASK == 0x07ffffff
+    mov     eax, [rbx + VW_TENSORS_LOADED]
+    cmp     eax, 333
+    jb      .vi_incomp
+    mov     ecx, [rbx + VW_BLOCKS_MASK]
+    cmp     ecx, 0x07ffffff
+    je      .vi_load_ok
+.vi_incomp:
+    ; Allow text-only Diamond dirs under --serve when neither --image nor --mmproj was given
+    cmp     dword [rel g_vis_n_images], 0
+    jne     .vi_incomp_err
+    cmp     qword [rel g_vis_mmproj_path], 0
+    jne     .vi_incomp_err
+    cmp     dword [rel g_serve_mode], 0
+    je      .vi_incomp_err
+    xor     eax, eax
+    jmp     .vi_ret
+.vi_incomp_err:
+    lea     rdi, [rel msg_vis_incomplete]
+    call    sys_write_str
+    mov     edi, [rbx + VW_TENSORS_LOADED]
+    call    sys_print_u64
+    lea     rdi, [rel msg_vis_incomp2]
+    call    sys_write_str
+    mov     edi, [rbx + VW_BLOCKS_MASK]
+    call    sys_print_hex64
+    lea     rdi, [rel msg_vis_rparen_nl]
+    call    sys_write_str
     mov     rax, -1
     jmp     .vi_ret
 .vi_load_ok:
@@ -877,6 +931,17 @@ q38_vision_prepare_images:
     add     rbx, rax
 
     ; mmap PPM file read-only
+    ; Support in-memory PPM buffers (HTTP data: URI / crop_zoom) OR file paths (--image / local PPM)
+    lea     rax, [rel g_vis_mem_ptrs]
+    mov     rcx, [rax + r12*8]
+    test    rcx, rcx
+    jz      .vpi_mmap_file
+    mov     [rbx + VI_FILE_PTR], rcx
+    lea     rax, [rel g_vis_mem_lens]
+    mov     rdx, [rax + r12*8]
+    mov     [rbx + VI_FILE_LEN], rdx
+    jmp     .vpi_mm_ok
+.vpi_mmap_file:
     lea     rax, [rel g_vis_img_paths]
     mov     rdi, [rax + r12*8]
     lea     rsi, [rbx + VI_FILE_PTR]
@@ -985,11 +1050,23 @@ q38_vision_prepare_images:
     mov     [r9 + VGT_H], eax
     mov     [r9 + VGT_W], ecx
 
-    ; Hash raw RGB24 bytes with FIPS 180-4 SHA-256 (mm_hash)
+    ; FIX2 (alesha-pro/llm.asm#151 40eb00d): Hash (w_in, h_in) into VI_SHA256:
+    ;   VI_SHA256 = SHA256(SHA256(RGB24) || le32(w_in) || le32(h_in))
+    ; Prevents identical-byte different-geometry (e.g. 250x260 vs 260x250) cache collisions!
+    sub     rsp, 48
     mov     rdi, [rbx + VI_RGB_PTR]
     mov     rsi, [rbx + VI_RGB_LEN]
+    mov     rdx, rsp
+    call    vis_sha256
+    mov     eax, [rbx + VI_W_IN]
+    mov     [rsp + 32], eax
+    mov     eax, [rbx + VI_H_IN]
+    mov     [rsp + 36], eax
+    mov     rdi, rsp
+    mov     esi, 40
     lea     rdx, [rbx + VI_SHA256]
     call    vis_sha256
+    add     rsp, 48
 
     inc     r12d
     jmp     .vpi_lp
@@ -1003,6 +1080,88 @@ q38_vision_prepare_images:
     pop     r12
     pop     rbp
     pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; q38_vision_clear_request() - Reset per-request image slots (for --serve turns)
+; ----------------------------------------------------------------------------
+q38_vision_clear_request:
+    push    rbx
+    push    r12
+    push    r13
+    mov     r13d, [rel g_vis_n_images]
+    xor     r12d, r12d
+.vcr_lp:
+    cmp     r12d, r13d
+    jae     .vcr_dn
+    mov     rax, r12
+    shl     rax, 7
+    lea     rbx, [rel g_vis_imgs]
+    add     rbx, rax
+    lea     rcx, [rel g_vis_mem_ptrs]
+    cmp     qword [rcx + r12*8], 0
+    jne     .vcr_nomun
+    mov     rdi, [rbx + VI_FILE_PTR]
+    test    rdi, rdi
+    jz      .vcr_nomun
+    mov     rsi, [rbx + VI_FILE_LEN]
+    mov     eax, SYS_munmap
+    syscall
+.vcr_nomun:
+    mov     qword [rbx + VI_FILE_PTR], 0
+    mov     qword [rbx + VI_FILE_LEN], 0
+    lea     rcx, [rel g_vis_mem_ptrs]
+    mov     qword [rcx + r12*8], 0
+    lea     rcx, [rel g_vis_mem_lens]
+    mov     qword [rcx + r12*8], 0
+    lea     rcx, [rel g_vis_img_paths]
+    mov     qword [rcx + r12*8], 0
+    inc     r12d
+    jmp     .vcr_lp
+.vcr_dn:
+    mov     dword [rel g_vis_n_images], 0
+    mov     dword [rel g_vis_active], 0
+    mov     dword [rel g_vis_rope_delta], 0
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; u64 q38_vision_get_hash_salt() -> rax = 64-bit cryptographic salt over all
+;   prepared images' FIX2 SHA-256 digests (0 when g_vis_n_images == 0).
+; ----------------------------------------------------------------------------
+q38_vision_get_hash_salt:
+    mov     ecx, [rel g_vis_n_images]
+    test    ecx, ecx
+    jz      .vhs_zero
+    mov     rax, 0xcbf29ce484222325
+    mov     r8,  0x00000100000001b3
+    xor     edx, edx
+.vhs_img:
+    cmp     edx, ecx
+    jae     .vhs_fin
+    mov     r9, rdx
+    shl     r9, 7
+    lea     r10, [rel g_vis_imgs + VI_SHA256]
+    add     r10, r9
+    xor     r11d, r11d
+.vhs_q:
+    xor     rax, [r10 + r11*8]
+    imul    rax, r8
+    inc     r11d
+    cmp     r11d, 4
+    jb      .vhs_q
+    inc     edx
+    jmp     .vhs_img
+.vhs_fin:
+    test    rax, rax
+    jnz     .vhs_ret
+    mov     eax, 1
+.vhs_ret:
+    ret
+.vhs_zero:
+    xor     eax, eax
     ret
 
 ; ----------------------------------------------------------------------------
@@ -1964,7 +2123,7 @@ q38_vision_encode_all:
     jz      .vea_ok
     call    sys_openat_wr
     test    rax, rax
-    js      .vea_fail
+    js      .vea_dmp_open_err
     mov     r15, rax                                    ; fd
     xor     r12d, r12d
 .vea_dmp_lp:
@@ -1986,6 +2145,10 @@ q38_vision_encode_all:
 .vea_dmp_err:
     mov     rdi, r15
     call    sys_close
+.vea_dmp_open_err:
+    ; FIX5 (alesha-pro/llm.asm#151 40eb00d): explicit [ERR] on unwritable --dump-vision-emb
+    lea     rdi, [rel msg_vis_dump_fail]
+    call    sys_write_str
     jmp     .vea_fail
 .vea_dmp_close:
     mov     rdi, r15
@@ -2039,6 +2202,7 @@ vis_set_rope_fp64_enabled:
     mfence
     mov     eax, [r9 + QSLOT_CBUF_OFF + 0x198]
     lfence
+    mov     dword [rel g_dec_inv_all], 1
 .vsrf_ret:
     ret
 

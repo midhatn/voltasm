@@ -19,6 +19,7 @@ section .text
 global tok_encode_bpe
 global tok_build_chat_prompt
 global tok_write_stdout
+global tok_decode_to_buf
 %ifndef BARE_METAL
 global g_tok_pretok
 extern pretok_next
@@ -399,6 +400,49 @@ tok_write_stdout:
     mov     rdx, r8                     ; len
     jmp     sys_write_all               ; tail call!
 .ret:
+    ret
+
+; ----------------------------------------------------------------------------
+; uint32 tok_decode_to_buf(uint32 token_id [edi], uint8 *dst [rsi], uint32 dst_cap [edx])
+;   Copies raw UTF-8 token bytes into dst (clamped to dst_cap).
+;   Returns eax = bytes copied (0 if token_id >= vocab_size or empty).
+;   ABI-compatible with http_openai.inc HCFG_ON_DETOKENIZE (ignores rcx user_data).
+; ----------------------------------------------------------------------------
+tok_decode_to_buf:
+    mov     eax, edi                    ; zero-extend u32 token_id
+    lea     r9, [rel g_ctx]
+    cmp     rax, [r9 + CTX_VOCAB_SIZE]
+    jae     .tdb_zero
+    test    rsi, rsi
+    jz      .tdb_zero
+    test    edx, edx
+    jz      .tdb_zero
+    mov     r10, [r9 + CTX_TOK_OFFS_PTR]
+    test    r10, r10
+    jz      .tdb_zero
+    mov     r8d, [r10 + rax*4]          ; start offset
+    mov     ecx, [r10 + rax*4 + 4]      ; end offset
+    sub     ecx, r8d                    ; byte length
+    jbe     .tdb_zero
+    cmp     ecx, edx
+    jbe     .tdb_len_ok
+    mov     ecx, edx
+.tdb_len_ok:
+    mov     eax, ecx                    ; return value = copied bytes
+    mov     r10, [r9 + CTX_TOK_BYTES_PTR]
+    add     r10, r8
+    xor     r8d, r8d
+.tdb_cp:
+    cmp     r8d, ecx
+    jae     .tdb_done
+    movzx   r9d, byte [r10 + r8]
+    mov     [rsi + r8], r9b
+    inc     r8d
+    jmp     .tdb_cp
+.tdb_done:
+    ret
+.tdb_zero:
+    xor     eax, eax
     ret
 
 %ifndef BARE_METAL

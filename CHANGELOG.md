@@ -4,6 +4,44 @@ All notable milestones in `voltasm` are documented here. Every release builds as
 zero-libc, zero-CUDA static ELF64 executable (`nasm` + `ld` only) and passes strict
 128-bit SM70 instruction round-trip and static CFG hazard verification.
 
+## v0.6.0 — Pure-NASM OpenAI HTTP/SSE Server, `121 GiB` Hybrid Unified Radix Cache, `B=16` Continuous Batching, `HGCA-Exact` & Vision Hardening
+
+Expands `./voltasm` to **`220` SM70 kernels** (`30` modules, `162,416` instruction slots, `2,598,656 B`
+kernel `.rodata`, `2,821,216 B` stripped static ELF) with a complete zero-libc OpenAI serving stack,
+layer-wise overlapped Dual-GPU `NVC3B5` DDR4 prefix caching, `BN=16/32` continuous batching, 72-thread
+AVX2 `HGCA-Exact` host-RAM attention, asymmetric `TP=2` silicon probing, and all 7 upstream Vision
+hardening fixes.
+
+### Added
+- **Pure-NASM OpenAI HTTP/1.1 + SSE Server (`--serve [host:port]`, `engine/qwen38/http_openai.inc` [`15.87 KiB < 16 KiB` `.text`], `engine/qwen38/serve_runtime.inc`):**
+  - Exposes `/v1/chat/completions`, `/v1/completions`, `/v1/models`, and `/health` for both native `V100-FP6-Diamond` and GGUF (`UD-Q5_K_M` + `--mmproj` + `--dflash2`) models with zero libc / zero third-party HTTP dependencies.
+  - Supports streaming SSE `delta.reasoning_content` (prefilled `<think>` with zero leak into `delta.content`), Hermes/Cursor/Cline `delta.tool_calls` (up to `16 KiB` tool payloads + multi-turn assistant `tool_calls` and `role: "tool"` history), multimodal `image_url` (`data:` base64 URIs, local `P6` PPM paths, and agentic `crop_zoom` ROI cropping), `usage.prompt_tokens_details.cached_tokens`, CORS preflight, optional `--api-key` Bearer auth (`401`), Slowloris `408` timeouts, `SHUT_WR` half-close, and clean `SIGTERM`/`SIGINT` exit (`rc=0`).
+- **`121 GiB`-Capable `256K` Hybrid Unified Radix Cache (`--prefix-cache [MiB]`, `engine/qwen38/prefix_cache_x86.inc`, `engine/qwen38/pr4_scale_runtime.inc`):**
+  - NUMA Node-0 (`SYS_mbind`) DDR4 cache (`MAP_HUGETLB` with graceful fallback, non-temporal `vmovntdq` stores, AVX2 `0.309 us` 4K verify, 3-way `namespace_salt`, signed `i32 rope_delta`, `<|im_end|>` and `PFX_SLF_PROMPT_END` exempt from `Δ=2048` eviction spacing, and 4-path `PFX_SLF_DMA_INFLIGHT` eviction guard).
+  - **Layer-Wise Overlapped Dual-GPU `NVC3B5` Async DMA:** Streams GDN + KV cache snapshots across both GPUs concurrently (`26.7–27.2 ms` restore, `16.4–19.5 ms` save), cutting live multi-turn TTFT from `276.6 -> 174.2 ms` (`89.8%` hit, `473/527` cached tokens on Diamond) and `189.4 -> 129.6 ms` (`91.4%` hit, `234/256` on `UD-Q5_K_M.gguf`).
+- **`BN=16/32` `TETRIS` Kernels, `B=2..16` Continuous Batching, Sarathi & `ReplaySSM` (`engine/kernels/kernels_q26_bn16_bn32_sm70.asm` [`4` kernels], `engine/qwen38/parallel_batch_runtime.inc`, `--batch-max N`, `--bench-batch`):**
+  - Adds `k_gemv_bn16_vfp6_rd32_sm70`, `k_gemv_bn32_vfp6_rd32_sm70`, `k_gemv_bn16_i8g64_rd32_sm70`, and `k_gemv_bn32_i8g64_rd32_sm70` (`1,984` SM70 slots, `0` errors / `0` new warnings / `0` new register-bank notes).
+  - Scales live Dual-V100 throughput from `68.58 tok/s` (`B=1`) -> `127.27` (`B=2`) -> `227.99` (`B=4`) -> `370.32` (`B=8`) -> **`543.19 tok/s` (`B=16`, `7.92×`, `16/16` bit-exact)**; Sarathi chunked prefill (`C=16`) + decode piggybacking (`B=8`) reaches **`543.11 tok/s`** (`8/8` bit-exact), uneven `TETRIS` verify (`K={4,3,2,1}`) passes `4/4` bit-exact, and `ReplaySSM` rollback completes in **`0.49 ms`** (`1/1` bit-exact).
+- **72-Thread AVX2 `HGCA-Exact` Host-RAM Attention (`--hgca`, `--hgca-threads N`, `--bench-hgca`, `engine/qwen38/hgca_avx2.inc`):**
+  - Zero-libc `SYS_clone` + `futex` thread pool performing exact FP32 online-softmax attention + log-sum-exp shard merge over `Q8_0_64` host-RAM KV cache (`< 1e-4` vs FP64 exact reference even with `1000.0` RoPE outlier scales; `30.81 GB/s` / `9.26 ms` at `L=16,384` on 36 physical cores).
+- **Asymmetric `TP=2` Silicon-Lottery Auto Probe (`--tp-asym auto|off`):**
+  - Measures sustained batched `COPY4` HBM2 bandwidth across GPU 0 and GPU 1 (`16 × 32 MiB` D2D after warmup) and enforces an `r >= 1.030` guard, staying symmetric (`8704/8704`) on matched V100 pairs (`ratio = 1.00`).
+- **Engine Hardening & Dynamic Vocab Resolution:**
+  - Applies `g_dec_inv_all = 1` constant-cache invalidation on QMD rebake (`llm.asm 1948c13a`) and resolves special token IDs (`CTX_EOS_1`, `<|im_start|>`, `<|im_end|>`, `<think>`, `</think>`, `<tool_call>`, `</tool_call>`) dynamically from the active tokenizer vocabulary.
+- **Executable PR #4 Unit Test Suite (`tests/test_pr4_runtime.py`, `6` tests -> `54` total tests):**
+  - Live loopback TCP tests for `http_openai.inc` (`.text < 16 KiB`, auth/401/400/404/405/CORS/SSE thinking/tool_calls/cached_tokens/multimodal), `prefix_cache_x86.inc` COW/salt/`rope_delta`/`PFX_SLF_DMA_INFLIGHT` 4-path guard, Vision geometry hash & smart-resize bounds, `hgca_avx2.inc` FP64 parity, `parallel_batch_runtime.inc` scheduling, and CLI flag bounds.
+
+### Fixed (Backport of 7 Vision Hardening Fixes from `alesha-pro/llm.asm#151`, `40eb00d`)
+- **`FIX1`:** Enforce `VW_TENSORS_LOADED >= 333 && VW_BLOCKS_MASK == 0x07ffffff` in `q38_vision_init` so wrong/non-vision GGUF files fail cleanly (`rc=1`) with an explicit error.
+- **`FIX2`:** Mix `(w_in, h_in)` into `VI_SHA256` (`SHA256(SHA256(RGB24) || le32(w_in) || le32(h_in))`), eliminating false DDR4 cache collisions between same-byte different-geometry images (`250x260` vs `260x250`).
+- **`FIX3`:** Clamp `beta >= 1.0` and cap the larger dimension in `vis_smart_resize` `.sr_shrink` so extreme aspect ratios (`3200x16`) remain strictly `<= max_pixels`.
+- **`FIX4`:** Saturate `u64 -> u32` (`0xffffffff`) on `--vision-max-pixels` and `--vision-max-patches`.
+- **`FIX5`:** Print explicit `[ERR]` diagnostics on multimodal prompt overflow and unwritable `--dump-vision-emb` paths.
+- **`FIX6`:** Remove dead `--vision-resident` CLI flag and `g_vis_resident` state.
+- **`FIX7`:** Fix `PROFILE_QMD` `get_prof_ts` fallback to `mark 1` when visually spliced (`-n 0`), eliminating timestamp underflow.
+
+---
+
 ## v0.5.0 — Native `V100-FP6-Diamond`, Fused HMMA Speed Rocket, 4-Pillar Pure-SASS Vision & `./voltasm` CLI
 
 Derived from source commit `f538b60`, expanding the Volta engine from `181` to **`216` SM70 kernels**
