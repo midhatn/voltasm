@@ -71,14 +71,15 @@
 ; Exported symbols to main.asm & serve_runtime.inc
 global g_serve_mode
 global g_pfx_budget_mib, g_pfx_active
+global g_pc_evict_only, g_pc_min_tokens, g_host_reserve_mib, g_embed_host_mode
 global g_pfx_last_restore_ns, g_pfx_last_save_ns
 global g_pfx_last_cached_toks, g_pfx_last_slot_id, g_pfx_ctx
 global g_batch_max, g_bench_batch
 global g_hgca_enabled, g_hgca_threads, g_bench_hgca
 global g_tp_asym_mode, g_tp_asym_ffn0, g_tp_asym_ffn1, g_tp_asym_ratio_milli
 global g_dec_inv_all
-global q38_pr4_init, q38_pr4_shutdown
-global q38_pfx_lookup_and_restore, q38_pfx_save_checkpoint, q38_pfx_save_checkpoint_async
+global q38_pr4_init, q38_pr4_shutdown, q38_check_host_ram_and_auto_embed
+global q38_pfx_lookup_and_restore, q38_pfx_peek_longest, q38_pfx_save_checkpoint, q38_pfx_save_checkpoint_async
 global q38_pfx_async_fence, q38_async_kv_poll_hook, q38_pfx_print_stats
 global q38_batch_reset_slot, q38_batch_clone_slot_gpu, q38_batch_forward_ragged
 global q38_run_bench_batch, q38_run_bench_hgca, q38_tp_asym_probe
@@ -108,6 +109,16 @@ m_pfx_init5:    db ", NVC3B5_overlapped=1, flags=", 0
 m_pfx_end:      db ")", 10, 0
 m_pfx_err:      db "[ERR] Prefix cache initialization failed!", 10, 0
 m_pfx_ce_tout:  db "[ERR] Prefix cache NVC3B5 DMA timeout!", 10, 0
+m_mem_mi_err:   db "[ERR] Host RAM admission: failed to read /proc/meminfo", 10, 0
+m_mem_pfx_deny: db "[ERR] Host RAM admission denied for --prefix-cache (requested=", 0
+m_mem_eh_deny:  db "[ERR] Host RAM admission denied for --embed-host (requested=", 0
+m_mem_av:       db " MiB, avail=", 0
+m_mem_res:      db " MiB, reserve=", 0
+m_mem_end:      db " MiB)", 10, 0
+m_auto_eh_on1:  db "[AUTO] Enabled --embed-host (est_vram=", 0
+m_auto_eh_on2:  db " MiB > limit=", 0
+m_auto_eh_on3:  db " MiB, embd=", 0
+m_auto_eh_sk1:  db "[AUTO] Skipped --embed-host: insufficient host RAM (need=", 0
 
 m_asym_h1:      db "[TP-Asym] Dual-V100 NVC3B5 HBM2 probe: GPU0=", 0
 m_asym_h2:      db " GB/s, GPU1=", 0
@@ -161,6 +172,10 @@ alignb 64
 g_serve_mode:           resd 1
 g_pfx_budget_mib:       resd 1
 g_pfx_active:           resd 1
+g_pc_evict_only:        resd 1              ; 1 = skip normal release snapshots, dump only on diverging eviction
+g_pc_min_tokens:        resd 1              ; minimum held token count for evict-only dump (default 1024)
+g_host_reserve_mib:     resd 1              ; host RAM safety reserve in MiB (default 1536)
+g_embed_host_mode:      resd 1              ; 0 = auto, 1 = explicit --embed-host, -1 = explicit --no-embed-host
 g_pfx_last_cached_toks: resd 1
 g_pfx_last_slot_id:     resd 1
 g_pfx_last_restore_ns:  resq 1
@@ -237,6 +252,274 @@ g_hgca_part_buf:        resq 1              ; 72 * 16384 B = 1.125 MiB mmap'd on
 g_hgca_cpu_mask:        resq 16             ; 128 B cpu_set_t for sched_getaffinity
 
 section .text
+
+; ============================================================================
+; 0a. Host-RAM Startup Admission & VRAM-Overflow Auto --embed-host Gate
+; ============================================================================
+; i32 q38_check_host_ram_and_auto_embed() -> eax = 0 ok, -1 explicit denial
+q38_check_host_ram_and_auto_embed:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    ; Stack (104 B -> 6 pushes + ret + 104 = 160B, 16B aligned!):
+    ;   [0..63] = AutoEmbedParams, [64] = embd_bytes, [72] = avail_mib, [80] = est_vram_mib, [88] = limit_mib
+    sub     rsp, 104
+
+    mov     qword [rsp + 64], 0
+    mov     qword [rsp + 72], 0
+    mov     eax, [rel g_embed_host_mode]
+    test    eax, eax
+    js      .cae_ok                         ; explicit --no-embed-host
+
+    ; Exact dry-run weight + embedding size from loaded checkpoint (zero VRAM alloc)
+    cmp     qword [rel g_vfp6_dir], 0
+    je      .cae_est_gguf
+    mov     edi, 2
+    lea     rsi, [rsp + 64]
+    call    st_vfp6_estimate_vram_tp2
+    jmp     .cae_got_w
+.cae_est_gguf:
+    lea     rdi, [rsp + 64]
+    call    q38_gguf_estimate_vram_tp2
+.cae_got_w:
+    mov     r12, rax                        ; weights_bytes (or -1)
+
+    ; Compute embd_req_mib = ceil(embd_bytes / 1 MiB) + 64 MiB sysmem headroom (or default 1384 MiB)
+    mov     rax, [rsp + 64]
+    test    rax, rax
+    jz      .cae_def_embd
+    add     rax, 0xFFFFF
+    shr     rax, 20
+    add     rax, 64
+    mov     r13, rax
+    jmp     .cae_read_mi
+.cae_def_embd:
+    mov     r13d, SS_DEF_EMBD_HOST_MIB
+
+.cae_read_mi:
+    xor     edi, edi
+    lea     rsi, [rsp + 72]
+    call    meminfo_read_avail_mib
+    mov     ebx, eax                        ; 0 ok, -1 err
+    mov     ebp, [rel g_host_reserve_mib]
+
+    ; Explicit --embed-host: fail closed if /proc/meminfo unreadable or insufficient host RAM
+    cmp     dword [rel g_embed_host_mode], 0
+    jle     .cae_auto
+    test    ebx, ebx
+    js      .cae_mi_fail
+    mov     rdi, [rsp + 72]
+    mov     rsi, rbp
+    mov     rdx, r13
+    call    mem_admit_host_mib
+    test    eax, eax
+    jnz     .cae_ok
+    lea     rdi, [rel m_mem_eh_deny]
+    call    sys_write_str
+    mov     rdi, r13
+    call    sys_print_u64
+    lea     rdi, [rel m_mem_av]
+    call    sys_write_str
+    mov     rdi, [rsp + 72]
+    call    sys_print_u64
+    lea     rdi, [rel m_mem_res]
+    call    sys_write_str
+    mov     rdi, rbp
+    call    sys_print_u64
+    lea     rdi, [rel m_mem_end]
+    call    sys_write_str
+    jmp     .cae_fail
+.cae_mi_fail:
+    lea     rdi, [rel m_mem_mi_err]
+    call    sys_write_str
+    jmp     .cae_fail
+
+.cae_auto:
+    ; Graceful skip if /proc/meminfo unreadable or weight dry-run unavailable
+    test    ebx, ebx
+    js      .cae_ok
+    test    r12, r12
+    jle     .cae_ok
+
+    ; weights_mib = ceil(weights_bytes / 1 MiB)
+    lea     rax, [r12 + 0xFFFFF]
+    shr     rax, 20
+    mov     [rsp + AEP_WEIGHTS_MIB], rax
+
+    ; Effective batch_max (accounts for --bench-batch raising to 16)
+    mov     r14d, [rel g_batch_max]
+    cmp     dword [rel g_bench_batch], 0
+    je      .cae_bm_ok
+    cmp     r14d, 16
+    jae     .cae_bm_ok
+    mov     r14d, 16
+.cae_bm_ok:
+    cmp     r14d, 1
+    jae     .cae_bm_ge1
+    mov     r14d, 1
+.cae_bm_ge1:
+
+    ; kv_pool_bytes = KV_TOTAL_BYTES + active Q8/FP4 slab + (batch_eff - 1) * kv_slab
+    mov     rax, KV_TOTAL_BYTES
+    mov     rcx, KV_TOTAL_BYTES
+    cmp     dword [rel g_kv_q8], 0
+    je      .cae_chk_fp4
+    mov     rcx, [rel g_kv_q8_layer_bytes]
+    shl     rcx, 4
+    add     rax, rcx
+    jmp     .cae_kv_bat
+.cae_chk_fp4:
+    cmp     dword [rel g_kv_fp4_nope], 0
+    je      .cae_kv_bat
+    mov     rcx, [rel g_kv_fp4_layer_bytes]
+    shl     rcx, 4
+    add     rax, rcx
+.cae_kv_bat:
+    mov     edx, r14d
+    dec     edx
+    jz      .cae_kv_done
+    imul    rcx, rdx
+    add     rax, rcx
+.cae_kv_done:
+    add     rax, 0xFFFFF
+    shr     rax, 20
+    mov     [rsp + AEP_KV_POOL_MIB], rax
+
+    ; scratch_bytes = fixed runtime slabs + G_WF16_VA + RoPE + NVRM rings/lmem + DF2 + batch ST/QMD
+    mov     rax, (PROG_ARENA_BYTES + QMD_ARENA_BYTES + ACT_TOTAL_BYTES + ST_TOTAL_BYTES + PEER_TOTAL_BYTES + (19 << 20))
+    add     rax, [rel g_rope_invf_off]
+    add     rax, 0x1000
+    mov     ecx, [rel g_decode_raw]
+    or      ecx, [rel g_decode_compact]
+    or      ecx, [rel g_vis_n_images]
+    cmp     qword [rel g_vis_mmproj_path], 0
+    je      .cae_w16_d
+    or      ecx, 1
+.cae_w16_d:
+    cmp     qword [rel g_vfp6_dir], 0
+    je      .cae_w16_c
+    or      ecx, 1
+.cae_w16_c:
+    mov     rdx, (1 << 20)
+    mov     rsi, (176 << 20)
+    test    ecx, ecx
+    cmovnz  rdx, rsi
+    add     rax, rdx
+    cmp     dword [rel df2_enabled], 0
+    je      .cae_sc_bat
+    add     rax, (DF2_AUX_TOTAL_BYTES + 0x40E00000)
+.cae_sc_bat:
+    mov     edx, r14d
+    dec     edx
+    jz      .cae_sc_done
+    imul    rcx, rdx, ST_TOTAL_BYTES
+    add     rax, rcx
+    add     rax, PBT_QMD_ARENA_BYTES
+.cae_sc_done:
+    add     rax, 0xFFFFF
+    shr     rax, 20
+    mov     [rsp + AEP_SCRATCH_MIB], rax
+
+    ; vram_total_mib = min(gpu0_fb, gpu1_fb) >> 20
+    xor     edi, edi
+    call    gpu_get_fb_size
+    mov     r15, rax
+    mov     edi, 1
+    call    gpu_get_fb_size
+    cmp     rax, r15
+    cmovb   r15, rax
+    shr     r15, 20
+    mov     [rsp + AEP_VRAM_TOTAL_MIB], r15
+    mov     qword [rsp + AEP_VRAM_MARGIN_MIB], SS_DEF_VRAM_MARGIN_MIB
+    mov     rax, [rsp + 72]
+    mov     [rsp + AEP_HOST_AVAIL_MIB], rax
+
+    ; Protect any explicit --prefix-cache budget inside effective host reserve
+    mov     eax, [rel g_pfx_budget_mib]
+    mov     rdx, rbp
+    test    eax, eax
+    jz      .cae_res_ok
+    add     rdx, rax
+    add     rdx, 16
+.cae_res_ok:
+    mov     [rsp + AEP_HOST_RESERVE_MIB], rdx
+    mov     [rsp + AEP_EMBD_HOST_MIB], r13d
+    mov     dword [rsp + AEP_EXPLICIT_MODE], 0
+
+    mov     rax, [rsp + AEP_WEIGHTS_MIB]
+    add     rax, [rsp + AEP_KV_POOL_MIB]
+    add     rax, [rsp + AEP_SCRATCH_MIB]
+    mov     [rsp + 80], rax
+    mov     rax, r15
+    sub     rax, SS_DEF_VRAM_MARGIN_MIB
+    mov     [rsp + 88], rax
+
+    mov     rdi, rsp
+    call    mem_should_auto_embed_host
+    cmp     eax, AUTO_EMBD_ON_AUTO
+    je      .cae_enable
+    cmp     eax, AUTO_EMBD_SKIP_LOW_RAM
+    je      .cae_skip_log
+    jmp     .cae_ok
+
+.cae_enable:
+    mov     dword [rel g_embed_host], 1
+    lea     rdi, [rel m_auto_eh_on1]
+    call    sys_write_str
+    mov     rdi, [rsp + 80]
+    call    sys_print_u64
+    lea     rdi, [rel m_auto_eh_on2]
+    call    sys_write_str
+    mov     rdi, [rsp + 88]
+    call    sys_print_u64
+    lea     rdi, [rel m_auto_eh_on3]
+    call    sys_write_str
+    mov     rdi, r13
+    call    sys_print_u64
+    lea     rdi, [rel m_mem_av]
+    call    sys_write_str
+    mov     rdi, [rsp + 72]
+    call    sys_print_u64
+    lea     rdi, [rel m_mem_res]
+    call    sys_write_str
+    mov     rdi, [rsp + AEP_HOST_RESERVE_MIB]
+    call    sys_print_u64
+    lea     rdi, [rel m_mem_end]
+    call    sys_write_str
+    jmp     .cae_ok
+
+.cae_skip_log:
+    lea     rdi, [rel m_auto_eh_sk1]
+    call    sys_write_str
+    mov     rdi, r13
+    call    sys_print_u64
+    lea     rdi, [rel m_mem_av]
+    call    sys_write_str
+    mov     rdi, [rsp + 72]
+    call    sys_print_u64
+    lea     rdi, [rel m_mem_res]
+    call    sys_write_str
+    mov     rdi, [rsp + AEP_HOST_RESERVE_MIB]
+    call    sys_print_u64
+    lea     rdi, [rel m_mem_end]
+    call    sys_write_str
+.cae_ok:
+    xor     eax, eax
+    jmp     .cae_ret
+.cae_fail:
+    mov     eax, -1
+.cae_ret:
+    add     rsp, 104
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
 
 ; ============================================================================
 ; 0. PR #4 Master Init & Shutdown
@@ -816,6 +1099,41 @@ q38_pfx_init_engine:
     push    r12
     sub     rsp, (PFX_CFG_SIZE + 80 + 16)   ; [rsp+0]=PfxConfig(64B), [rsp+64]=PfxStats(80B)
 
+    ; Host-RAM admission for explicit --prefix-cache (+ 16 MiB dual-rank ping-pong staging)
+    xor     edi, edi
+    lea     rsi, [rsp + PFX_CFG_SIZE + 80]
+    call    meminfo_read_avail_mib
+    test    eax, eax
+    jns     .pie_adm_chk
+    lea     rdi, [rel m_mem_mi_err]
+    call    sys_write_str
+    jmp     .pie_fail
+.pie_adm_chk:
+    mov     rdi, [rsp + PFX_CFG_SIZE + 80]  ; avail_mib
+    mov     esi, [rel g_host_reserve_mib]   ; reserve_mib
+    mov     edx, [rel g_pfx_budget_mib]
+    add     rdx, 16                         ; arena + 2x8 MiB staging
+    call    mem_admit_host_mib
+    test    eax, eax
+    jnz     .pie_adm_ok
+    lea     rdi, [rel m_mem_pfx_deny]
+    call    sys_write_str
+    mov     edi, [rel g_pfx_budget_mib]
+    add     rdi, 16
+    call    sys_print_u64
+    lea     rdi, [rel m_mem_av]
+    call    sys_write_str
+    mov     rdi, [rsp + PFX_CFG_SIZE + 80]
+    call    sys_print_u64
+    lea     rdi, [rel m_mem_res]
+    call    sys_write_str
+    mov     edi, [rel g_host_reserve_mib]
+    call    sys_print_u64
+    lea     rdi, [rel m_mem_end]
+    call    sys_write_str
+    jmp     .pie_fail
+.pie_adm_ok:
+
     ; Zero PfxConfig
     cld
     mov     rdi, rsp
@@ -1017,6 +1335,40 @@ q38_pfx_init_engine:
     add     rsp, (PFX_CFG_SIZE + 80 + 16)
     pop     r12
     pop     rbp
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; u32 q38_pfx_peek_longest(rdi = toks_ptr, esi = n_toks, rdx = ns_salt)
+;   -> eax = longest cached prefix len <= (n_toks - 1), or 0 on miss.
+;   Strictly read-only (zero GPU DMA, preserves URC namespace salt & LRU stats).
+; ----------------------------------------------------------------------------
+q38_pfx_peek_longest:
+    push    rbx
+    push    r12
+    push    r13
+    cmp     dword [rel g_pfx_active], 0
+    je      .ppkl_zero
+    cmp     esi, 2
+    jb      .ppkl_zero
+    mov     rbx, rdi
+    mov     r12d, esi
+    mov     r13, [rel g_pfx_ctx + PFX_CTX_NS_SALT]
+    mov     rdi, rdx
+    call    q38_loop_mix_ns_salt
+    xor     rax, [rel g_kv_v_center_hash]
+    mov     [rel g_pfx_ctx + PFX_CTX_NS_SALT], rax
+    lea     rdi, [rel g_pfx_ctx]
+    mov     rsi, rbx
+    lea     edx, [r12d - 1]
+    call    pfx_peek_longest_len
+    mov     [rel g_pfx_ctx + PFX_CTX_NS_SALT], r13
+    jmp     .ppkl_ret
+.ppkl_zero:
+    xor     eax, eax
+.ppkl_ret:
+    pop     r13
+    pop     r12
     pop     rbx
     ret
 

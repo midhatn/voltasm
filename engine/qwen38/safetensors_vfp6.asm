@@ -158,6 +158,7 @@ extern g_embed_host
 ; Public API
 global st_vfp6_load_dir
 global st_vfp6_upload_tp2
+global st_vfp6_estimate_vram_tp2
 global st_vfp6_close
 global st_vfp6_find_tensor
 global st_vfp6_tensor_count
@@ -3617,6 +3618,121 @@ _st_upload_one_slot:
 ; ============================================================================
 ; PUBLIC: int64 st_vfp6_upload_tp2(uint32 n_ranks [edi])
 ;   n_ranks = 1 (single-GPU test/TP=1) or 2 (Dual V100 TP=2).
+; ============================================================================
+; i64 st_vfp6_estimate_vram_tp2(u32 n_ranks [edi], u64 *out_embd_bytes [rsi])
+;   Dry-run pre-sum of per-GPU HBM2 slab bytes INCLUDING token_embd (no GPU alloc).
+;   Writes token_embd byte size to *out_embd_bytes if non-NULL.
+;   Returns total per-GPU slab bytes (>=0) or -1 on error.
+; ============================================================================
+st_vfp6_estimate_vram_tp2:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    mov     r12d, edi                   ; n_ranks (1 or 2)
+    mov     rbx, rsi                    ; out_embd_bytes
+    test    rbx, rbx
+    jz      .ev_chk_nr
+    mov     qword [rbx], 0
+.ev_chk_nr:
+    cmp     r12d, 1
+    jb      .ev_err
+    cmp     r12d, 2
+    ja      .ev_err
+
+    mov     qword [rel st_sim_cur], 0
+    mov     qword [rel st_sim_off], 0
+    mov     qword [rel st_slab_cnt], 0
+
+    xor     r13d, r13d
+.ev_lay:
+    cmp     r13d, 65
+    jae     .ev_fin
+    xor     r14d, r14d
+    mov     r15d, 16
+    cmp     r13d, 64
+    jne     .ev_sl
+    mov     r15d, 4
+.ev_sl:
+    cmp     r14d, r15d
+    jae     .ev_lnxt
+    cmp     r13d, 64
+    jae     .ev_no_ab
+    mov     eax, r13d
+    and     eax, 3
+    cmp     eax, 3
+    je      .ev_no_ab
+    cmp     r14d, SL_GDN_ALPHA
+    jne     .ev_no_ab
+    mov     rdi, 491520
+    cmp     r12d, 1
+    jne     .ev_ab_ok
+    mov     rdi, 983040
+.ev_ab_ok:
+    call    _st_presum_ensure_room
+    test    rax, rax
+    js      .ev_err
+.ev_no_ab:
+    mov     edi, r13d
+    mov     esi, r14d
+    mov     edx, r12d
+    call    _st_slot_info
+    test    rax, rax
+    jz      .ev_snxt
+    cmp     r13d, 64
+    jne     .ev_add
+    cmp     r14d, GL_EMBD
+    jne     .ev_add
+    test    rbx, rbx
+    jz      .ev_add
+    mov     [rbx], rax
+.ev_add:
+    mov     rdi, rax
+    call    _st_presum_add
+    test    rax, rax
+    js      .ev_err
+.ev_snxt:
+    inc     r14d
+    jmp     .ev_sl
+.ev_lnxt:
+    inc     r13d
+    jmp     .ev_lay
+
+.ev_fin:
+    xor     rax, rax
+    mov     rcx, [rel st_sim_cur]
+    xor     edx, edx
+    lea     r8, [rel st_slab_sz]
+.ev_sum:
+    cmp     rdx, rcx
+    jae     .ev_tail
+    add     rax, [r8 + rdx*8]
+    inc     rdx
+    jmp     .ev_sum
+.ev_tail:
+    mov     rdx, [rel st_sim_off]
+    test    rdx, rdx
+    jz      .ev_ret
+    add     rdx, 65535
+    and     rdx, -65536
+    add     rax, rdx
+    jmp     .ev_ret
+.ev_err:
+    mov     rax, -1
+.ev_ret:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ============================================================================
 ;   Pre-sizes exact HBM2 slabs, allocates per-GPU VRAM, interleaves & uploads
 ;   all parsed V100-FP6 / INT8-g64 / FP16 / FP32 / perm_to_vocab tensors.
 ;   Returns 0 on success, -1 on error.

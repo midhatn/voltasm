@@ -32,6 +32,34 @@
 %ifndef PFX_SLF_PROMPT_END
 %define PFX_SLF_PROMPT_END  (1 << 3)
 %endif
+%ifndef PFX_SLF_COALESCE
+%define PFX_SLF_COALESCE    (1 << 6)
+%endif
+%ifndef PC_WHY_RELEASE
+%define PC_WHY_RELEASE      0
+%define PC_WHY_EVICT        1
+%define PC_WHY_COALESCE     2
+%endif
+%ifndef COAL_MIN_SHARED
+%define COAL_MIN_SHARED     1024
+%define COAL_TIMEOUT_NS     30000000000
+%define COAL_HELD           1
+%define COAL_WAKE_DIRECT    0
+%define CTRY_CONN_IDX       0
+%define CTRY_CONN_GEN       4
+%define CTRY_REQ_ID         8
+%define CTRY_TOK_LEN        12
+%define CTRY_TOKS_PTR       16
+%define CTRY_NS_SALT        24
+%define CTRY_HAVE_CACHED    32
+%define CTRY_IS_MULTIMODAL  36
+%define CTRY_NOW_NS         40
+%define CTRY_PAYLOAD_PTR    48
+%define CTRY_OUT_TARGET_L   56
+%define CTRY_SIZE           64
+%define CCTX_HOLD_COUNT     40
+%define CCTX_SIZE           15040
+%endif
 %ifndef SCFG_TEMPERATURE
 %define SCFG_TEMPERATURE        0
 %define SCFG_TOP_P              4
@@ -45,9 +73,16 @@
 extern tok_decode_to_buf
 extern gg_im_end, gg_tok_think_open, gg_tok_think_close, gg_tok_tool_open, gg_tok_tool_close
 extern g_serve_mode, g_pfx_budget_mib, g_pfx_active, g_gpu_poisoned
+extern g_pc_evict_only, g_pc_min_tokens
 extern g_pfx_last_restore_ns, g_pfx_last_save_ns, g_pfx_last_cached_toks, g_pfx_last_slot_id
-extern q38_pfx_lookup_and_restore, q38_pfx_save_checkpoint, q38_pfx_save_checkpoint_async
+extern q38_pfx_lookup_and_restore, q38_pfx_peek_longest, q38_pfx_save_checkpoint, q38_pfx_save_checkpoint_async
 extern q38_pfx_async_fence, q38_async_kv_poll_hook, q38_pr4_shutdown
+%ifndef SERVING_SAFETY_INC
+extern pc_evict_policy_should_dump, http_format_ctx_over_budget_resp
+extern coal_common_prefix_len, coal_init, coal_begin_prefill, coal_advance_prefill
+extern coal_push_ready, coal_pop_ready, coal_try_hold, coal_next_ckpt
+extern coal_on_ckpt_saved, coal_poll_holds, coal_end_prefill
+%endif
 extern g_pfx_last_df2_restored, g_df2_ring_synced, g_df2_last_prob_n_comm
 extern g_sampling_active, g_sampler_cfg, g_req_rng, g_presence_bitset
 extern pr7_rng_seed, pr7_presence_reset, pr7_presence_mark
@@ -92,6 +127,10 @@ m_srv_req7:     db " ms, save=", 0
 m_srv_req8:     db " ms, vis=", 0
 m_srv_req9:     db " ms)", 10, 0
 m_srv_bye:      db "[Server] Received shutdown signal -> clean exit (rc=0)", 10, 0
+m_srv_pceo1:    db "[PrefixCache] Policy: evict_only=1, min_tokens=", 0
+m_srv_pceo2:    db " (skipping release dumps; coalescing checkpoints active)", 10, 0
+s_srv_p_msgs:   db "messages", 0
+s_srv_p_prompt: db "prompt", 0
 s_srv_k_msgs:   db "messages", 0
 s_srv_k_cnt:    db "content", 0
 s_srv_k_txt:    db "text", 0
@@ -152,6 +191,34 @@ srv_tok_tmp:        resb 64
 srv_cur_prompt_toks: resd 1
 srv_cur_cached_toks: resd 1
 srv_cur_compl_toks:  resd 1
+
+; Resident idle GPU slot tracker (used only when --pc-evict-only is enabled!)
+alignb 64
+srv_live_valid:      resd 1
+srv_live_len:        resd 1
+srv_live_parent:     resd 1
+srv_live_df2_synced: resd 1
+srv_live_rope_delta: resd 1
+srv_live_loop_t:     resd 1
+srv_live_is_mm:      resd 1
+srv_live_pad0:       resd 1
+srv_live_ns_salt:    resq 1
+alignb 16
+srv_live_toks:       resd 262144
+
+; In-flight prefill coalescing state & typed HTTP 400 response buffer
+alignb 64
+g_coal_ctx:          resb CCTX_SIZE
+alignb 16
+srv_coal_tmp_req:    resb HREQ_SIZE
+alignb 16
+srv_coal_try:        resb CTRY_SIZE
+srv_coal_last_poll:  resd 1
+srv_coal_active:     resd 1
+srv_coal_leader_lt:  resd 1
+alignb 16
+srv_coal_tmp_toks:   resd 262144
+srv_err400_buf:      resb 1536
 
 section .text
 
@@ -1782,6 +1849,382 @@ srv_conn_is_active:
     pop     rbx
     ret
 
+; Callback adapter for coal_poll_holds: (edi=conn_idx, esi=conn_gen, rdx=user_data) -> eax (1/0)
+srv_coal_conn_active_cb:
+    jmp     srv_conn_is_active
+
+; Send typed HTTP 400 Bad Request context_over_budget JSON directly on an active connection.
+; srv_send_ctx_over_budget_400(edi=conn_idx, esi=conn_gen, rdx=prompt_toks,
+;                              rcx=max_ctx_toks, r8d=active_slots, r9d=endpoint)
+srv_send_ctx_over_budget_400:
+    push    rbx
+    push    r12
+    push    r13
+    ; 3 pushes + ret = 32B (16B aligned!)
+    mov     ebx, edi
+    mov     r12d, esi
+    lea     rax, [rel s_srv_p_msgs]
+    lea     r10, [rel s_srv_p_prompt]
+    cmp     r9d, HTTP_EP_COMPLETIONS
+    cmove   rax, r10
+    mov     r9, rax
+    lea     rdi, [rel srv_err400_buf]
+    mov     esi, 1536
+    call    http_format_ctx_over_budget_resp
+    test    rax, rax
+    jle     .scob_ret
+    mov     r13, rax
+    lea     rdi, [rel g_http_srv]
+    mov     esi, ebx
+    call    _http_conn_ptr
+    cmp     dword [rax + HC_FD], 0
+    jl      .scob_ret
+    cmp     [rax + HC_GEN], r12d
+    jne     .scob_ret
+    mov     r12, rax
+    inc     qword [rel g_http_srv + HSRV_TOTAL_BAD_REQS]
+    xor     eax, eax
+    mov     [r12 + HC_KEEP_ALIVE], eax
+    mov     [r12 + HC_TX_LEN], rax
+    mov     [r12 + HC_TX_SENT], rax
+    mov     dword [r12 + HC_STATE], HCONN_WRITE_RESP
+    mov     rdi, r12
+    lea     rsi, [rel srv_err400_buf]
+    mov     rdx, r13
+    call    _http_tx_append
+    lea     rdi, [rel g_http_srv]
+    mov     rsi, r12
+    mov     edx, ebx
+    call    _http_conn_flush_tx
+.scob_ret:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; Read-only multimodal detector (zero mmap, zero g_vis_* mutation):
+; srv_body_has_image_url(rdi=raw_body, rsi=body_len) -> eax (1 if multimodal, 0 text-only)
+srv_body_has_image_url:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    ; 4 pushes + ret = 40B; sub rsp, 72 -> 112B (16B aligned!)
+    ; [0]=msg_cur, [8]=msgs_end, [16]=part_cur, [24]=cnt_end, [32]=tmp_vs, [40]=tmp_ve, [48]=part_after, [56]=img_s
+    sub     rsp, 72
+    test    rdi, rdi
+    jz      .sbh_no
+    test    rsi, rsi
+    jz      .sbh_no
+    lea     rbp, [rdi + rsi]
+    mov     rsi, rbp
+    call    _jp_skip_ws
+    mov     rdi, rax
+    mov     rsi, rbp
+    lea     rdx, [rel s_srv_k_msgs]
+    lea     rcx, [rsp + 0]
+    lea     r8,  [rsp + 8]
+    call    srv_jp_find_key_cstr
+    test    rax, rax
+    jz      .sbh_no
+    mov     rax, [rsp + 0]
+    test    rax, rax
+    jz      .sbh_no
+    cmp     byte [rax], '['
+    jne     .sbh_no
+    inc     rax
+    mov     [rsp + 0], rax
+.sbh_msg:
+    mov     rdi, [rsp + 0]
+    mov     rsi, [rsp + 8]
+    call    _jp_skip_ws
+    mov     [rsp + 0], rax
+    cmp     rax, [rsp + 8]
+    jae     .sbh_no
+    cmp     byte [rax], ']'
+    je      .sbh_no
+    cmp     byte [rax], '{'
+    jne     .sbh_mskip
+    mov     rdi, rax
+    mov     rsi, [rsp + 8]
+    lea     rdx, [rel s_srv_k_cnt]
+    lea     rcx, [rsp + 16]
+    lea     r8,  [rsp + 24]
+    call    srv_jp_find_key_cstr
+    test    rax, rax
+    jz      .sbh_no
+    mov     [rsp + 0], rax
+    mov     rax, [rsp + 16]
+    test    rax, rax
+    jz      .sbh_mnx
+    cmp     byte [rax], '['
+    jne     .sbh_mnx
+    inc     rax
+    mov     [rsp + 16], rax
+.sbh_part:
+    mov     rdi, [rsp + 16]
+    mov     rsi, [rsp + 24]
+    call    _jp_skip_ws
+    mov     [rsp + 16], rax
+    cmp     rax, [rsp + 24]
+    jae     .sbh_mnx
+    cmp     byte [rax], ']'
+    je      .sbh_mnx
+    cmp     byte [rax], '{'
+    jne     .sbh_pskip
+    mov     rdi, rax
+    mov     rsi, [rsp + 24]
+    lea     rdx, [rel s_srv_k_txt]
+    lea     rcx, [rsp + 32]
+    xor     r8d, r8d
+    call    srv_jp_find_key_cstr
+    test    rax, rax
+    jz      .sbh_mnx
+    mov     [rsp + 48], rax
+    mov     rax, [rsp + 32]
+    test    rax, rax
+    jz      .sbh_chk_img
+    cmp     byte [rax], '"'
+    je      .sbh_padv
+.sbh_chk_img:
+    mov     rdi, [rsp + 16]
+    mov     rsi, [rsp + 24]
+    lea     rdx, [rel s_srv_k_img]
+    lea     rcx, [rsp + 56]
+    xor     r8d, r8d
+    call    srv_jp_find_key_cstr
+    test    rax, rax
+    jz      .sbh_padv
+    cmp     qword [rsp + 56], 0
+    jne     .sbh_yes
+    jmp     .sbh_padv
+.sbh_pskip:
+    mov     rdi, [rsp + 16]
+    mov     rsi, [rsp + 24]
+    xor     edx, edx
+    call    _jp_skip_val
+    test    rax, rax
+    jz      .sbh_mnx
+    mov     [rsp + 48], rax
+.sbh_padv:
+    mov     rdi, [rsp + 48]
+    mov     rsi, [rsp + 24]
+    call    _jp_step_comma
+    test    rax, rax
+    jz      .sbh_mnx
+    mov     [rsp + 16], rax
+    jmp     .sbh_part
+.sbh_mskip:
+    mov     rdi, [rsp + 0]
+    mov     rsi, [rsp + 8]
+    xor     edx, edx
+    call    _jp_skip_val
+    test    rax, rax
+    jz      .sbh_no
+    mov     [rsp + 0], rax
+.sbh_mnx:
+    mov     rdi, [rsp + 0]
+    mov     rsi, [rsp + 8]
+    call    _jp_step_comma
+    test    rax, rax
+    jz      .sbh_no
+    mov     [rsp + 0], rax
+    jmp     .sbh_msg
+.sbh_yes:
+    mov     eax, 1
+    jmp     .sbh_ret
+.sbh_no:
+    xor     eax, eax
+.sbh_ret:
+    add     rsp, 72
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; Non-blocking inter-chunk epoll_wait(0) + in-flight prefill coalescing queue drain.
+; srv_coal_poll_and_drain(edi = cur_leader_pos)
+srv_coal_poll_and_drain:
+    push    rbx
+    push    rbp
+    push    r12
+    ; 3 pushes + ret = 32B; sub rsp, 32 -> 64B (16B aligned!)
+    ; [0]=lt_vs, [8]=lt_ve, [16]=lt_val, [24]=b_salt
+    sub     rsp, 32
+    mov     ebx, edi
+
+    lea     rdi, [rel g_http_srv]
+    xor     esi, esi
+    call    http_server_poll_once
+
+    lea     rdi, [rel g_coal_ctx]
+    mov     esi, ebx
+    call    coal_advance_prefill
+
+    cmp     dword [rel g_coal_ctx + CCTX_HOLD_COUNT], 0
+    je      .scp_chk_ring
+    call    sys_clock_ns
+    lea     rdi, [rel g_coal_ctx]
+    mov     rsi, rax
+    lea     rdx, [rel srv_coal_conn_active_cb]
+    xor     ecx, ecx
+    call    coal_poll_holds
+
+.scp_chk_ring:
+    mov     eax, [rel g_http_srv + HSRV_REQ_HEAD]
+    cmp     eax, [rel g_http_srv + HSRV_REQ_TAIL]
+    je      .scp_ret
+
+.scp_pop:
+    lea     rdi, [rel g_http_srv]
+    lea     rsi, [rel srv_coal_tmp_req]
+    call    http_server_pop_request
+    cmp     eax, 1
+    jne     .scp_ret
+
+    mov     edi, [rel srv_coal_tmp_req + HREQ_CONN_IDX]
+    mov     esi, [rel srv_coal_tmp_req + HREQ_CONN_GEN]
+    call    srv_conn_is_active
+    test    eax, eax
+    jz      .scp_pop
+
+    ; Skip multimodal requests cleanly without holding (FIFO into ready_q)
+    mov     rdi, [rel srv_coal_tmp_req + HREQ_RAW_BODY_PTR]
+    mov     rsi, [rel srv_coal_tmp_req + HREQ_RAW_BODY_LEN]
+    call    srv_body_has_image_url
+    test    eax, eax
+    jnz     .scp_push_mm
+
+    ; Match loop_t override when --loop-adapter is active
+    mov     qword [rsp + 24], 0
+    cmp     dword [rel g_loop_active], 0
+    je      .scp_tok
+    xor     ebp, ebp                        ; b_loop_t = 0
+    mov     rdi, [rel srv_coal_tmp_req + HREQ_RAW_BODY_PTR]
+    mov     ecx, [rel srv_coal_tmp_req + HREQ_RAW_BODY_LEN]
+    test    rdi, rdi
+    jz      .scp_lt_cmp
+    test    ecx, ecx
+    jz      .scp_lt_cmp
+    lea     rsi, [rdi + rcx]
+    lea     rdx, [rel m_srv_k_loopt]
+    lea     rcx, [rsp + 0]
+    lea     r8,  [rsp + 8]
+    call    srv_jp_find_key_cstr
+    test    rax, rax
+    jz      .scp_lt_cmp
+    mov     rdi, [rsp + 0]
+    test    rdi, rdi
+    jz      .scp_lt_cmp
+    mov     rsi, [rsp + 8]
+    lea     rdx, [rsp + 16]
+    call    _jp_parse_i64
+    test    eax, eax
+    jz      .scp_lt_cmp
+    mov     rax, [rsp + 16]
+    cmp     rax, 1
+    jl      .scp_lt_cmp
+    cmp     rax, 4
+    jg      .scp_lt_cmp
+    mov     ebp, eax
+.scp_lt_cmp:
+    cmp     ebp, [rel srv_coal_leader_lt]
+    je      .scp_tok
+    mov     qword [rsp + 24], 1             ; mismatch salt -> bypass cleanly
+    jmp     .scp_push_direct
+
+.scp_tok:
+    mov     rdi, [rel srv_coal_tmp_req + HREQ_PROMPT_PTR]
+    lea     rsi, [rel srv_coal_tmp_toks]
+    mov     edx, 262144
+    mov     ecx, 1                          ; raw = 1
+    xor     r8d, r8d
+    mov     r9d, 1
+    call    gg_encode_prompt
+    test    rax, rax
+    jz      .scp_push_direct
+    js      .scp_ovf_256k
+    mov     r12d, eax                       ; b_len
+    cmp     eax, [rel g_max_seq]
+    jbe     .scp_try
+    ; Reject over-budget arriving prompt immediately with typed HTTP 400 JSON!
+    mov     edi, [rel srv_coal_tmp_req + HREQ_CONN_IDX]
+    mov     esi, [rel srv_coal_tmp_req + HREQ_CONN_GEN]
+    mov     rdx, r12
+    mov     ecx, [rel g_max_seq]
+    mov     r8d, 1
+    mov     r9d, [rel srv_coal_tmp_req + HREQ_ENDPOINT]
+    call    srv_send_ctx_over_budget_400
+    jmp     .scp_pop
+
+.scp_ovf_256k:
+    mov     ecx, [rel g_max_seq]
+    cmp     ecx, 262144
+    jbe     .scp_ovf_send
+    mov     ecx, 262144
+.scp_ovf_send:
+    mov     edi, [rel srv_coal_tmp_req + HREQ_CONN_IDX]
+    mov     esi, [rel srv_coal_tmp_req + HREQ_CONN_GEN]
+    mov     edx, 262145
+    mov     r8d, 1
+    mov     r9d, [rel srv_coal_tmp_req + HREQ_ENDPOINT]
+    call    srv_send_ctx_over_budget_400
+    jmp     .scp_pop
+
+.scp_try:
+    lea     rdi, [rel srv_coal_tmp_toks]
+    mov     esi, r12d
+    xor     edx, edx
+    call    q38_pfx_peek_longest
+    mov     ebp, eax                        ; have_cached
+
+    call    sys_clock_ns
+    lea     rsi, [rel srv_coal_try]
+    mov     ecx, [rel srv_coal_tmp_req + HREQ_CONN_IDX]
+    mov     [rsi + CTRY_CONN_IDX], ecx
+    mov     ecx, [rel srv_coal_tmp_req + HREQ_CONN_GEN]
+    mov     [rsi + CTRY_CONN_GEN], ecx
+    mov     ecx, [rel srv_coal_tmp_req + HREQ_REQ_ID_NUM]
+    mov     [rsi + CTRY_REQ_ID], ecx
+    mov     [rsi + CTRY_TOK_LEN], r12d
+    lea     rdx, [rel srv_coal_tmp_toks]
+    mov     [rsi + CTRY_TOKS_PTR], rdx
+    mov     rdx, [rsp + 24]
+    mov     [rsi + CTRY_NS_SALT], rdx
+    mov     [rsi + CTRY_HAVE_CACHED], ebp
+    mov     dword [rsi + CTRY_IS_MULTIMODAL], 0
+    mov     [rsi + CTRY_NOW_NS], rax
+    lea     rdx, [rel srv_coal_tmp_req]
+    mov     [rsi + CTRY_PAYLOAD_PTR], rdx
+    lea     rdi, [rel g_coal_ctx]
+    call    coal_try_hold
+    cmp     eax, COAL_HELD
+    je      .scp_pop
+    jmp     .scp_push_direct
+
+.scp_push_mm:
+    lea     rsi, [rel srv_coal_try]
+    mov     dword [rsi + CTRY_IS_MULTIMODAL], 1
+    lea     rdi, [rel g_coal_ctx]
+    call    coal_try_hold                   ; updates stat_bypassed cleanly
+.scp_push_direct:
+    lea     rdi, [rel g_coal_ctx]
+    mov     esi, [rel srv_coal_tmp_req + HREQ_CONN_IDX]
+    mov     edx, [rel srv_coal_tmp_req + HREQ_CONN_GEN]
+    mov     ecx, [rel srv_coal_tmp_req + HREQ_REQ_ID_NUM]
+    mov     r8d, COAL_WAKE_DIRECT
+    lea     r9,  [rel srv_coal_tmp_req]
+    call    coal_push_ready
+    jmp     .scp_pop
+
+.scp_ret:
+    add     rsp, 32
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
 ; ============================================================================
 ; 5. Handle One OpenAI Request (Multimodal + Prefix Cache + DFlash2 + Streaming!)
 ; ============================================================================
@@ -1792,18 +2235,22 @@ serve_handle_one_request:
     push    r13
     push    r14
     push    r15
-    ; Stack (120 B -> 16B aligned!):
+    ; Stack (136 B -> 6 pushes + ret + 136 = 192B, 16B aligned!):
     ;   [0]=conn_idx, [4]=conn_gen, [8]=n_prompt, [12]=restored_len, [16]=max_gen,
     ;   [20]=n_gen, [24]=ns_salt, [32]=t_req_start, [40]=ttft_ns, [48]=sem_ckpt_pos,
     ;   [52]=parent_slot, [56]=finish_flags, [60]=use_df2, [64]=vis_ns,
-    ;   [104]=need_df2_flush, [108]=need_pe_save, [112]=req_wants_sampling
-    sub     rsp, 120
+    ;   [104]=need_df2_flush, [108]=need_pe_save, [112]=req_wants_sampling,
+    ;   [116]=live_commit_ok, [120]=final_pos, [124]=err400_max_ctx, [128]=err400_prompt_toks
+    sub     rsp, 136
 
     mov     eax, [rel g_http_req + HREQ_CONN_IDX]
     mov     [rsp + 0], eax
     mov     eax, [rel g_http_req + HREQ_CONN_GEN]
     mov     [rsp + 4], eax
     mov     dword [rsp + 104], 0            ; need_df2_flush = 0 (must init before early .sho_err503!)
+    mov     dword [rsp + 116], 0            ; live_commit_ok = 0
+    mov     dword [rsp + 120], 0            ; final_pos = 0
+    mov     dword [rel srv_coal_active], 0
     cmp     dword [rel g_gpu_poisoned], 0
     jne     .sho_err503
     mov     dword [rel srv_tc_in_tool], 0
@@ -1921,13 +2368,18 @@ serve_handle_one_request:
     mov     [rsp + 24], rax                 ; cryptographic vision SHA-256 namespace salt!
 
     ; Encode prompt replacing <image> tags with <|vision_start|><|image_pad|>*N_m<|vision_end|>
+    ; Pass full prompt_buf capacity (262144) so over-budget prompts get exact prompt_tokens for HTTP 400 JSON!
     mov     rdi, [rel g_http_req + HREQ_PROMPT_PTR]
     lea     rsi, [rel prompt_buf]
-    mov     edx, [rel g_max_seq]
+    mov     edx, 262144
     mov     ecx, 1                          ; raw = 1 (http_openai.inc already applied chat template!)
     call    encode_multimodal_prompt
     test    rax, rax
-    jle     .sho_err503
+    jz      .sho_err503
+    js      .sho_ctx_ovf_256k
+    mov     ecx, [rel g_max_seq]
+    cmp     rax, rcx
+    ja      .sho_ctx_ovf_exact
     mov     r12, rax                        ; n_prompt
     mov     [rsp + 8], r12d
     lea     rdi, [rel prompt_buf]
@@ -1941,15 +2393,32 @@ serve_handle_one_request:
     mov     qword [rsp + 24], 0             ; text-only namespace salt = 0
     mov     rdi, [rel g_http_req + HREQ_PROMPT_PTR]
     lea     rsi, [rel prompt_buf]
-    mov     edx, [rel g_max_seq]
+    mov     edx, 262144
     mov     ecx, 1                          ; raw = 1
     xor     r8d, r8d
     mov     r9d, 1
     call    gg_encode_prompt
     test    rax, rax
-    jle     .sho_err503
+    jz      .sho_err503
+    js      .sho_ctx_ovf_256k
+    mov     ecx, [rel g_max_seq]
+    cmp     rax, rcx
+    ja      .sho_ctx_ovf_exact
     mov     r12, rax
     mov     [rsp + 8], r12d
+    jmp     .sho_pfx_lookup
+
+.sho_ctx_ovf_256k:
+    mov     ecx, [rel g_max_seq]
+    cmp     ecx, 262144
+    jbe     .sho_ctx_ovf_cap
+    mov     ecx, 262144
+.sho_ctx_ovf_cap:
+    mov     rax, 262145
+.sho_ctx_ovf_exact:
+    mov     [rsp + 128], rax
+    mov     [rsp + 124], ecx
+    jmp     .sho_err400_ctx
 
     ; --- Step B: Hybrid DDR4 URC Prefix Cache Lookup + Overlapped NVC3B5 Restore ---
 .sho_pfx_lookup:
@@ -1958,6 +2427,81 @@ serve_handle_one_request:
     cmp     dword [rel g_pfx_active], 0
     je      .sho_cold_reset
 
+    ; --pc-evict-only mode: reuse resident GPU slot on in-place extension (0 ms DMA!),
+    ; or dump resident slot strictly when evicted by a diverging request with held >= pc_min_tokens!
+    cmp     dword [rel g_pc_evict_only], 0
+    je      .sho_pfx_urc_lookup
+    cmp     dword [rel srv_live_valid], 0
+    je      .sho_pfx_urc_lookup
+    xor     r8d, r8d                        ; common_prefix = 0 if salt/loop/vision differs
+    mov     rax, [rsp + 24]
+    cmp     rax, [rel srv_live_ns_salt]
+    jne     .sho_eo_chk_dump
+    mov     eax, [rel g_loop_req_t_override]
+    cmp     eax, [rel srv_live_loop_t]
+    jne     .sho_eo_chk_dump
+    cmp     dword [rel g_vis_n_images], 0
+    jne     .sho_eo_chk_dump
+    cmp     dword [rel srv_live_is_mm], 0
+    jne     .sho_eo_chk_dump
+    lea     rdi, [rel srv_live_toks]
+    mov     esi, [rel srv_live_len]
+    lea     rdx, [rel prompt_buf]
+    mov     ecx, r12d
+    call    coal_common_prefix_len
+    mov     r8d, eax
+    mov     edx, [rel srv_live_len]
+    cmp     r8d, edx
+    jne     .sho_eo_chk_rewind
+    cmp     edx, r12d
+    jae     .sho_eo_chk_rewind
+    ; Direct in-place GPU continuation: 0 ms restore + 0 ms save!
+    mov     [rsp + 12], edx
+    mov     [rel g_pfx_last_cached_toks], edx
+    mov     eax, [rel srv_live_parent]
+    mov     [rsp + 52], eax
+    mov     eax, [rel srv_live_df2_synced]
+    mov     [rel g_pfx_last_df2_restored], eax
+    mov     dword [rel srv_live_valid], 0
+    jmp     .sho_find_sem_ckpt
+.sho_eo_chk_rewind:
+    ; Identical or shorter prompt cannot rewind GPU without reset -> counts as eviction
+    cmp     r12d, edx
+    ja      .sho_eo_chk_dump
+    cmp     r8d, r12d
+    jb      .sho_eo_chk_dump
+    lea     r8d, [r12d - 1]
+.sho_eo_chk_dump:
+    mov     edi, [rel g_pc_evict_only]
+    mov     esi, PC_WHY_EVICT
+    mov     edx, [rel srv_live_len]
+    mov     ecx, [rel g_pc_min_tokens]
+    call    pc_evict_policy_should_dump
+    test    eax, eax
+    jz      .sho_eo_clr
+    ; Temporarily restore evicted slot's df2_synced / rope_delta / loop_t metadata for exact URC snapshot
+    mov     r13d, [rel g_df2_ring_synced]
+    mov     r14d, [rel g_vis_rope_delta]
+    mov     r15d, [rel g_loop_req_t_override]
+    mov     eax, [rel srv_live_df2_synced]
+    mov     [rel g_df2_ring_synced], eax
+    mov     eax, [rel srv_live_rope_delta]
+    mov     [rel g_vis_rope_delta], eax
+    mov     eax, [rel srv_live_loop_t]
+    mov     [rel g_loop_req_t_override], eax
+    lea     rdi, [rel srv_live_toks]
+    mov     esi, [rel srv_live_len]
+    mov     rdx, [rel srv_live_ns_salt]
+    mov     ecx, [rel srv_live_parent]
+    mov     r8d, PFX_SLF_PROMPT_END
+    call    q38_pfx_save_checkpoint
+    mov     [rel g_df2_ring_synced], r13d
+    mov     [rel g_vis_rope_delta], r14d
+    mov     [rel g_loop_req_t_override], r15d
+.sho_eo_clr:
+    mov     dword [rel srv_live_valid], 0
+
+.sho_pfx_urc_lookup:
     lea     rdi, [rel prompt_buf]
     mov     esi, r12d
     mov     rdx, [rsp + 24]                 ; ns_salt
@@ -1988,6 +2532,14 @@ serve_handle_one_request:
     mov     dword [rsp + 48], 0             ; sem_ckpt_pos = 0 (none)
     cmp     dword [rel g_pfx_active], 0
     je      .sho_prefill_go
+    mov     edi, [rel g_pc_evict_only]
+    mov     esi, PC_WHY_RELEASE
+    mov     edx, r12d
+    mov     ecx, [rel g_pc_min_tokens]
+    xor     r8d, r8d
+    call    pc_evict_policy_should_dump
+    test    eax, eax
+    jz      .sho_prefill_go
     mov     edx, [rel srv_tok_im_end]
     mov     ecx, r12d
     dec     ecx                             ; start at n_prompt - 1
@@ -2034,7 +2586,64 @@ serve_handle_one_request:
 
     mov     ebx, [rsp + 12]                 ; pos = restored_len
     xor     r14d, r14d                      ; last next_tok
+
+    ; Register active in-flight text prefill for burst coalescing (zero overhead when prefix-cache off!)
+    cmp     dword [rel g_pfx_active], 0
+    je      .sho_pp_lp
+    cmp     dword [rel g_vis_n_images], 0
+    jne     .sho_pp_lp
+    cmp     ebx, r12d
+    jge     .sho_pp_lp
+    lea     rdi, [rel g_coal_ctx]
+    lea     rsi, [rel prompt_buf]
+    mov     edx, r12d
+    mov     ecx, ebx
+    xor     r8d, r8d
+    call    coal_begin_prefill
+    mov     dword [rel srv_coal_active], 1
+    mov     eax, [rel g_loop_req_t_override]
+    mov     [rel srv_coal_leader_lt], eax
+    mov     [rel srv_coal_last_poll], ebx
+    ; Single non-blocking epoll_wait(0) before chunk 1 captures simultaneous t=0 burst arrivals!
+    mov     edi, ebx
+    call    srv_coal_poll_and_drain
+
 .sho_pp_lp:
+    cmp     dword [rel srv_coal_active], 0
+    je      .sho_pp_no_poll
+    mov     eax, ebx
+    sub     eax, [rel srv_coal_last_poll]
+    cmp     eax, 512
+    jb      .sho_pp_chk_at_ckpt
+    mov     [rel srv_coal_last_poll], ebx
+    mov     edi, ebx
+    call    srv_coal_poll_and_drain
+.sho_pp_chk_at_ckpt:
+    lea     rdi, [rel g_coal_ctx]
+    mov     esi, ebx
+    call    coal_next_ckpt
+    test    eax, eax
+    jz      .sho_pp_no_poll
+    cmp     eax, ebx
+    jne     .sho_pp_no_poll
+    ; Leader is already sitting right on a newly requested divergence checkpoint l == ebx
+    cmp     ebx, [rsp + 72]
+    je      .sho_pp_pre_wake
+    lea     rdi, [rel prompt_buf]
+    mov     esi, ebx
+    mov     rdx, [rsp + 24]
+    mov     ecx, [rsp + 52]
+    mov     r8d, PFX_SLF_COALESCE
+    call    q38_pfx_save_checkpoint
+    test    eax, eax
+    js      .sho_pp_pre_wake
+    mov     [rsp + 52], eax
+    mov     [rsp + 72], ebx
+.sho_pp_pre_wake:
+    lea     rdi, [rel g_coal_ctx]
+    mov     esi, ebx
+    call    coal_on_ckpt_saved
+.sho_pp_no_poll:
     mov     eax, r12d
     sub     eax, ebx
     jle     .sho_pp_done
@@ -2044,6 +2653,22 @@ serve_handle_one_request:
 .sho_pp_c1:
     ; Stop cleanly at semantic <|im_end|> checkpoint boundary if ahead!
     mov     ecx, [rsp + 48]
+    cmp     ecx, ebx
+    jle     .sho_pp_c1b
+    sub     ecx, ebx
+    cmp     eax, ecx
+    jbe     .sho_pp_c1b
+    mov     eax, ecx
+.sho_pp_c1b:
+    ; Also stop cleanly at next in-flight coalescing divergence checkpoint if ahead!
+    cmp     dword [rel srv_coal_active], 0
+    je      .sho_pp_c2
+    mov     r13d, eax
+    lea     rdi, [rel g_coal_ctx]
+    mov     esi, ebx
+    call    coal_next_ckpt
+    mov     ecx, eax
+    mov     eax, r13d
     cmp     ecx, ebx
     jle     .sho_pp_c2
     sub     ecx, ebx
@@ -2109,6 +2734,22 @@ serve_handle_one_request:
 .sho_pp_no_df2:
     add     ebx, eax
 
+    ; Check in-flight coalescing divergence checkpoint AND semantic <|im_end|> boundary (deduplicated!)
+    xor     r13d, r13d                      ; is_coal_ckpt = 0
+    cmp     dword [rel srv_coal_active], 0
+    je      .sho_chk_sem_only
+    lea     rdi, [rel g_coal_ctx]
+    mov     esi, ebx
+    call    coal_advance_prefill
+    lea     rdi, [rel g_coal_ctx]
+    mov     esi, ebx
+    call    coal_next_ckpt
+    cmp     eax, ebx
+    jne     .sho_chk_sem_only
+    mov     r13d, 1
+.sho_chk_sem_only:
+    test    r13d, r13d
+    jnz     .sho_do_coal_ckpt
     ; Did we just land on the semantic <|im_end|> checkpoint boundary? Save it via Overlapped NVC3B5!
     cmp     ebx, [rsp + 48]
     jne     .sho_pp_lp
@@ -2133,11 +2774,51 @@ serve_handle_one_request:
     mov     [rsp + 52], eax                 ; becomes COW parent for prompt-end checkpoint!
     jmp     .sho_pp_lp
 
+.sho_do_coal_ckpt:
+    mov     r8d, PFX_SLF_COALESCE
+    cmp     ebx, [rsp + 48]
+    jne     .sho_coal_save
+    or      r8d, PFX_SLF_SEMANTIC
+    mov     dword [rsp + 48], 0
+.sho_coal_save:
+    mov     dword [rsp + 72], ebx
+    lea     rdi, [rel prompt_buf]
+    mov     esi, ebx
+    mov     rdx, [rsp + 24]
+    mov     ecx, [rsp + 52]
+    call    q38_pfx_save_checkpoint
+    test    eax, eax
+    js      .sho_coal_wake
+    mov     [rsp + 52], eax                 ; COW parent for subsequent checkpoints!
+.sho_coal_wake:
+    lea     rdi, [rel g_coal_ctx]
+    mov     esi, ebx
+    call    coal_on_ckpt_saved
+    jmp     .sho_pp_lp
+
 .sho_pp_err:
     pop     rax
     jmp     .sho_err503
 
 .sho_pp_done:
+    ; End leader prefill coalescing window (wakes any uncrossed holds immediately into ready_q)
+    cmp     dword [rel srv_coal_active], 0
+    je      .sho_pp_coal_done
+    mov     dword [rel srv_coal_active], 0
+    lea     rdi, [rel g_coal_ctx]
+    call    coal_end_prefill
+.sho_pp_coal_done:
+    mov     dword [rsp + 116], 1            ; live_commit_ok = 1 (GPU holds clean state)
+    cmp     dword [rel g_pc_evict_only], 0
+    je      .sho_pp_live_done
+    cmp     dword [rel g_pfx_active], 0
+    je      .sho_pp_live_done
+    cld
+    lea     rdi, [rel srv_live_toks]
+    lea     rsi, [rel prompt_buf]
+    mov     ecx, r12d
+    rep     movsd
+.sho_pp_live_done:
     ; Measure TTFT right when first generated token r14d is ready!
     call    sys_clock_ns
     sub     rax, [rsp + 32]
@@ -2149,6 +2830,14 @@ serve_handle_one_request:
     mov     dword [rsp + 108], 0
     cmp     dword [rel g_pfx_active], 0
     je      .sho_pe_decided
+    mov     edi, [rel g_pc_evict_only]
+    mov     esi, PC_WHY_RELEASE
+    mov     edx, r12d
+    mov     ecx, [rel g_pc_min_tokens]
+    xor     r8d, r8d
+    call    pc_evict_policy_should_dump
+    test    eax, eax
+    jz      .sho_pe_decided
     mov     eax, r12d
     sub     eax, [rsp + 72]
     cmp     dword [rsp + 72], 0
@@ -2291,6 +2980,13 @@ serve_handle_one_request:
     call    q38_forward_batch
     test    eax, eax
     js      .sho_err503
+    cmp     dword [rel g_pc_evict_only], 0
+    je      .sho_b1_nolive
+    cmp     ebx, 262144
+    jae     .sho_b1_nolive
+    lea     rcx, [rel srv_live_toks]
+    mov     [rcx + rbx*4], r14d
+.sho_b1_nolive:
     mov     r14d, eax
     inc     ebx
     jmp     .sho_b1_lp
@@ -2429,6 +3125,22 @@ serve_handle_one_request:
     lea     rdi, [rel df2_ttoks]
     mov     esi, r15d
     call    q38_sam_record_commit
+    cmp     dword [rel g_pc_evict_only], 0
+    je      .sho_df2_nolive
+    xor     ecx, ecx
+    lea     r8, [rel df2_vids]
+    lea     r9, [rel srv_live_toks]
+.sho_df2_lcp:
+    cmp     ecx, r15d
+    jge     .sho_df2_nolive
+    lea     edx, [ebx + ecx]
+    cmp     edx, 262144
+    jae     .sho_df2_nolive
+    mov     eax, [r8 + rcx*4]
+    mov     [r9 + rdx*4], eax
+    inc     ecx
+    jmp     .sho_df2_lcp
+.sho_df2_nolive:
     add     ebx, r15d
 
     cmp     dword [rsp + 76], 0
@@ -2490,6 +3202,7 @@ serve_handle_one_request:
     call    http_server_poll_once
 
 .sho_log_metrics:
+    mov     [rsp + 120], ebx                ; exact committed GPU token position for --pc-evict-only
 
     ; Log request metrics (cold/warm TTFT + overlapped NVC3B5 restore/save latency!)
     lea     rdi, [rel m_srv_req1]
@@ -2536,7 +3249,24 @@ serve_handle_one_request:
     call    sys_write_str
     jmp     .sho_cleanup
 
+.sho_err400_ctx:
+    ; Typed OpenAI HTTP 400 Bad Request context_over_budget JSON (preserves resident GPU slot!)
+    mov     edi, [rsp + 0]
+    mov     esi, [rsp + 4]
+    mov     rdx, [rsp + 128]
+    mov     ecx, [rsp + 124]
+    mov     r8d, 1
+    mov     r9d, [rel g_http_req + HREQ_ENDPOINT]
+    call    srv_send_ctx_over_budget_400
+    lea     rdi, [rel g_http_srv]
+    xor     esi, esi
+    call    http_server_poll_once
+    mov     dword [rsp + 116], 0
+    jmp     .sho_cleanup
+
 .sho_err503:
+    mov     dword [rsp + 116], 0
+    mov     dword [rel srv_live_valid], 0
     ; Latch sticky HTTP poison state whenever a GPU timeout occurred so all subsequent
     ; inference and /health requests fail-closed with 503 Service Unavailable.
     mov     eax, [rel g_gpu_poisoned]
@@ -2557,6 +3287,13 @@ serve_handle_one_request:
     call    http_server_poll_once
 
 .sho_cleanup:
+    ; Guarantee any in-flight coalescing holds are released on abort/error paths (zero stranded sockets!)
+    cmp     dword [rel srv_coal_active], 0
+    je      .sho_cln_coal_ok
+    mov     dword [rel srv_coal_active], 0
+    lea     rdi, [rel g_coal_ctx]
+    call    coal_end_prefill
+.sho_cln_coal_ok:
     ; Deferred post-[DONE] flush & async KV fence (0.0 ms added to wire TTFT or [DONE] tail!)
     ; Never submit/fence fresh GPU work once poisoned by a GPU wait timeout.
     cmp     dword [rel g_gpu_poisoned], 0
@@ -2566,6 +3303,36 @@ serve_handle_one_request:
     call    q38_df2_flush
 .sho_cln_no_df2:
     call    q38_pfx_async_fence
+    ; Record clean resident GPU slot metadata for --pc-evict-only after deferred flush completes!
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .sho_cln_poisoned
+    cmp     dword [rel g_pc_evict_only], 0
+    je      .sho_cln_poisoned
+    cmp     dword [rel g_pfx_active], 0
+    je      .sho_cln_poisoned
+    cmp     dword [rsp + 116], 0
+    je      .sho_cln_poisoned
+    mov     eax, [rsp + 120]
+    test    eax, eax
+    jz      .sho_cln_poisoned
+    cmp     eax, 262144
+    ja      .sho_cln_poisoned
+    mov     [rel srv_live_len], eax
+    mov     rax, [rsp + 24]
+    mov     [rel srv_live_ns_salt], rax
+    mov     eax, [rsp + 52]
+    mov     [rel srv_live_parent], eax
+    mov     eax, [rsp + 60]
+    mov     [rel srv_live_df2_synced], eax
+    mov     eax, [rel g_vis_rope_delta]
+    mov     [rel srv_live_rope_delta], eax
+    mov     eax, [rel g_loop_req_t_override]
+    mov     [rel srv_live_loop_t], eax
+    xor     eax, eax
+    cmp     dword [rel g_vis_n_images], 0
+    setne   al
+    mov     [rel srv_live_is_mm], eax
+    mov     dword [rel srv_live_valid], 1
 .sho_cln_poisoned:
     mov     eax, [rel g_gpu_poisoned]
     or      [rel g_http_srv + HSRV_POISONED], eax
@@ -2573,7 +3340,7 @@ serve_handle_one_request:
     mov     dword [rel g_df2_ring_synced], 0
     mov     dword [rel g_loop_req_t_override], 0
     call    srv_free_req_imgs
-    add     rsp, 120
+    add     rsp, 136
     pop     r15
     pop     r14
     pop     r13
@@ -2735,6 +3502,24 @@ serve_run_openai_loop:
     lea     rdi, [rel m_srv_listen6]
     call    sys_write_str
 
+    ; Initialize in-flight prefill coalescing state & resident GPU slot tracker
+    mov     dword [rel srv_live_valid], 0
+    mov     dword [rel srv_coal_active], 0
+    lea     rdi, [rel g_coal_ctx]
+    mov     esi, COAL_MIN_SHARED
+    mov     rdx, COAL_TIMEOUT_NS
+    call    coal_init
+    cmp     dword [rel g_pc_evict_only], 0
+    je      .sro_loop
+    cmp     dword [rel g_pfx_active], 0
+    je      .sro_loop
+    lea     rdi, [rel m_srv_pceo1]
+    call    sys_write_str
+    mov     edi, [rel g_pc_min_tokens]
+    call    sys_print_u64
+    lea     rdi, [rel m_srv_pceo2]
+    call    sys_write_str
+
     ; Main serving event loop!
 .sro_loop:
     mov     eax, [rel g_gpu_poisoned]
@@ -2753,6 +3538,21 @@ serve_run_openai_loop:
 .sro_pop_lp:
     cmp     qword [rel http_sig_stop_flag], 0
     jne     .sro_shutdown
+    ; Drain woken/bypassed coalescing ready_q first (FIFO, skip disconnected clients!)
+    lea     rdi, [rel g_coal_ctx]
+    lea     rsi, [rel g_http_req]
+    xor     edx, edx
+    call    coal_pop_ready
+    cmp     eax, 1
+    jne     .sro_pop_http
+    mov     edi, [rel g_http_req + HREQ_CONN_IDX]
+    mov     esi, [rel g_http_req + HREQ_CONN_GEN]
+    call    srv_conn_is_active
+    test    eax, eax
+    jz      .sro_pop_lp
+    call    serve_handle_one_request
+    jmp     .sro_pop_lp
+.sro_pop_http:
     lea     rdi, [rel g_http_srv]
     lea     rsi, [rel g_http_req]
     call    http_server_pop_request
@@ -2762,6 +3562,9 @@ serve_run_openai_loop:
     jmp     .sro_pop_lp
 
 .sro_shutdown:
+    lea     rdi, [rel g_coal_ctx]
+    call    coal_end_prefill
+    mov     dword [rel srv_live_valid], 0
     lea     rdi, [rel m_srv_bye]
     call    sys_write_str
     lea     rdi, [rel g_http_srv]

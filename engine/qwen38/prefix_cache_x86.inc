@@ -82,6 +82,7 @@
 %define PFX_SLF_PROMPT_END      (1 << 3)    ; prompt-end boundary (exempt from Delta=2048 stride)
 %define PFX_SLF_DMA_INFLIGHT    (1 << 4)    ; active async CE DMA export/restore (eviction-protected)
 %define PFX_SLF_HAS_DF2_RING    (1 << 5)    ; slot DDR4 tail contains valid DFlash2 5-layer KV ring snapshot
+%define PFX_SLF_COALESCE        (1 << 6)    ; in-flight prefill coalescing divergence checkpoint
 
 ; --- FNV-1a 64-bit & SplitMix64 Constants ---
 %define PFX_FNV_OFFSET          0xcbf29ce484222325
@@ -1166,7 +1167,7 @@ _pfx_evict_one_lru:
     jnz     .ev_step_prev
 
     mov     eax, [r13 + PFX_SL_HIT_COUNT]
-    test    dword [r13 + PFX_SL_FLAGS], PFX_SLF_SEMANTIC | PFX_SLF_PROMPT_END
+    test    dword [r13 + PFX_SL_FLAGS], PFX_SLF_SEMANTIC | PFX_SLF_PROMPT_END | PFX_SLF_COALESCE
     jz      .ev_sc_ok
     cmp     eax, 0xFFFFFFFE
     jae     .ev_sc_ok
@@ -2636,6 +2637,107 @@ pfx_lookup_longest:
 .pl_miss_noinc:
     mov     rax, PFX_ERR_NOTFOUND
 .pl_ret:
+    add     rsp, 40
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; u32 pfx_peek_longest_len(const PfxCtx *ctx [rdi], const u32 *toks [rsi],
+;                          u32 tok_len [edx]) -> eax (longest cached len <= tok_len, 0 on miss)
+; Strictly read-only: does NOT mutate LRU order, hit/miss stats, or slot hit_count.
+pfx_peek_longest_len:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 40                         ; 6 pushes + ret + 40 = 96B (16B aligned!)
+
+    test    rdi, rdi
+    jz      .ppk_zero
+    mov     rbx, rdi
+    cmp     qword [rbx + PFX_CTX_ARENA], 0
+    jz      .ppk_zero
+    test    rsi, rsi
+    jz      .ppk_zero
+    test    edx, edx
+    jz      .ppk_zero
+    cmp     dword [rbx + PFX_CTX_CACHED_CNT], 0
+    je      .ppk_zero
+    mov     ecx, [rbx + PFX_CTX_LEN_CNT]
+    test    ecx, ecx
+    jz      .ppk_zero
+
+    mov     r8, [rbx + PFX_CTX_LEN_TBL_PTR]
+    mov     [rsp + 16], r8
+
+    xor     eax, eax
+    mov     r9d, ecx
+.ppk_ub:
+    cmp     eax, r9d
+    jae     .ppk_ub_done
+    lea     r10d, [eax + r9d]
+    shr     r10d, 1
+    cmp     [r8 + r10*8 + PFX_LE_LEN], edx
+    ja      .ppk_ub_lo
+    lea     eax, [r10d + 1]
+    jmp     .ppk_ub
+.ppk_ub_lo:
+    mov     r9d, r10d
+    jmp     .ppk_ub
+.ppk_ub_done:
+    test    eax, eax
+    jz      .ppk_zero
+    mov     [rsp + 24], eax
+    mov     dword [rsp + 28], 0
+    mov     dword [rsp + 12], 0
+
+    mov     r12, rsi
+    mov     r14, PFX_FNV_OFFSET
+    xor     r14, [rbx + PFX_CTX_NS_SALT]
+    xor     r15d, r15d
+
+.ppk_cand_lp:
+    mov     ecx, [rsp + 28]
+    cmp     ecx, [rsp + 24]
+    jae     .ppk_done
+    mov     r8, [rsp + 16]
+    mov     ebp, [r8 + rcx*8 + PFX_LE_LEN]
+    mov     r9, PFX_FNV_PRIME
+.ppk_fnv_lp:
+    cmp     r15d, ebp
+    jae     .ppk_probe
+    mov     eax, [r12 + r15*4]
+    xor     r14, rax
+    imul    r14, r9
+    inc     r15d
+    jmp     .ppk_fnv_lp
+.ppk_probe:
+    mov     rdi, r14
+    mov     esi, ebp
+    call    pfx_hash_finalize
+    mov     rdi, rbx
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     ecx, ebp
+    call    _pfx_ht_find
+    cmp     eax, PFX_INVALID_ID
+    je      .ppk_cand_next
+    mov     [rsp + 12], ebp
+.ppk_cand_next:
+    inc     dword [rsp + 28]
+    jmp     .ppk_cand_lp
+.ppk_done:
+    mov     eax, [rsp + 12]
+    jmp     .ppk_ret
+.ppk_zero:
+    xor     eax, eax
+.ppk_ret:
     add     rsp, 40
     pop     r15
     pop     r14
