@@ -178,7 +178,7 @@ python3 -c "from tools.diamond_loop import ace_gepa_runner; print(ace_gepa_runne
 
 ### 4. Creative Writing & Sampled Generation (`T=0.6` / `T=1.0`)
 
-`voltasm` implements native stochastic sampling (`--temp`, `--top-p`, `--top-k`, `--presence-penalty`, `--seed`) with **lossless probabilistic `DFlash2` rejection sampling** (exact target distribution; `--temp 0` uses the deterministic greedy fast path).
+`voltasm` implements native stochastic sampling (`--temp`, `--top-p`, `--top-k`, `--presence-penalty`, `--seed`) with **lossless probabilistic `DFlash2` rejection sampling** (exact target distribution; `--temp 0` uses the deterministic greedy fast path). `--spec auto` (and `--sam`) also run losslessly at `T > 0` (and with `--presence-penalty`) via exact point-mass `M8-SAM` proposals (`q_j(x_j) = 1.0`, `0 B` extra VRAM) — useful on `> 2K` prompts with verbatim recall or edits beyond `DFlash2`'s `W=2048` sliding window (`+23.7%` to `+53.9%` mean decode at `T=0.6` and `+50.7%` at `T=1.0` on `~8.5K–8.9K` prompts; neutral on fresh code/math).
 
 ```bash
 # Multi-sample voting / balanced reasoning (T=0.6, up to ~226.4 tok/s with DFlash2)

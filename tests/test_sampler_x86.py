@@ -598,6 +598,450 @@ class TestPr7SamplerX86(unittest.TestCase):
         args.K = 21
         self.assertEqual(self.lib.pr7_df2_reject_sample(ctypes.byref(args)), -1)
 
+    @staticmethod
+    def _make_point_mass_draft(draft_toks: list[int], k_width: int = 20):
+        """Build exact dflash2_runtime.inc SAM point-mass proposal buffers."""
+        n = len(draft_toks)
+        c_dp = (ctypes.c_float * (n * k_width))()
+        c_di = (ctypes.c_uint32 * (n * k_width))()
+        for j, tok in enumerate(draft_toks):
+            base = j * k_width
+            c_di[base] = tok
+            c_dp[base] = 1.0
+            for slot in range(1, k_width):
+                c_di[base + slot] = 0xFFFFFFFF
+                c_dp[base + slot] = 0.0
+        return c_dp, c_di
+
+    @staticmethod
+    def _max_tvd(observed: list[int], expected_probs: list[float], n_trials: int) -> float:
+        return 0.5 * sum(abs((obs / n_trials) - p) for obs, p in zip(observed, expected_probs))
+
+    def test_sam_point_mass_reject_exact_marginals(self) -> None:
+        """Prove point-mass q_j = delta_{x_j} recovers EXACT target marginal for p(x) in {0, 0.15, 0.5, 0.9, 1}."""
+        K = 20
+        B = 2
+        n_trials = 50000
+        other_ids = [101, 202, 303, 404]
+        other_weights = [0.40, 0.30, 0.20, 0.10]
+        bonus_ids = [801, 802, 803, 804]
+        bonus_probs = [0.45, 0.25, 0.20, 0.10]
+
+        cases = [
+            ("p0_absent", 0.0, 9999, False, 19),
+            ("p0_present", 0.0, 505, True, 0),
+            ("p015_mid", 0.15, 505, True, 3),
+            ("p050_tail", 0.50, 505, True, 19),
+            ("p090_head", 0.90, 505, True, 0),
+            ("p100_exact", 1.00, 505, True, 7),
+        ]
+
+        rng = Pr7RngState()
+        self.lib.pr7_rng_seed(ctypes.byref(rng), 0x5A172026)
+
+        for label, px, draft_x, in_target, x_slot in cases:
+            with self.subTest(case=label, px=px):
+                t_ids = [0xFFFFFFFF] * (B * K)
+                t_probs = [0.0] * (B * K)
+                rem = 1.0 - px
+
+                # Place other_ids avoiding x_slot
+                avail_slots = [s for s in range(K) if s != x_slot]
+                expected_map: dict[int, float] = {}
+                if rem > 0.0:
+                    for slot, tid, w in zip(avail_slots, other_ids, other_weights):
+                        t_ids[slot] = tid
+                        p_val = rem * w
+                        t_probs[slot] = p_val
+                        expected_map[tid] = p_val
+                if in_target:
+                    t_ids[x_slot] = draft_x
+                    t_probs[x_slot] = px
+                    if px > 0.0:
+                        expected_map[draft_x] = px
+                # Add an explicit 0.0-prob decoy token to verify zero leakage
+                decoy_slot = avail_slots[len(other_ids)]
+                t_ids[decoy_slot] = 7777
+                t_probs[decoy_slot] = 0.0
+
+                for i, (bid, bp) in enumerate(zip(bonus_ids, bonus_probs)):
+                    t_ids[K + i] = bid
+                    t_probs[K + i] = bp
+
+                c_dp, c_di = self._make_point_mass_draft([draft_x], K)
+                c_tp = (ctypes.c_float * (B * K))(*t_probs)
+                c_ti = (ctypes.c_uint32 * (B * K))(*t_ids)
+                c_ver = (ctypes.c_uint32 * B)(1, draft_x)
+                c_out = (ctypes.c_uint32 * B)()
+
+                args = Pr7Df2RejectArgs(
+                    verify_ids=c_ver,
+                    draft_probs=c_dp,
+                    draft_ids=c_di,
+                    target_probs=c_tp,
+                    target_ids=c_ti,
+                    rng=ctypes.pointer(rng),
+                    out_committed=c_out,
+                    B=B,
+                    K=K,
+                    greedy_flag=0,
+                )
+
+                universe = list(expected_map.keys())
+                exp_p = [expected_map[tid] for tid in universe]
+                idx_map = {tid: i for i, tid in enumerate(universe)}
+                obs = [0] * len(universe)
+                bonus_obs = [0] * len(bonus_ids)
+                b_map = {tid: i for i, tid in enumerate(bonus_ids)}
+                acc_cnt = 0
+
+                for _ in range(n_trials):
+                    n_comm = self.lib.pr7_df2_reject_sample(ctypes.byref(args))
+                    self.assertIn(n_comm, (1, 2))
+                    tok0 = c_out[0]
+                    self.assertIn(tok0, idx_map, f"{label}: forbidden token {tok0} emitted")
+                    obs[idx_map[tok0]] += 1
+                    if n_comm == 2:
+                        self.assertEqual(tok0, draft_x)
+                        acc_cnt += 1
+                        bonus_obs[b_map[c_out[1]]] += 1
+
+                if px == 0.0:
+                    self.assertEqual(acc_cnt, 0)
+                elif px == 1.0:
+                    self.assertEqual(acc_cnt, n_trials)
+                else:
+                    sigma = math.sqrt(px * (1.0 - px) / n_trials)
+                    self.assertAlmostEqual(acc_cnt / n_trials, px, delta=4.5 * sigma)
+
+                tvd = self._max_tvd(obs, exp_p, n_trials)
+                if len(universe) == 1:
+                    self.assertEqual(tvd, 0.0)
+                else:
+                    chi2 = _chi_squared(obs, exp_p, n_trials)
+                    # alpha=0.001 critical values: df=3 -> 16.266, df=4 -> 18.467
+                    crit = 16.266 if len(universe) == 4 else 18.467
+                    self.assertLess(chi2, crit, f"{label}: chi2={chi2:.3f}, tvd={tvd:.5f}, obs={obs}")
+                    self.assertLess(tvd, 0.008, f"{label}: tvd={tvd:.5f}")
+
+                if acc_cnt >= 5000:
+                    b_chi2 = _chi_squared(bonus_obs, bonus_probs, acc_cnt)
+                    self.assertLess(b_chi2, 16.266, f"{label}: bonus chi2={b_chi2:.3f}, obs={bonus_obs}")
+
+    def test_sam_point_mass_multitoken_chains_b2_to_b8(self) -> None:
+        """Verify exact commit-length & marginal laws for point-mass chains across B=2..8 (50K trials each)."""
+        K = 20
+        n_trials = 50000
+        # Chi-squared critical values at alpha=0.0005 for df = 1..7
+        crit_by_df = {1: 12.116, 2: 15.202, 3: 17.730, 4: 19.997, 5: 22.105, 6: 24.103, 7: 26.018}
+        step_px = [0.85, 0.80, 0.75, 0.90, 0.70, 0.85, 0.65]
+        rng = Pr7RngState()
+        self.lib.pr7_rng_seed(ctypes.byref(rng), 0xC4A14B8)
+
+        for B in range(2, 9):
+            with self.subTest(B=B):
+                k_draft = B - 1
+                draft_toks = [1000 + j * 10 for j in range(k_draft)]
+                t_ids = [0xFFFFFFFF] * (B * K)
+                t_probs = [0.0] * (B * K)
+                alt_a = [1001 + j * 10 for j in range(k_draft)]
+                alt_b = [1002 + j * 10 for j in range(k_draft)]
+
+                for j in range(k_draft):
+                    px = step_px[j]
+                    rem = 1.0 - px
+                    base = j * K
+                    t_ids[base + 0] = alt_a[j]
+                    t_probs[base + 0] = rem * 0.6
+                    t_ids[base + 1] = draft_toks[j]
+                    t_probs[base + 1] = px
+                    t_ids[base + 2] = alt_b[j]
+                    t_probs[base + 2] = rem * 0.4
+                # Bonus row B-1
+                b_base = k_draft * K
+                bonus_ids = [9000, 9001, 9002]
+                bonus_probs = [0.5, 0.3, 0.2]
+                for i, (bid, bp) in enumerate(zip(bonus_ids, bonus_probs)):
+                    t_ids[b_base + i] = bid
+                    t_probs[b_base + i] = bp
+
+                c_dp, c_di = self._make_point_mass_draft(draft_toks, K)
+                c_tp = (ctypes.c_float * (B * K))(*t_probs)
+                c_ti = (ctypes.c_uint32 * (B * K))(*t_ids)
+                c_ver = (ctypes.c_uint32 * B)(42, *draft_toks)
+                c_out = (ctypes.c_uint32 * B)()
+
+                args = Pr7Df2RejectArgs(
+                    verify_ids=c_ver,
+                    draft_probs=c_dp,
+                    draft_ids=c_di,
+                    target_probs=c_tp,
+                    target_ids=c_ti,
+                    rng=ctypes.pointer(rng),
+                    out_committed=c_out,
+                    B=B,
+                    K=K,
+                    greedy_flag=0,
+                )
+
+                len_obs = [0] * B
+                pos_obs = [[0, 0, 0] for _ in range(k_draft)]
+                bonus_obs = [0, 0, 0]
+
+                for _ in range(n_trials):
+                    n_comm = self.lib.pr7_df2_reject_sample(ctypes.byref(args))
+                    self.assertTrue(1 <= n_comm <= B, f"B={B}: bad n_comm={n_comm}")
+                    len_obs[n_comm - 1] += 1
+                    for j in range(min(n_comm, k_draft)):
+                        tok = c_out[j]
+                        if j < n_comm - 1:
+                            self.assertEqual(tok, draft_toks[j])
+                            pos_obs[j][0] += 1
+                        elif n_comm == B:
+                            self.assertEqual(tok, draft_toks[j])
+                            pos_obs[j][0] += 1
+                        elif tok == alt_a[j]:
+                            pos_obs[j][1] += 1
+                        elif tok == alt_b[j]:
+                            pos_obs[j][2] += 1
+                        else:
+                            self.fail(f"B={B}, j={j}: unexpected rejection token {tok}")
+                    if n_comm == B:
+                        bt = c_out[k_draft]
+                        bonus_obs[bt - 9000] += 1
+
+                # Exact theoretical commit-length probabilities
+                exp_len = []
+                surv = 1.0
+                for j in range(k_draft):
+                    exp_len.append(surv * (1.0 - step_px[j]))
+                    surv *= step_px[j]
+                exp_len.append(surv)
+
+                chi2_len = _chi_squared(len_obs, exp_len, n_trials)
+                tvd_len = self._max_tvd(len_obs, exp_len, n_trials)
+                self.assertLess(
+                    chi2_len, crit_by_df[B - 1],
+                    f"B={B}: len chi2={chi2_len:.3f}, tvd={tvd_len:.5f}, obs={len_obs}",
+                )
+                # Expected L1/2 sampling TVD scales as sqrt(B / N); at N=50K, B<=8,
+                # Cauchy-Schwarz ceiling at alpha=0.0005 is 0.5*sqrt(26.018/50000)=0.0114.
+                self.assertLess(tvd_len, 0.012, f"B={B}: tvd={tvd_len:.5f}")
+
+                # Conditional marginal at every position j given prefix accepted (n_comm >= j+1)
+                for j in range(k_draft):
+                    n_j = sum(pos_obs[j])
+                    px = step_px[j]
+                    exp_j = [px, (1.0 - px) * 0.6, (1.0 - px) * 0.4]
+                    chi2_j = _chi_squared(pos_obs[j], exp_j, n_j)
+                    self.assertLess(chi2_j, 15.202, f"B={B}, j={j}: chi2={chi2_j:.3f}, obs={pos_obs[j]}")
+
+                n_bonus = sum(bonus_obs)
+                self.assertEqual(n_bonus, len_obs[B - 1])
+                chi2_b = _chi_squared(bonus_obs, bonus_probs, n_bonus)
+                self.assertLess(chi2_b, 15.202, f"B={B}: bonus chi2={chi2_b:.3f}, obs={bonus_obs}")
+
+    def test_sam_point_mass_b1_plain_fallback_exact(self) -> None:
+        """mode==0 (B=1, k_draft=0) must sample exact p_target[0] without reading draft buffers."""
+        K = 20
+        n_trials = 50000
+        ids = [11, 22, 33, 44, 55] + [0xFFFFFFFF] * 15
+        probs = [0.35, 0.25, 0.20, 0.12, 0.08] + [0.0] * 15
+        c_tp = (ctypes.c_float * K)(*probs)
+        c_ti = (ctypes.c_uint32 * K)(*ids)
+        c_ver = (ctypes.c_uint32 * 1)(7)
+        c_out = (ctypes.c_uint32 * 1)()
+        # Poisoned draft buffers (simulating stale g_df2_draft_* when mode==0 skips filling them)
+        c_poison_p = (ctypes.c_float * K)(*([float("nan")] * K))
+        c_poison_i = (ctypes.c_uint32 * K)(*([11] * K))
+        rng = Pr7RngState()
+        self.lib.pr7_rng_seed(ctypes.byref(rng), 0xB1FA11)
+
+        args = Pr7Df2RejectArgs(
+            verify_ids=c_ver,
+            draft_probs=c_poison_p,
+            draft_ids=c_poison_i,
+            target_probs=c_tp,
+            target_ids=c_ti,
+            rng=ctypes.pointer(rng),
+            out_committed=c_out,
+            B=1,
+            K=K,
+            greedy_flag=0,
+        )
+        idx_map = {11: 0, 22: 1, 33: 2, 44: 3, 55: 4}
+        obs = [0] * 5
+        for _ in range(n_trials):
+            self.assertEqual(self.lib.pr7_df2_reject_sample(ctypes.byref(args)), 1)
+            obs[idx_map[c_out[0]]] += 1
+        chi2 = _chi_squared(obs, probs[:5], n_trials)
+        tvd = self._max_tvd(obs, probs[:5], n_trials)
+        self.assertLess(chi2, 18.467, f"B=1 fallback chi2={chi2:.3f}, tvd={tvd:.5f}, obs={obs}")
+        self.assertLess(tvd, 0.008)
+
+    def test_sam_point_mass_presence_penalty_top_p_top_k(self) -> None:
+        """End-to-end pr7_sample_top20 -> point-mass pr7_df2_reject_sample with penalty, top_p, top_k."""
+        K = 20
+        B = 4  # anchor + duplicate SAM draft chain [200, 200, 300]
+        n_trials = 50000
+        tok_ids = [100 + i * 100 for i in range(K)]
+        row_logits = [
+            [4.2, 4.0, 3.6, 3.1, 2.5, 2.0] + [-3.0] * 14,
+            [3.8, 4.3, 3.7, 2.9, 2.1, 1.5] + [-3.0] * 14,
+            [3.5, 4.1, 3.9, 3.2, 2.4, 1.8] + [-3.0] * 14,
+            [4.0, 3.4, 3.3, 2.8, 2.2, 1.0] + [-3.0] * 14,
+        ]
+        # Verify IDs contain duplicate token 200 (not initially present) and 100 (already present)
+        verify_list = [100, 200, 200, 300]
+        draft_toks = verify_list[1:]
+
+        pres = (ctypes.c_uint64 * 3880)()
+        self.lib.pr7_presence_reset(pres)
+        self.lib.pr7_presence_mark(pres, 100)  # anchor already committed
+
+        cfg = Pr7SamplerCfg(temperature=0.7, top_p=0.85, top_k=5, presence_penalty=1.2)
+        c_tp = (ctypes.c_float * (B * K))()
+        c_ti = (ctypes.c_uint32 * (B * K))(*(tok_ids * B))
+
+        # Mirror df2_verify_reject_block tentative presence marking + reverse restore
+        orig_pres = [0] * (B - 1)
+        for j in range(B):
+            if j > 0:
+                tid = verify_list[j]
+                orig_pres[j - 1] = self.lib.pr7_presence_has(pres, tid)
+                self.lib.pr7_presence_mark(pres, tid)
+            c_logits = (ctypes.c_float * K)(*row_logits[j])
+            c_ids = (ctypes.c_uint32 * K)(*tok_ids)
+            out_row = (ctypes.c_float * K)()
+            self.lib.pr7_sample_top20(c_logits, c_ids, K, ctypes.byref(cfg), None, pres, out_row)
+            for i in range(K):
+                c_tp[j * K + i] = out_row[i]
+
+        # Reverse restore and assert exact initial presence bitset (only 100 marked!)
+        for j in range(B - 2, -1, -1):
+            if orig_pres[j] == 0:
+                tid = verify_list[j + 1]
+                pres[tid >> 6] &= ~(1 << (tid & 63))
+        self.assertEqual(self.lib.pr7_presence_has(pres, 100), 1)
+        self.assertEqual(self.lib.pr7_presence_has(pres, 200), 0)
+        self.assertEqual(self.lib.pr7_presence_has(pres, 300), 0)
+
+        # Verify top_k=5 + top_p=0.85 excluded tail slots strictly have 0.0 probability
+        for j in range(B):
+            row_p = [float(c_tp[j * K + i]) for i in range(K)]
+            self.assertAlmostEqual(sum(row_p), 1.0, places=5)
+            self.assertEqual(sum(1 for p in row_p[5:] if p > 0.0), 0)
+
+        c_dp, c_di = self._make_point_mass_draft(draft_toks, K)
+        c_ver = (ctypes.c_uint32 * B)(*verify_list)
+        c_out = (ctypes.c_uint32 * B)()
+        rng = Pr7RngState()
+        self.lib.pr7_rng_seed(ctypes.byref(rng), 0x9E4A17)
+        args = Pr7Df2RejectArgs(
+            verify_ids=c_ver,
+            draft_probs=c_dp,
+            draft_ids=c_di,
+            target_probs=c_tp,
+            target_ids=c_ti,
+            rng=ctypes.pointer(rng),
+            out_committed=c_out,
+            B=B,
+            K=K,
+            greedy_flag=0,
+        )
+
+        # Check exact position-0 and position-1 (conditional on accept-0, with 200 penalized!) marginals
+        pos0_counts = {tid: 0 for tid in tok_ids}
+        pos1_counts = {tid: 0 for tid in tok_ids}
+        n_pos1 = 0
+        for _ in range(n_trials):
+            n_comm = self.lib.pr7_df2_reject_sample(ctypes.byref(args))
+            self.assertTrue(1 <= n_comm <= B)
+            t0 = c_out[0]
+            self.assertGreater(c_tp[tok_ids.index(t0)], 0.0, f"Excluded token {t0} emitted at pos 0")
+            pos0_counts[t0] += 1
+            if n_comm >= 2:
+                self.assertEqual(t0, 200)
+                t1 = c_out[1]
+                self.assertGreater(c_tp[K + tok_ids.index(t1)], 0.0, f"Excluded token {t1} emitted at pos 1")
+                pos1_counts[t1] += 1
+                n_pos1 += 1
+
+        for label, row_idx, cnt_map, n_tot in [
+            ("pos0", 0, pos0_counts, n_trials),
+            ("pos1_penalized_dup", 1, pos1_counts, n_pos1),
+        ]:
+            active = [(tid, float(c_tp[row_idx * K + i])) for i, tid in enumerate(tok_ids) if c_tp[row_idx * K + i] > 0.0]
+            obs = [cnt_map[tid] for tid, _ in active]
+            exp_p = [p for _, p in active]
+            z = sum(exp_p)
+            exp_p = [p / z for p in exp_p]
+            chi2 = _chi_squared(obs, exp_p, n_tot)
+            tvd = self._max_tvd(obs, exp_p, n_tot)
+            self.assertLess(chi2, 20.515, f"{label}: chi2={chi2:.3f}, tvd={tvd:.5f}, obs={obs}")
+            self.assertLess(tvd, 0.008)
+
+        # Also check T=0 + presence_penalty (greedy_flag=1): row 0 raw top is 100 (4.2) -> penalized 3.0 < 200 (4.0),
+        # row 1 raw top is 200 (4.3) -> penalized 3.1 < 300 (3.7), so greedy commits [200, 300] (n_comm=2)!
+        args.greedy_flag = 1
+        args.rng = None
+        self.assertEqual(self.lib.pr7_df2_reject_sample(ctypes.byref(args)), 2)
+        self.assertEqual(list(c_out[:2]), [200, 300])
+
+    def test_sam_point_mass_nan_and_fp32_ulp_safety(self) -> None:
+        """NaN target slots, 0xFFFFFFFF sentinels, and 1-ULP FP32 sum<1 never corrupt point-mass reject."""
+        K = 20
+        B = 2
+        rng = Pr7RngState()
+        self.lib.pr7_rng_seed(ctypes.byref(rng), 0x4A45AFE)
+        c_dp, c_di = self._make_point_mass_draft([555], K)
+        c_ver = (ctypes.c_uint32 * B)(1, 555)
+        c_out = (ctypes.c_uint32 * B)()
+
+        # Case 1: p(draft) = NaN, p(other) = NaN, only valid token is 666
+        t_ids = [555, 777, 666] + [0xFFFFFFFF] * 17 + [888] + [0xFFFFFFFF] * 19
+        t_probs = [float("nan"), float("nan"), 1.0] + [0.0] * 17 + [1.0] + [0.0] * 19
+        args = Pr7Df2RejectArgs(
+            verify_ids=c_ver,
+            draft_probs=c_dp,
+            draft_ids=c_di,
+            target_probs=(ctypes.c_float * (B * K))(*t_probs),
+            target_ids=(ctypes.c_uint32 * (B * K))(*t_ids),
+            rng=ctypes.pointer(rng),
+            out_committed=c_out,
+            B=B,
+            K=K,
+            greedy_flag=0,
+        )
+        for _ in range(1000):
+            self.assertEqual(self.lib.pr7_df2_reject_sample(ctypes.byref(args)), 1)
+            self.assertEqual(c_out[0], 666)
+
+        # Case 2: p(draft) = 0.5, another slot is NaN, valid residual is 666 (0.5) -> NaN never emitted
+        t_probs2 = [0.5, float("nan"), 0.5] + [0.0] * 17 + [1.0] + [0.0] * 19
+        args.target_probs = (ctypes.c_float * (B * K))(*t_probs2)
+        seen = set()
+        for _ in range(2000):
+            n_comm = self.lib.pr7_df2_reject_sample(ctypes.byref(args))
+            self.assertIn(n_comm, (1, 2))
+            seen.add(c_out[0])
+            if n_comm == 2:
+                self.assertEqual(c_out[0], 555)
+                self.assertEqual(c_out[1], 888)
+        self.assertEqual(seen, {555, 666})
+
+        # Case 3: sub-normalized single-support target (both 1.0f - 1 ULP and 0.5f with
+        # zero residual mass) -> .dr_res_fallback cleanly emits 555, never 0xFFFFFFFF sentinel
+        almost_one_f32 = 1.0 - (2.0 ** -24)
+        self.assertLess(ctypes.c_float(almost_one_f32).value, 1.0)
+        for p_sub in (almost_one_f32, 0.5):
+            t_probs3 = [p_sub, 0.0, 0.0] + [0.0] * 17 + [1.0] + [0.0] * 19
+            args.target_probs = (ctypes.c_float * (B * K))(*t_probs3)
+            for _ in range(2000):
+                n_comm = self.lib.pr7_df2_reject_sample(ctypes.byref(args))
+                self.assertIn(n_comm, (1, 2))
+                self.assertEqual(c_out[0], 555)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
