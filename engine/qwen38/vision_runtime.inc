@@ -210,7 +210,7 @@
 %define VPB_NUMA_BOUND                  20
 %define VPB_SIZE                        32
 
-; VisWeights (96 bytes):
+; VisWeights (160 bytes):
 ;   +0  VisPinnedBuf arena (32 bytes)
 ;   +32 u32 source_format       (0=none, 1=safetensors, 2=gguf)
 ;   +36 u32 tensors_loaded
@@ -224,7 +224,9 @@
 ;   +72 u64 arena_bytes
 ;   +80 u32 blocks_seen_mask    (27-bit mask of blocks that loaded >=1 tensor)
 ;   +84 u32 unknown_count
-;   +88 u64 reserved
+;   +88 u32 global_mask         (per-kind loaded bitmask for global + merger slots)
+;   +92 u16 blk_masks[27]       (per-block 12-bit mask for VIS_TK_BLK_* kinds)
+;   +146 u8 pad[14]
 %define VW_ARENA                        0
 %define VW_PTR                          0
 %define VW_MAPPED_BYTES                 8
@@ -242,7 +244,23 @@
 %define VW_ARENA_BYTES                  72
 %define VW_BLOCKS_MASK                  80
 %define VW_UNKNOWN_COUNT                84
-%define VW_SIZE                         96
+%define VW_GLOBAL_MASK                  88
+%define VW_BLK_MASKS                    92
+%define VW_SIZE                         160
+
+; Per-slot completeness bitmasks (prevent duplicate tensors spoofing total count)
+%define VIS_GM_PATCH_W                  (1 << 0)
+%define VIS_GM_PATCH_W1                 (1 << 1)
+%define VIS_GM_PATCH_B                  (1 << 2)
+%define VIS_GM_POS_EMBED                (1 << 3)
+%define VIS_GM_MRG_NORM_W               (1 << 4)
+%define VIS_GM_MRG_NORM_B               (1 << 5)
+%define VIS_GM_MRG_FC1_W                (1 << 6)
+%define VIS_GM_MRG_FC1_B                (1 << 7)
+%define VIS_GM_MRG_FC2_W                (1 << 8)
+%define VIS_GM_MRG_FC2_B                (1 << 9)
+%define VIS_GLOBAL_MAND_MASK            0x03FD  ; bits 0,2..9 mandatory (bit 1 split GGUF t=1)
+%define VIS_BLK_ALL_MASK                0x0FFF  ; all 12 per-block tensor kinds (bits 0..11)
 
 ; VisCopyDesc (32 bytes):
 ;   +0  u64 host_src_ptr
@@ -448,6 +466,7 @@ vis_s_mm_2_b:           db "2.bias", 0
 
 ; JSON & GGUF KV keys
 vis_s_j_dtype:          db "dtype", 0
+vis_s_j_shape:          db "shape", 0
 vis_s_j_offsets:        db "data_offsets", 0
 vis_s_j_meta:           db "__metadata__", 0
 vis_s_j_weight_map:     db "weight_map", 0
@@ -461,6 +480,39 @@ vis_s_g_blk_cnt:        db "clip.vision.block_count", 0
 vis_s_g_embd_len:       db "clip.vision.embedding_length", 0
 vis_s_g_ff_len:         db "clip.vision.feed_forward_length", 0
 vis_s_g_proj_dim:       db "clip.vision.projection_dim", 0
+vis_s_g_head_cnt:       db "clip.vision.attention.head_count", 0
+vis_s_g_patch_sz:       db "clip.vision.patch_size", 0
+vis_s_g_merge_sz:       db "clip.vision.spatial_merge_size", 0
+vis_s_g_img_sz:         db "clip.vision.image_size", 0
+
+; Expected tensor shape table indexed by VIS_TK_* (0..22): {ndims, d0_st, d1_st}.
+; Safetensors uses row-major [d0_st, d1_st]; GGUF swaps 2D dims to [d1_st, d0_st].
+; Kinds 1 (PATCH_W) and 2 (PATCH_W1) are 4D/5D and checked directly in _vis_check_tensor_shape.
+align 4
+vis_shape_tbl:
+    dd 0, 0, 0                                  ; 0  VIS_TK_NON_VISUAL
+    dd 0, 0, 0                                  ; 1  VIS_TK_PATCH_W (special)
+    dd 0, 0, 0                                  ; 2  VIS_TK_PATCH_W1 (special)
+    dd 1, VIS_D_V, 0                            ; 3  VIS_TK_PATCH_B
+    dd 2, VIS_NUM_POS_EMBED, VIS_D_V            ; 4  VIS_TK_POS_EMBED
+    dd 1, VIS_D_V, 0                            ; 5  VIS_TK_BLK_NORM1_W
+    dd 1, VIS_D_V, 0                            ; 6  VIS_TK_BLK_NORM1_B
+    dd 1, VIS_D_V, 0                            ; 7  VIS_TK_BLK_NORM2_W
+    dd 1, VIS_D_V, 0                            ; 8  VIS_TK_BLK_NORM2_B
+    dd 2, VIS_QKV_REAL, VIS_D_V                 ; 9  VIS_TK_BLK_QKV_W
+    dd 1, VIS_QKV_REAL, 0                       ; 10 VIS_TK_BLK_QKV_B
+    dd 2, VIS_D_V, VIS_D_V                      ; 11 VIS_TK_BLK_PROJ_W
+    dd 1, VIS_D_V, 0                            ; 12 VIS_TK_BLK_PROJ_B
+    dd 2, VIS_F_V_REAL, VIS_D_V                 ; 13 VIS_TK_BLK_FC1_W
+    dd 1, VIS_F_V_REAL, 0                       ; 14 VIS_TK_BLK_FC1_B
+    dd 2, VIS_D_V, VIS_F_V_REAL                 ; 15 VIS_TK_BLK_FC2_W
+    dd 1, VIS_D_V, 0                            ; 16 VIS_TK_BLK_FC2_B
+    dd 1, VIS_D_V, 0                            ; 17 VIS_TK_MRG_NORM_W
+    dd 1, VIS_D_V, 0                            ; 18 VIS_TK_MRG_NORM_B
+    dd 2, VIS_MERGER_IN, VIS_MERGER_IN          ; 19 VIS_TK_MRG_FC1_W
+    dd 1, VIS_MERGER_IN, 0                      ; 20 VIS_TK_MRG_FC1_B
+    dd 2, VIS_OUT_DIM, VIS_MERGER_IN            ; 21 VIS_TK_MRG_FC2_W
+    dd 1, VIS_OUT_DIM, 0                        ; 22 VIS_TK_MRG_FC2_B
 
 ; ============================================================================
 ; Text Section
@@ -479,6 +531,7 @@ global vis_load_safetensors_file
 global vis_load_safetensors_dir
 global vis_load_mmproj_gguf
 global vis_load_auto
+global vis_weights_is_complete
 global vis_weights_close
 global vis_plan_copy4_stream
 global vis_smart_resize
@@ -1540,19 +1593,170 @@ _vis_convert_to_f16:
 ;     r8  = uint64_t src_bytes,
 ;     r9d = src_dtype (0=BF16, 1=F16, 2=F32)
 ; ) -> eax = VIS_OK or error
+; Internal: _vis_global_kind_bit(edi = kind) -> eax = bitmask (0 if not a global/merger kind)
+_vis_global_kind_bit:
+    cmp     edi, VIS_TK_PATCH_W
+    jb      .gkb_none
+    cmp     edi, VIS_TK_POS_EMBED
+    ja      .gkb_mrg
+    lea     ecx, [edi - 1]
+    mov     eax, 1
+    shl     eax, cl
+    ret
+.gkb_mrg:
+    cmp     edi, VIS_TK_MRG_NORM_W
+    jb      .gkb_none
+    cmp     edi, VIS_TK_MRG_FC2_B
+    ja      .gkb_none
+    lea     ecx, [edi - 13]             ; 17..22 -> bits 4..9
+    mov     eax, 1
+    shl     eax, cl
+    ret
+.gkb_none:
+    xor     eax, eax
+    ret
+
+; Internal: _vis_check_tensor_shape(edi = kind, esi = is_gguf, edx = ndims, rcx = const u64 *dims)
+;   -> eax = VIS_OK (0) or VIS_ERR_MISMATCH (-6)
+_vis_check_tensor_shape:
+    test    rcx, rcx
+    jz      .cs_bad
+    cmp     edi, VIS_TK_PATCH_W
+    jb      .cs_bad
+    cmp     edi, VIS_TK_MRG_FC2_B
+    ja      .cs_bad
+    cmp     edi, VIS_TK_PATCH_W
+    je      .cs_patch_w
+    cmp     edi, VIS_TK_PATCH_W1
+    je      .cs_patch_w1
+
+    lea     r11, [rel vis_shape_tbl]
+    mov     eax, edi
+    imul    eax, eax, 12
+    mov     r8d, [r11 + rax + 0]        ; expected ndims (1 or 2)
+    mov     r9d, [r11 + rax + 4]        ; d0_st (zero-extended)
+    mov     r10d, [r11 + rax + 8]       ; d1_st (zero-extended)
+    cmp     edx, r8d
+    jne     .cs_bad
+    cmp     r8d, 1
+    je      .cs_1d
+    test    esi, esi
+    jz      .cs_2d_cmp
+    xchg    r9, r10                     ; GGUF stores [in, out] (reversed vs safetensors [out, in])
+.cs_2d_cmp:
+    cmp     qword [rcx + 0], r9
+    jne     .cs_bad
+    cmp     qword [rcx + 8], r10
+    jne     .cs_bad
+    xor     eax, eax
+    ret
+.cs_1d:
+    cmp     qword [rcx + 0], r9
+    jne     .cs_bad
+    xor     eax, eax
+    ret
+
+.cs_patch_w:
+    test    esi, esi
+    jnz     .cs_pw_gguf
+    ; Safetensors: strictly 5D [1152, 3, 2, 16, 16]
+    cmp     edx, 5
+    jne     .cs_bad
+    cmp     qword [rcx + 0], VIS_D_V
+    jne     .cs_bad
+    cmp     qword [rcx + 8], 3
+    jne     .cs_bad
+    cmp     qword [rcx + 16], VIS_TEMPORAL_PATCH
+    jne     .cs_bad
+    cmp     qword [rcx + 24], VIS_PATCH_SIZE
+    jne     .cs_bad
+    cmp     qword [rcx + 32], VIS_PATCH_SIZE
+    jne     .cs_bad
+    xor     eax, eax
+    ret
+.cs_pw_gguf:
+    ; GGUF: either 4D split [16, 16, 3, 1152] or 5D interleaved [16, 16, 2, 3, 1152]
+    cmp     edx, 4
+    je      .cs_gg_4d
+    cmp     edx, 5
+    jne     .cs_bad
+    cmp     qword [rcx + 0], VIS_PATCH_SIZE
+    jne     .cs_bad
+    cmp     qword [rcx + 8], VIS_PATCH_SIZE
+    jne     .cs_bad
+    cmp     qword [rcx + 16], VIS_TEMPORAL_PATCH
+    jne     .cs_bad
+    cmp     qword [rcx + 24], 3
+    jne     .cs_bad
+    cmp     qword [rcx + 32], VIS_D_V
+    jne     .cs_bad
+    xor     eax, eax
+    ret
+.cs_patch_w1:
+    ; Split temporal t=1 weight is GGUF-only: strictly 4D [16, 16, 3, 1152]
+    test    esi, esi
+    jz      .cs_bad
+    cmp     edx, 4
+    jne     .cs_bad
+.cs_gg_4d:
+    cmp     qword [rcx + 0], VIS_PATCH_SIZE
+    jne     .cs_bad
+    cmp     qword [rcx + 8], VIS_PATCH_SIZE
+    jne     .cs_bad
+    cmp     qword [rcx + 16], 3
+    jne     .cs_bad
+    cmp     qword [rcx + 24], VIS_D_V
+    jne     .cs_bad
+    xor     eax, eax
+    ret
+.cs_bad:
+    mov     eax, VIS_ERR_MISMATCH
+    ret
+
+; int vis_weights_is_complete(rdi = const VisWeights *w) -> eax = 1 if every mandatory slot loaded, else 0
+vis_weights_is_complete:
+    test    rdi, rdi
+    jz      .wic_no
+    mov     eax, [rdi + VW_GLOBAL_MASK]
+    and     eax, VIS_GLOBAL_MAND_MASK
+    cmp     eax, VIS_GLOBAL_MAND_MASK
+    jne     .wic_no
+    cmp     dword [rdi + VW_PATCH_FOLDED], 1
+    jne     .wic_no
+    xor     ecx, ecx
+.wic_blk_lp:
+    cmp     ecx, VIS_NUM_BLOCKS
+    jae     .wic_yes
+    cmp     word [rdi + VW_BLK_MASKS + rcx*2], VIS_BLK_ALL_MASK
+    jne     .wic_no
+    inc     ecx
+    jmp     .wic_blk_lp
+.wic_yes:
+    mov     eax, 1
+    ret
+.wic_no:
+    xor     eax, eax
+    ret
+
+; Internal: _vis_store_tensor(
+;     rdi = VisWeights *w,
+;     esi = kind, edx = block, rcx = src_ptr, r8 = src_bytes, r9d = src_dtype
+; ) -> eax = VIS_OK or error
 _vis_store_tensor:
     push    rbx
     push    r12
     push    r13
     push    r14
     push    r15
-    sub     rsp, 16
+    sub     rsp, 32                     ; [0]=dtype,[4]=ebw,[8]=tmp,[16]=kind,[20]=block (16B aligned)
     mov     rbx, rdi                    ; VisWeights *w
     mov     r12d, esi                   ; kind
     mov     r13d, edx                   ; block
     mov     r14, rcx                    ; src
     mov     r15, r8                     ; src_bytes
     mov     [rsp], r9d                  ; src_dtype
+    mov     [rsp + 16], esi             ; preserved kind (r12 clobbered in fc2w loop)
+    mov     [rsp + 20], edx             ; preserved block (r13 clobbered in fc2w loop)
 
     ; Element byte width: 4 if F32 else 2
     mov     eax, 2
@@ -1568,15 +1772,18 @@ _vis_store_tensor:
 
     ; Compute block base if kind in [5..16]
     cmp     r12d, VIS_TK_BLK_NORM1_W
-    jb      .st_global
+    jb      .st_global_chk
     cmp     r12d, VIS_TK_BLK_FC2_B
-    ja      .st_merger
+    ja      .st_merger_chk
 
-    ; Mark block seen bit
-    mov     ecx, r13d
+    ; Reject out-of-range block index or duplicate block+kind slot load
+    cmp     r13d, VIS_NUM_BLOCKS
+    jae     .st_einval
+    lea     ecx, [r12d - VIS_TK_BLK_NORM1_W]
     mov     eax, 1
     shl     eax, cl
-    or      [rbx + VW_BLOCKS_MASK], eax
+    test    [rbx + VW_BLK_MASKS + r13*2], ax
+    jnz     .st_emismatch
 
     imul    rax, r13, VIS_BLK_STRIDE
     add     rax, VIS_GLOBAL_SIZE
@@ -1664,7 +1871,7 @@ _vis_store_tensor:
     mov     eax, [rsp + 4]
     imul    rax, rax, (VIS_D_V * VIS_F_V_REAL)
     cmp     r15, rax
-    jb      .st_ebounds
+    jne     .st_ebounds
     lea     r12, [r8 + VIS_BLK_FC2_W]   ; dst row ptr
     xor     r13d, r13d                  ; row = 0..1151
     mov     eax, [rsp + 4]
@@ -1687,6 +1894,13 @@ _vis_store_tensor:
     inc     r13d
     jmp     .st_fc2_row
 
+.st_global_chk:
+    mov     edi, r12d
+    call    _vis_global_kind_bit
+    test    eax, eax
+    jz      .st_einval
+    test    [rbx + VW_GLOBAL_MASK], eax
+    jnz     .st_emismatch
 .st_global:
     cmp     r12d, VIS_TK_PATCH_W
     je      .st_g_patch_w
@@ -1701,7 +1915,7 @@ _vis_store_tensor:
     mov     eax, [rsp + 4]
     imul    rax, rax, (VIS_D_V * VIS_PATCH_DIM_FOLDED * 2)
     cmp     r15, rax
-    jb      .st_ebounds
+    jne     .st_ebounds
     lea     rdi, [r8 + VIS_OFF_PATCH_W]
     mov     rsi, r14
     xor     edx, edx                    ; interleaved mode
@@ -1723,6 +1937,13 @@ _vis_store_tensor:
     mov     rdx, (VIS_NUM_POS_EMBED * VIS_D_V)
     jmp     .st_do_f32
 
+.st_merger_chk:
+    mov     edi, r12d
+    call    _vis_global_kind_bit
+    test    eax, eax
+    jz      .st_einval
+    test    [rbx + VW_GLOBAL_MASK], eax
+    jnz     .st_emismatch
 .st_merger:
     add     r8, VIS_MERGER_BASE_OFF
     cmp     r12d, VIS_TK_MRG_NORM_W
@@ -1772,7 +1993,7 @@ _vis_store_tensor:
     mov     ecx, [rsp + 24 + 4]         ; elem_bytes
     imul    rcx, rdx
     cmp     r15, rcx
-    jb      .st_pop3_ebounds
+    jne     .st_pop3_ebounds
     mov     rsi, r14
     mov     ecx, [rsp + 24]             ; src_dtype
     call    _vis_convert_to_f32
@@ -1792,7 +2013,7 @@ _vis_store_tensor:
     mov     ecx, [rsp + 24 + 4]         ; elem_bytes
     imul    rcx, rdx
     cmp     r15, rcx
-    jb      .st_pop3_ebounds
+    jne     .st_pop3_ebounds
     mov     rsi, r14
     mov     ecx, [rsp + 24]             ; src_dtype
     call    _vis_convert_to_f16
@@ -1810,15 +2031,37 @@ _vis_store_tensor:
 .st_ebounds:
     mov     eax, VIS_ERR_BOUNDS
     jmp     .st_ret
+.st_emismatch:
+    mov     eax, VIS_ERR_MISMATCH
+    jmp     .st_ret
 .st_einval:
     mov     eax, VIS_ERR_INVALID
     jmp     .st_ret
 .st_done_ok:
+    mov     edi, [rsp + 16]             ; preserved kind
+    cmp     edi, VIS_TK_BLK_NORM1_W
+    jb      .st_mark_glob
+    cmp     edi, VIS_TK_BLK_FC2_B
+    ja      .st_mark_glob
+    mov     edx, [rsp + 20]             ; preserved block (0..26)
+    lea     ecx, [edi - VIS_TK_BLK_NORM1_W]
+    mov     eax, 1
+    shl     eax, cl
+    or      [rbx + VW_BLK_MASKS + rdx*2], ax
+    mov     ecx, edx
+    mov     eax, 1
+    shl     eax, cl
+    or      [rbx + VW_BLOCKS_MASK], eax
+    jmp     .st_marked
+.st_mark_glob:
+    call    _vis_global_kind_bit
+    or      [rbx + VW_GLOBAL_MASK], eax
+.st_marked:
     inc     dword [rbx + VW_TENSORS_LOADED]
     add     [rbx + VW_TOTAL_SRC_BYTES], r15
     xor     eax, eax
 .st_ret:
-    add     rsp, 16
+    add     rsp, 32
     pop     r15
     pop     r14
     pop     r13
@@ -2114,23 +2357,25 @@ vis_load_safetensors_file:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 120
-    ; Stack slots:
-    ;   [rsp+0]  = mapped_ptr
-    ;   [rsp+8]  = file_size
-    ;   [rsp+16] = data_base
-    ;   [rsp+24] = data_size
-    ;   [rsp+32] = key_ptr
-    ;   [rsp+40] = key_len
-    ;   [rsp+48] = field_ptr
-    ;   [rsp+56] = field_len
-    ;   [rsp+64] = val_ptr
-    ;   [rsp+72] = val_len
-    ;   [rsp+80] = off_start
-    ;   [rsp+88] = off_end
-    ;   [rsp+96] = blk (u32), [rsp+100] = kind (u32)
-    ;   [rsp+104]= dtype (i32), [rsp+108] = flags (u32)
-    ;   [rsp+112]= has_offsets (u32)
+    sub     rsp, 200
+    ; Stack slots (6 pushes + ret + 200 = 256B, 16B aligned):
+    ;   [rsp+0]   = mapped_ptr
+    ;   [rsp+8]   = file_size
+    ;   [rsp+16]  = data_base
+    ;   [rsp+24]  = data_size
+    ;   [rsp+32]  = key_ptr
+    ;   [rsp+40]  = key_len
+    ;   [rsp+48]  = field_ptr
+    ;   [rsp+56]  = field_len
+    ;   [rsp+64]  = val_ptr
+    ;   [rsp+72]  = val_len
+    ;   [rsp+80]  = off_start
+    ;   [rsp+88]  = off_end
+    ;   [rsp+96]  = blk (u32), [rsp+100] = kind (u32)
+    ;   [rsp+104] = dtype (i32), [rsp+108] = flags (u32)
+    ;   [rsp+112] = has_offsets (u32), [rsp+116] = has_shape (u32)
+    ;   [rsp+120] = shape_ndims (u32)
+    ;   [rsp+128..191] = shape_dims[8] (u64[8])
     test    rdi, rdi
     jz      .sf_einval
     test    rsi, rsi
@@ -2247,6 +2492,8 @@ vis_load_safetensors_file:
     lea     r14, [rax + 1]
     mov     dword [rsp + 104], -1       ; dtype unset
     mov     dword [rsp + 112], 0        ; has_offsets = 0
+    mov     dword [rsp + 116], 0        ; has_shape = 0
+    mov     dword [rsp + 120], 0        ; shape_ndims = 0
 
 .sf_obj_lp:
     mov     rdi, r14
@@ -2295,13 +2542,68 @@ vis_load_safetensors_file:
     test    eax, eax
     jnz     .sf_parse_offsets
 
-    ; Otherwise skip field value (e.g. "shape")
+    ; Field == "shape"?
+    mov     rdi, [rsp + 48]
+    mov     rsi, [rsp + 56]
+    lea     rdx, [rel vis_s_j_shape]
+    call    _vis_streq_n
+    test    eax, eax
+    jnz     .sf_parse_shape
+
+    ; Otherwise skip unknown field value
     mov     rdi, r14
     mov     rsi, r15
     call    _vis_json_skip_val
     test    rax, rax
     jz      .sf_eformat
     mov     r14, rax
+    jmp     .sf_obj_lp
+
+.sf_parse_shape:
+    cmp     dword [rsp + 116], 0
+    jne     .sf_eformat
+    mov     rdi, r14
+    mov     rsi, r15
+    call    _vis_json_skip_ws
+    cmp     rax, r15
+    jae     .sf_eformat
+    cmp     byte [rax], '['
+    jne     .sf_eformat
+    lea     r14, [rax + 1]
+    xor     ebp, ebp                    ; ndims = 0
+.sf_sh_lp:
+    mov     rdi, r14
+    mov     rsi, r15
+    call    _vis_json_skip_ws
+    cmp     rax, r15
+    jae     .sf_eformat
+    cmp     byte [rax], ']'
+    je      .sf_sh_end
+    test    ebp, ebp
+    jz      .sf_sh_dim
+    cmp     byte [rax], ','
+    jne     .sf_eformat
+    inc     rax
+.sf_sh_dim:
+    cmp     ebp, 8
+    jae     .sf_emismatch
+    mov     rdi, rax
+    mov     rsi, r15
+    lea     rdx, [rsp + 128 + rbp*8]
+    call    _vis_json_read_u64
+    test    rax, rax
+    jz      .sf_eformat
+    cmp     qword [rsp + 128 + rbp*8], 0
+    je      .sf_emismatch
+    inc     ebp
+    mov     r14, rax
+    jmp     .sf_sh_lp
+.sf_sh_end:
+    test    ebp, ebp
+    jz      .sf_emismatch
+    lea     r14, [rax + 1]
+    mov     [rsp + 120], ebp
+    mov     dword [rsp + 116], 1
     jmp     .sf_obj_lp
 
 .sf_parse_dtype:
@@ -2386,6 +2688,15 @@ vis_load_safetensors_file:
     jl      .sf_eformat
     cmp     dword [rsp + 112], 0
     je      .sf_eformat
+    cmp     dword [rsp + 116], 0
+    je      .sf_eformat
+    mov     edi, [rsp + 100]            ; kind
+    xor     esi, esi                    ; is_gguf = 0 (safetensors)
+    mov     edx, [rsp + 120]            ; shape_ndims
+    lea     rcx, [rsp + 128]            ; shape_dims
+    call    _vis_check_tensor_shape
+    test    eax, eax
+    jnz     .sf_unmap_ret
     mov     rax, [rsp + 80]             ; off_start
     mov     rcx, [rsp + 88]             ; off_end
     cmp     rcx, rax
@@ -2428,6 +2739,9 @@ vis_load_safetensors_file:
 .sf_eformat:
     mov     eax, VIS_ERR_FORMAT
     jmp     .sf_unmap_ret
+.sf_emismatch:
+    mov     eax, VIS_ERR_MISMATCH
+    jmp     .sf_unmap_ret
 .sf_ebounds:
     mov     eax, VIS_ERR_BOUNDS
 .sf_unmap_ret:
@@ -2444,7 +2758,7 @@ vis_load_safetensors_file:
 .sf_einval:
     mov     eax, VIS_ERR_INVALID
 .sf_ret:
-    add     rsp, 120
+    add     rsp, 200
     pop     r15
     pop     r14
     pop     r13
@@ -2945,7 +3259,7 @@ vis_load_mmproj_gguf:
     push    r13
     push    r14
     push    r15
-    ; Stack slots (160 bytes):
+    ; Stack slots (248 bytes; 6 pushes + ret + 248 = 304B, 16B aligned):
     ;   [rsp+0]   = mapped_ptr,  [rsp+8]  = file_size
     ;   [rsp+16]  = n_tensors,   [rsp+24] = n_kv
     ;   [rsp+32]  = alignment (default 32), [rsp+40] = tensor_table_start
@@ -2957,7 +3271,9 @@ vis_load_mmproj_gguf:
     ;   [rsp+112] = cur_t_idx
     ;   [rsp+120] = t_name_ptr,  [rsp+128] = t_name_len
     ;   [rsp+136] = t_nelems,    [rsp+144] = t_dtype (u32), [rsp+148] = t_ebw (u32)
-    sub     rsp, 168
+    ;   [rsp+152] = t_ndims (u32)
+    ;   [rsp+160..223] = t_dims[8] (u64[8])
+    sub     rsp, 248
     test    rdi, rdi
     jz      .gg_einval
     test    rsi, rsi
@@ -3028,14 +3344,17 @@ vis_load_mmproj_gguf:
     mov     edx, [r14]                  ; vtype
     add     r14, 4
 
-    ; Check interested u32 metadata keys (vtype == 4 UINT32)
+    ; Check interested u32/i32 metadata keys (vtype == 4 UINT32 or 5 INT32)
     cmp     edx, 4
+    je      .gg_kv_int32
+    cmp     edx, 5
     jne     .gg_kv_skip
+.gg_kv_int32:
     mov     rax, r15
     sub     rax, r14
     cmp     rax, 4
     jb      .gg_eformat
-    mov     ebp, [r14]                  ; u32 val
+    mov     ebp, [r14]                  ; u32/i32 val
 
     push    rcx
     push    rdx
@@ -3046,7 +3365,7 @@ vis_load_mmproj_gguf:
     test    eax, eax
     jz      .gg_kv_c2
     test    ebp, ebp
-    jz      .gg_kv_c2
+    jle     .gg_kv_c_done
     mov     eax, ebp
     mov     [rsp + 16 + 32], rax
     jmp     .gg_kv_c_done
@@ -3058,6 +3377,8 @@ vis_load_mmproj_gguf:
     test    eax, eax
     jz      .gg_kv_c3
     mov     [rbx + VW_NUM_BLOCKS], ebp
+    cmp     ebp, VIS_NUM_BLOCKS
+    jne     .gg_kv_mismatch
     jmp     .gg_kv_c_done
 .gg_kv_c3:
     mov     rdi, r13
@@ -3067,6 +3388,8 @@ vis_load_mmproj_gguf:
     test    eax, eax
     jz      .gg_kv_c4
     mov     [rbx + VW_HIDDEN_SIZE], ebp
+    cmp     ebp, VIS_D_V
+    jne     .gg_kv_mismatch
     jmp     .gg_kv_c_done
 .gg_kv_c4:
     mov     rdi, r13
@@ -3076,6 +3399,8 @@ vis_load_mmproj_gguf:
     test    eax, eax
     jz      .gg_kv_c5
     mov     [rbx + VW_INTERM_SIZE], ebp
+    cmp     ebp, VIS_F_V_REAL
+    jne     .gg_kv_mismatch
     jmp     .gg_kv_c_done
 .gg_kv_c5:
     mov     rdi, r13
@@ -3083,8 +3408,55 @@ vis_load_mmproj_gguf:
     lea     rdx, [rel vis_s_g_proj_dim]
     call    _vis_streq_n
     test    eax, eax
-    jz      .gg_kv_c_done
+    jz      .gg_kv_c6
     mov     [rbx + VW_OUT_HIDDEN_SIZE], ebp
+    cmp     ebp, VIS_OUT_DIM
+    jne     .gg_kv_mismatch
+    jmp     .gg_kv_c_done
+.gg_kv_c6:
+    mov     rdi, r13
+    mov     rsi, [rsp + 8]
+    lea     rdx, [rel vis_s_g_head_cnt]
+    call    _vis_streq_n
+    test    eax, eax
+    jz      .gg_kv_c7
+    cmp     ebp, VIS_NUM_HEADS
+    jne     .gg_kv_mismatch
+    jmp     .gg_kv_c_done
+.gg_kv_c7:
+    mov     rdi, r13
+    mov     rsi, [rsp + 8]
+    lea     rdx, [rel vis_s_g_patch_sz]
+    call    _vis_streq_n
+    test    eax, eax
+    jz      .gg_kv_c8
+    cmp     ebp, VIS_PATCH_SIZE
+    jne     .gg_kv_mismatch
+    jmp     .gg_kv_c_done
+.gg_kv_c8:
+    mov     rdi, r13
+    mov     rsi, [rsp + 8]
+    lea     rdx, [rel vis_s_g_merge_sz]
+    call    _vis_streq_n
+    test    eax, eax
+    jz      .gg_kv_c9
+    cmp     ebp, VIS_MERGE_SIZE
+    jne     .gg_kv_mismatch
+    jmp     .gg_kv_c_done
+.gg_kv_c9:
+    mov     rdi, r13
+    mov     rsi, [rsp + 8]
+    lea     rdx, [rel vis_s_g_img_sz]
+    call    _vis_streq_n
+    test    eax, eax
+    jz      .gg_kv_c_done
+    cmp     ebp, (VIS_POS_GRID_SIDE * VIS_PATCH_SIZE)
+    jne     .gg_kv_mismatch
+    jmp     .gg_kv_c_done
+.gg_kv_mismatch:
+    pop     rdx
+    pop     rcx
+    jmp     .gg_emismatch
 .gg_kv_c_done:
     pop     rdx
     pop     rcx
@@ -3164,10 +3536,12 @@ vis_load_mmproj_gguf:
     mov     [rsp + 120], r14            ; name_ptr
     mov     [rsp + 128], rcx            ; name_len
     add     r14, rcx
-    mov     ecx, [r14]                  ; n_dims
+    mov     ecx, [r14]                  ; n_dims (already <= 8 from Pass 1)
     add     r14, 4
     test    ecx, ecx
     jz      .gg_eformat
+    mov     [rsp + 152], ecx            ; save t_ndims
+    xor     r9d, r9d                    ; dim index
     mov     rax, 1                      ; nelems
 .gg_dim_lp:
     test    ecx, ecx
@@ -3175,6 +3549,8 @@ vis_load_mmproj_gguf:
     mov     r8, [r14]
     test    r8, r8
     jle     .gg_ebounds                 ; reject 0 or negative dims!
+    mov     [rsp + 160 + r9*8], r8      ; save t_dims[dim_idx]
+    inc     r9d
     mul     r8                          ; unsigned rdx:rax = rax * dim
     test    rdx, rdx
     jnz     .gg_ebounds
@@ -3200,6 +3576,16 @@ vis_load_mmproj_gguf:
     mov     esi, [rsp + 108]
     cmp     esi, VIS_TK_NON_VISUAL
     je      .gg_t2_next
+
+    ; Validate exact GGUF tensor dimensions against VIS_* geometry constants!
+    mov     edi, esi                    ; kind
+    mov     esi, 1                      ; is_gguf = 1
+    mov     edx, [rsp + 152]            ; t_ndims
+    lea     rcx, [rsp + 160]            ; t_dims
+    call    _vis_check_tensor_shape
+    test    eax, eax
+    jnz     .gg_unmap_ret
+    mov     esi, [rsp + 108]            ; restore kind
 
     ; Map ggml_type -> VIS_DT_* & elem_bytes (strict BF16/F16/F32 for visual tensors)
     cmp     r12d, VIS_GGML_TYPE_BF16
@@ -3256,12 +3642,20 @@ vis_load_mmproj_gguf:
     jmp     .gg_t2_next
 
 .gg_save_p0:
+    cmp     qword [rsp + 64], 0
+    jne     .gg_emismatch
+    test    dword [rbx + VW_GLOBAL_MASK], VIS_GM_PATCH_W
+    jnz     .gg_emismatch
     mov     [rsp + 64], r13
     mov     eax, [rsp + 144]
     mov     [rsp + 80], eax
     mov     [rsp + 88], r12
     jmp     .gg_t2_next
 .gg_save_p1:
+    cmp     qword [rsp + 72], 0
+    jne     .gg_emismatch
+    test    dword [rbx + VW_GLOBAL_MASK], VIS_GM_PATCH_W1
+    jnz     .gg_emismatch
     mov     [rsp + 72], r13
     mov     eax, [rsp + 144]
     mov     [rsp + 84], eax
@@ -3280,13 +3674,17 @@ vis_load_mmproj_gguf:
     ; Fold temporal patch embedding if present!
     mov     rsi, [rsp + 64]
     test    rsi, rsi
-    jz      .gg_ok
+    jnz     .gg_has_p0
+    cmp     qword [rsp + 72], 0
+    jne     .gg_emismatch               ; orphan patch_embd.weight.1 without weight
+    jmp     .gg_ok
+.gg_has_p0:
     mov     rdx, [rsp + 72]
     mov     r8, [rbx + VW_PTR]
     lea     rdi, [r8 + VIS_OFF_PATCH_W]
     test    rdx, rdx
     jz      .gg_p0_only
-    ; Split GGUF temporal fold W_{t=0} + W_{t=1}
+    ; Split GGUF temporal fold W_{t=0} + W_{t=1} (both strictly 4D [16,16,3,1152])
     mov     eax, [rsp + 80]
     cmp     eax, [rsp + 84]
     jne     .gg_eformat
@@ -3297,15 +3695,16 @@ vis_load_mmproj_gguf:
 .gg_p_ebw:
     imul    rcx, rcx, (VIS_D_V * VIS_PATCH_DIM_FOLDED)
     cmp     [rsp + 88], rcx
-    jb      .gg_ebounds
+    jne     .gg_emismatch
     cmp     [rsp + 96], rcx
-    jb      .gg_ebounds
+    jne     .gg_emismatch
     mov     ecx, eax
     mov     r8d, VIS_D_V
     call    vis_fold_temporal_patch_embd
     test    eax, eax
     jnz     .gg_unmap_ret
     mov     dword [rbx + VW_PATCH_FOLDED], 1
+    or      dword [rbx + VW_GLOBAL_MASK], (VIS_GM_PATCH_W | VIS_GM_PATCH_W1)
     add     dword [rbx + VW_TENSORS_LOADED], 2
     mov     rax, [rsp + 88]
     add     rax, [rsp + 96]
@@ -3313,7 +3712,8 @@ vis_load_mmproj_gguf:
     jmp     .gg_ok
 
 .gg_p0_only:
-    ; Single tensor patch_embd: either already folded [1152,768] or interleaved [1152,1536]
+    ; Single tensor patch_embd: either 5D interleaved [16,16,2,3,1152] (folds -> complete)
+    ; or 4D split [16,16,3,1152] missing weight.1 (leaves patch_folded=0 -> incomplete).
     mov     eax, [rsp + 80]
     mov     ecx, 2
     cmp     eax, VIS_DT_F32
@@ -3322,13 +3722,14 @@ vis_load_mmproj_gguf:
 .gg_p0_ebw:
     imul    r9, rcx, (VIS_D_V * VIS_PATCH_DIM_FOLDED * 2)
     cmp     [rsp + 88], r9
-    jae     .gg_p0_interleaved
+    je      .gg_p0_interleaved
     imul    r9, rcx, (VIS_D_V * VIS_PATCH_DIM_FOLDED)
     cmp     [rsp + 88], r9
-    jb      .gg_ebounds
+    jne     .gg_ebounds
     mov     rdx, (VIS_D_V * VIS_PATCH_DIM_FOLDED)
     mov     ecx, eax
     call    _vis_convert_to_f16
+    or      dword [rbx + VW_GLOBAL_MASK], VIS_GM_PATCH_W
     inc     dword [rbx + VW_TENSORS_LOADED]
     mov     rax, [rsp + 88]
     add     [rbx + VW_TOTAL_SRC_BYTES], rax
@@ -3341,6 +3742,7 @@ vis_load_mmproj_gguf:
     test    eax, eax
     jnz     .gg_unmap_ret
     mov     dword [rbx + VW_PATCH_FOLDED], 1
+    or      dword [rbx + VW_GLOBAL_MASK], VIS_GM_PATCH_W
     inc     dword [rbx + VW_TENSORS_LOADED]
     mov     rax, [rsp + 88]
     add     [rbx + VW_TOTAL_SRC_BYTES], rax
@@ -3350,6 +3752,9 @@ vis_load_mmproj_gguf:
     jmp     .gg_unmap_ret
 .gg_ret_unknown:
     mov     eax, VIS_ERR_UNKNOWN_TENSOR
+    jmp     .gg_unmap_ret
+.gg_emismatch:
+    mov     eax, VIS_ERR_MISMATCH
     jmp     .gg_unmap_ret
 .gg_eformat:
     mov     eax, VIS_ERR_FORMAT
@@ -3370,7 +3775,7 @@ vis_load_mmproj_gguf:
 .gg_einval:
     mov     eax, VIS_ERR_INVALID
 .gg_ret:
-    add     rsp, 168
+    add     rsp, 248
     pop     r15
     pop     r14
     pop     r13

@@ -1498,6 +1498,7 @@ g_sampler_cfg: resb 32
 g_req_rng: resb 16
 g_presence_bitset: resb 31040
 g_kv_fp4_nope: resd 1
+g_gpu_poisoned: resd 1
 
 section .text
 ; Minimal stubs for unused engine externs referenced by serve_runtime.inc
@@ -1698,6 +1699,846 @@ _start:
             r = subprocess.run([exe, *bad], capture_output=True, text=True)
             self.assertEqual(r.returncode, 1, f"expected rc=1 for {bad}, got {r.returncode}")
             self.assertIn("Usage: voltasm", r.stdout, f"CLI parser did not reject {bad}: {r.stdout!r}")
+
+    @unittest.skipUnless(
+        shutil.which("nasm") and shutil.which("ld") and (REPO_ROOT / "build/nvrm.o").is_file(),
+        "requires nasm, ld, and build/nvrm.o",
+    )
+    def test_gpu_poison_sticky_flag_and_http_503_fail_closed(self):
+        # Links real build/nvrm.o + http_openai.inc to verify:
+        #   1. gpu_wait_u64 real timeout returns -1 and atomically latches g_gpu_poisoned = 1.
+        #   2. Subsequent gpu_wait_u64, gpu_dma_copy, gpu_submit_compute, gpu_submit_copy
+        #      immediately fail-closed (no 3s spin, no NULL g_active_gpu dereference).
+        #   3. HTTP server returns 200 on /health and "overload" 503 on HTTP_TOK_ERROR before
+        #      poisoning; once poisoned, /health, /v1/chat/completions, and /v1/completions
+        #      all return HTTP 503 with the exact server_error JSON body.
+        poison_asm = r"""
+bits 64
+default rel
+%include "http_openai.inc"
+
+global _start
+extern g_gpu_poisoned, gpu_wait_u64, gpu_dma_copy, gpu_submit_compute, gpu_submit_copy
+
+section .rodata
+s_model_id: db "voltasm-poison-test", 0
+
+section .bss
+alignb 64
+g_cfg:      resb HCFG_SIZE
+g_srv:      resb HSRV_SIZE
+g_req:      resb HREQ_SIZE
+g_ev:       resb HTOK_SIZE
+g_port_buf: resb 32
+alignb 8
+g_sem:      resq 1
+g_req_num:  resd 1
+
+section .text
+print_u32_nl:
+    lea     rdi, [rel g_port_buf + 24]
+    mov     byte [rdi], 10
+    mov     r8d, 10
+.d:
+    dec     rdi
+    xor     edx, edx
+    div     r8d
+    add     dl, '0'
+    mov     [rdi], dl
+    test    eax, eax
+    jnz     .d
+    lea     rdx, [rel g_port_buf + 25]
+    sub     rdx, rdi
+    mov     rsi, rdi
+    mov     edi, 1
+    mov     eax, SYS_write
+    syscall
+    ret
+
+_start:
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .die
+    lea     rbx, [rel g_cfg]
+    mov     dword [rbx + HCFG_BIND_IPV4_BE], HTTP_LOOPBACK_BE
+    mov     word  [rbx + HCFG_PORT], 0
+    mov     word  [rbx + HCFG_MAX_CONNS], 8
+    mov     qword [rbx + HCFG_MAX_BODY_BYTES], 65536
+    mov     dword [rbx + HCFG_HDR_TIMEOUT_MS], 5000
+    mov     dword [rbx + HCFG_BODY_TIMEOUT_MS], 5000
+    lea     rax, [rel s_model_id]
+    mov     [rbx + HCFG_MODEL_ID_PTR], rax
+    mov     dword [rbx + HCFG_MODEL_ID_LEN], 19
+    mov     dword [rbx + HCFG_FLAGS], HTTP_CFG_INSTALL_SIGNALS
+
+    lea     rdi, [rel g_srv]
+    mov     rsi, rbx
+    call    http_server_init
+    test    rax, rax
+    js      .die
+
+    movzx   eax, word [rel g_srv + HSRV_BOUND_PORT]
+    call    print_u32_nl
+
+.loop:
+    mov     eax, [rel g_gpu_poisoned]
+    or      [rel g_srv + HSRV_POISONED], eax
+    cmp     qword [rel http_sig_stop_flag], 0
+    jne     .done
+    lea     rdi, [rel g_srv]
+    mov     esi, 10
+    call    http_server_poll_once
+    lea     rdi, [rel g_srv]
+    lea     rsi, [rel g_req]
+    call    http_server_pop_request
+    cmp     eax, 1
+    jne     .loop
+
+    inc     dword [rel g_req_num]
+    cmp     dword [rel g_req_num], 1
+    je      .send_err                           ; req #1: transient non-poisoned 503
+
+    ; req #2: trigger real gpu_wait_u64 timeout -> sets sticky g_gpu_poisoned = 1!
+    mov     qword [rel g_sem], 0
+    lea     rdi, [rel g_sem]
+    mov     esi, 1
+    call    gpu_wait_u64
+    cmp     rax, -1
+    jne     .die
+    cmp     dword [rel g_gpu_poisoned], 1
+    jne     .die
+
+    ; Verify immediate fail-closed returns with NULL g_active_gpu (must NOT fault or spin!)
+    lea     rdi, [rel g_sem]
+    mov     esi, 1
+    call    gpu_wait_u64
+    cmp     rax, -1
+    jne     .die
+    xor     edi, edi
+    xor     esi, esi
+    mov     edx, 64
+    call    gpu_dma_copy
+    cmp     rax, -1
+    jne     .die
+    xor     edi, edi
+    mov     esi, 8
+    call    gpu_submit_compute
+    xor     edi, edi
+    mov     esi, 8
+    call    gpu_submit_copy
+
+    mov     eax, [rel g_gpu_poisoned]
+    or      [rel g_srv + HSRV_POISONED], eax
+
+.send_err:
+    lea     rax, [rel g_ev]
+    mov     ecx, [rel g_req + HREQ_CONN_IDX]
+    mov     [rax + HTOK_CONN_IDX], ecx
+    mov     ecx, [rel g_req + HREQ_CONN_GEN]
+    mov     [rax + HTOK_CONN_GEN], ecx
+    mov     dword [rax + HTOK_TOKEN_ID], 0
+    mov     dword [rax + HTOK_FLAGS], HTTP_TOK_ERROR
+    mov     dword [rax + HTOK_TEXT_LEN], 0
+    lea     rdi, [rel g_srv]
+    mov     rsi, rax
+    call    http_server_push_token
+    lea     rdi, [rel g_srv]
+    xor     esi, esi
+    call    http_server_poll_once
+    jmp     .loop
+
+.done:
+    lea     rdi, [rel g_srv]
+    call    http_server_destroy
+    xor     edi, edi
+    mov     eax, 231
+    syscall
+.die:
+    mov     edi, 9
+    mov     eax, 231
+    syscall
+"""
+        expected_poison = {
+            "error": {
+                "message": "GPU wait timed out; server is poisoned and requires restart",
+                "type": "server_error",
+            }
+        }
+        hdrs = {"Content-Type": "application/json"}
+        chat_body = json.dumps(
+            {"model": "voltasm-poison-test", "messages": [{"role": "user", "content": "hi"}]}
+        ).encode()
+        cmpl_body = json.dumps({"model": "voltasm-poison-test", "prompt": "hi"}).encode()
+        with tempfile.TemporaryDirectory() as td:
+            _, exe = _build_nasm_exe(
+                Path(td), "test_poison", poison_asm, extra_objs=(REPO_ROOT / "build/nvrm.o",)
+            )
+            proc = subprocess.Popen(
+                [str(exe)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            )
+            try:
+                port = int(proc.stdout.readline().strip())
+                base = f"http://127.0.0.1:{port}"
+                with urllib.request.urlopen(f"{base}/health", timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertEqual(json.loads(r.read().decode()), {"status": "ok"})
+
+                # Req #1: non-poisoned HTTP_TOK_ERROR -> generic overload 503
+                with self.assertRaises(urllib.error.HTTPError) as c1:
+                    urllib.request.urlopen(
+                        urllib.request.Request(f"{base}/v1/chat/completions", data=chat_body, headers=hdrs, method="POST"),
+                        timeout=5,
+                    )
+                try:
+                    self.assertEqual(c1.exception.code, 503)
+                    self.assertEqual(json.loads(c1.exception.read().decode())["error"]["type"], "overload")
+                finally:
+                    c1.exception.close()
+
+                # Req #2: real 3s GPU timeout -> poisons server & returns exact server_error 503
+                with self.assertRaises(urllib.error.HTTPError) as c2:
+                    urllib.request.urlopen(
+                        urllib.request.Request(f"{base}/v1/chat/completions", data=chat_body, headers=hdrs, method="POST"),
+                        timeout=10,
+                    )
+                try:
+                    self.assertEqual(c2.exception.code, 503)
+                    self.assertEqual(json.loads(c2.exception.read().decode()), expected_poison)
+                finally:
+                    c2.exception.close()
+
+                # Subsequent /health, /v1/chat/completions, /v1/completions MUST fail-closed immediately (<1s)!
+                t0 = time.monotonic()
+                with self.assertRaises(urllib.error.HTTPError) as ch:
+                    urllib.request.urlopen(f"{base}/health", timeout=5)
+                try:
+                    self.assertEqual(ch.exception.code, 503)
+                    self.assertEqual(json.loads(ch.exception.read().decode()), expected_poison)
+                finally:
+                    ch.exception.close()
+
+                for ep, payload in (
+                    ("/v1/chat/completions", chat_body),
+                    ("/v1/completions", cmpl_body),
+                ):
+                    with self.assertRaises(urllib.error.HTTPError) as ce:
+                        urllib.request.urlopen(
+                            urllib.request.Request(f"{base}{ep}", data=payload, headers=hdrs, method="POST"),
+                            timeout=5,
+                        )
+                    try:
+                        self.assertEqual(ce.exception.code, 503)
+                        self.assertEqual(json.loads(ce.exception.read().decode()), expected_poison)
+                    finally:
+                        ce.exception.close()
+                self.assertLess(time.monotonic() - t0, 1.5, "poisoned server should fail closed immediately")
+            finally:
+                proc.terminate()
+                try:
+                    rc = proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    rc = proc.wait(timeout=5)
+                err_txt = proc.stderr.read()
+                proc.stdout.close()
+                proc.stderr.close()
+            self.assertEqual(rc, 0, f"poison harness exited {rc}: {err_txt}")
+
+    @unittest.skipUnless(shutil.which("nasm") and shutil.which("ld"), "requires nasm and ld")
+    def test_vision_loader_metadata_shape_and_per_slot_completeness(self):
+        # Exercises real vision_runtime.inc on synthetic GGUF & safetensors fixtures:
+        #   - clip.vision.* GGUF metadata mismatch rejection (all 8 geometry keys + INT32)
+        #   - exact tensor shape checks in BOTH GGUF ([in,out]) and safetensors ([out,in])
+        #   - missing / duplicate safetensors "shape" rejection & exact byte-length enforcement
+        #   - duplicate tensor rejection (same-file GGUF & cross-shard safetensors)
+        #   - vis_weights_is_complete per-slot bitmask check against spoofed total counts
+        def _gg_str(s):
+            b = s.encode("utf-8")
+            return struct.pack("<Q", len(b)) + b
+
+        def _make_gguf(path, kvs, tensors):
+            buf = bytearray(struct.pack("<4sIQQ", b"GGUF", 3, len(tensors), len(kvs)))
+            for k, vtype, val in kvs:
+                buf.extend(_gg_str(k))
+                buf.extend(struct.pack("<I", vtype))
+                buf.extend(struct.pack("<I" if vtype == 4 else "<i", val))
+            rel = 0
+            blobs = []
+            for name, dims, ggml_type, raw_bytes in tensors:
+                buf.extend(_gg_str(name))
+                buf.extend(struct.pack("<I", len(dims)))
+                for d in dims:
+                    buf.extend(struct.pack("<Q", d))
+                buf.extend(struct.pack("<IQ", ggml_type, rel))
+                blobs.append(raw_bytes)
+                rel += len(raw_bytes)
+            pad = (-len(buf)) & 31
+            buf.extend(b"\0" * pad)
+            for b in blobs:
+                buf.extend(b)
+            path.write_bytes(bytes(buf))
+
+        def _make_st(path, header_json_bytes, data_bytes):
+            path.write_bytes(struct.pack("<Q", len(header_json_bytes)) + header_json_bytes + data_bytes)
+
+        loader_asm = r"""
+bits 64
+default rel
+%include "vision_runtime.inc"
+
+global _start
+
+section .bss
+alignb 64
+g_w: resb VW_SIZE
+
+section .text
+; Usage:
+;   exe gguf <path>           -> exits (rc & 0xff)  (0=OK, 250=-6 MISMATCH, 253=-3 FORMAT, 252=-4 BOUNDS)
+;   exe st   <path> [path2]   -> loads 1 or 2 shards into same VisWeights; exits (rc & 0xff)
+;   exe complete              -> runs per-slot completeness unit checks; exits 0 on pass
+_start:
+    mov     r12, [rsp]                  ; argc
+    cmp     r12, 2
+    jb      .bad_arg
+    mov     r13, [rsp + 16]             ; argv[1]
+    cmp     byte [r13], 'g'
+    je      .mode_gguf
+    cmp     byte [r13], 's'
+    je      .mode_st
+    cmp     byte [r13], 'c'
+    je      .mode_complete
+.bad_arg:
+    mov     edi, 99
+    mov     eax, 231
+    syscall
+
+.mode_gguf:
+    cmp     r12, 3
+    jb      .bad_arg
+    lea     rdi, [rel g_w]
+    mov     rsi, [rsp + 24]
+    xor     edx, edx
+    call    vis_load_mmproj_gguf
+    mov     r14d, eax
+    test    r14d, r14d
+    jnz     .exit_rc
+    ; Single-tensor valid partial GGUF must set blk_masks[0]=1 and NOT report complete
+    cmp     word [rel g_w + VW_BLK_MASKS], 1
+    jne     .fail_mask
+    lea     rdi, [rel g_w]
+    call    vis_weights_is_complete
+    test    eax, eax
+    jnz     .fail_mask
+    jmp     .exit_rc
+
+.mode_st:
+    cmp     r12, 3
+    jb      .bad_arg
+    lea     rdi, [rel g_w]
+    mov     rsi, [rsp + 24]
+    xor     edx, edx
+    call    vis_load_safetensors_file
+    mov     r14d, eax
+    test    r14d, r14d
+    jnz     .exit_rc
+    cmp     r12, 4
+    jb      .st_chk_partial
+    lea     rdi, [rel g_w]
+    mov     rsi, [rsp + 32]
+    xor     edx, edx
+    call    vis_load_safetensors_file
+    mov     r14d, eax
+    jmp     .exit_rc
+.st_chk_partial:
+    cmp     word [rel g_w + VW_BLK_MASKS], 1
+    jne     .fail_mask
+    lea     rdi, [rel g_w]
+    call    vis_weights_is_complete
+    test    eax, eax
+    jnz     .fail_mask
+    jmp     .exit_rc
+
+.mode_complete:
+    ; 1. Valid complete table (333 tensors: 9 mandatory global slots + patch_folded + 27*12 blocks)
+    lea     rbx, [rel g_w]
+    mov     dword [rbx + VW_TENSORS_LOADED], 333
+    mov     dword [rbx + VW_BLOCKS_MASK], 0x07ffffff
+    mov     dword [rbx + VW_GLOBAL_MASK], VIS_GLOBAL_MAND_MASK
+    mov     dword [rbx + VW_PATCH_FOLDED], 1
+    xor     ecx, ecx
+.fill_blk:
+    cmp     ecx, VIS_NUM_BLOCKS
+    jae     .chk1
+    mov     word [rbx + VW_BLK_MASKS + rcx*2], VIS_BLK_ALL_MASK
+    inc     ecx
+    jmp     .fill_blk
+.chk1:
+    mov     rdi, rbx
+    call    vis_weights_is_complete
+    cmp     eax, 1
+    jne     .fail_c1
+
+    ; 2. Split GGUF table (also sets VIS_GM_PATCH_W1, count=334) -> still complete!
+    or      dword [rbx + VW_GLOBAL_MASK], VIS_GM_PATCH_W1
+    mov     dword [rbx + VW_TENSORS_LOADED], 334
+    mov     rdi, rbx
+    call    vis_weights_is_complete
+    cmp     eax, 1
+    jne     .fail_c2
+
+    ; 3. Spoofed count=334 & blocks_seen_mask=0x07ffffff, missing 1 block tensor (blk 13 bit 0) -> 0!
+    mov     word [rbx + VW_BLK_MASKS + 13*2], (VIS_BLK_ALL_MASK ^ 1)
+    mov     rdi, rbx
+    call    vis_weights_is_complete
+    test    eax, eax
+    jnz     .fail_c3
+    mov     word [rbx + VW_BLK_MASKS + 13*2], VIS_BLK_ALL_MASK
+
+    ; 4. Spoofed count=334 & all blk_masks set, missing 1 mandatory global slot (MRG_FC2_B) -> 0!
+    and     dword [rbx + VW_GLOBAL_MASK], ~VIS_GM_MRG_FC2_B
+    mov     rdi, rbx
+    call    vis_weights_is_complete
+    test    eax, eax
+    jnz     .fail_c4
+    or      dword [rbx + VW_GLOBAL_MASK], VIS_GM_MRG_FC2_B
+
+    ; 5. Spoofed count=333 & all masks set, patch_folded=0 (4D split GGUF missing weight.1) -> 0!
+    mov     dword [rbx + VW_PATCH_FOLDED], 0
+    mov     rdi, rbx
+    call    vis_weights_is_complete
+    test    eax, eax
+    jnz     .fail_c5
+
+    xor     r14d, r14d
+.exit_rc:
+    lea     rdi, [rel g_w]
+    call    vis_weights_close
+    movzx   edi, r14b
+    mov     eax, 231
+    syscall
+.fail_mask: mov r14d, 70
+            jmp .exit_rc
+.fail_c1:   mov r14d, 71
+            jmp .exit_rc
+.fail_c2:   mov r14d, 72
+            jmp .exit_rc
+.fail_c3:   mov r14d, 73
+            jmp .exit_rc
+.fail_c4:   mov r14d, 74
+            jmp .exit_rc
+.fail_c5:   mov r14d, 75
+            jmp .exit_rc
+"""
+        VIS_ERR_FORMAT = (-3) & 0xFF
+        VIS_ERR_BOUNDS = (-4) & 0xFF
+        VIS_ERR_MISMATCH = (-6) & 0xFF
+
+        good_kvs = [
+            ("clip.vision.block_count", 4, 27),
+            ("clip.vision.embedding_length", 4, 1152),
+            ("clip.vision.feed_forward_length", 4, 4304),
+            ("clip.vision.projection_dim", 4, 5120),
+            ("clip.vision.attention.head_count", 4, 16),
+            ("clip.vision.patch_size", 4, 16),
+            ("clip.vision.spatial_merge_size", 4, 2),
+            ("clip.vision.image_size", 4, 768),
+        ]
+        f32_1152 = b"\0" * (1152 * 4)
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            _, exe = _build_nasm_exe(tdp, "test_vis_loader", loader_asm)
+
+            def _run(*args):
+                return subprocess.run([str(exe), *args], capture_output=True, timeout=10).returncode
+
+            # Valid GGUF with all 8 matching clip.vision.* keys + 1 valid tensor
+            p_ok = tdp / "ok.gguf"
+            _make_gguf(p_ok, good_kvs, [("v.blk.0.ln1.weight", [1152], 0, f32_1152)])
+            self.assertEqual(_run("gguf", str(p_ok)), 0)
+
+            # Every single clip.vision.* key mismatch (plus INT32 wrong value) rejected with VIS_ERR_MISMATCH
+            for bad_k, bad_vt, bad_v in (
+                ("clip.vision.block_count", 4, 24),
+                ("clip.vision.block_count", 5, -1),
+                ("clip.vision.embedding_length", 4, 1024),
+                ("clip.vision.feed_forward_length", 4, 4096),
+                ("clip.vision.projection_dim", 4, 4096),
+                ("clip.vision.attention.head_count", 4, 12),
+                ("clip.vision.patch_size", 4, 14),
+                ("clip.vision.spatial_merge_size", 4, 4),
+                ("clip.vision.image_size", 4, 512),
+            ):
+                p = tdp / "bad_kv.gguf"
+                _make_gguf(p, [(bad_k, bad_vt, bad_v)], [])
+                self.assertEqual(_run("gguf", str(p)), VIS_ERR_MISMATCH, f"failed to reject {bad_k}={bad_v}")
+
+            # Wrong GGUF tensor shapes (transposed 2D, wrong 1D, wrong patch, orphan patch.1)
+            for label, tensors in (
+                ("transposed_qkv", [("v.blk.0.attn_qkv.weight", [3456, 1152], 1, b"\0" * (3456 * 1152 * 2))]),
+                ("wrong_1d", [("v.blk.0.ln1.weight", [1024], 0, b"\0" * (1024 * 4))]),
+                ("wrong_patch", [("v.patch_embd.weight", [14, 14, 3, 1152], 1, b"\0" * (14 * 14 * 3 * 1152 * 2))]),
+                ("orphan_patch1", [("v.patch_embd.weight.1", [16, 16, 3, 1152], 1, b"\0" * (16 * 16 * 3 * 1152 * 2))]),
+                ("dup_blk_slot", [
+                    ("v.blk.0.ln1.weight", [1152], 0, f32_1152),
+                    ("v.blk.0.ln1.weight", [1152], 0, f32_1152),
+                ]),
+                ("dup_patch0", [
+                    ("v.patch_embd.weight", [16, 16, 3, 1152], 1, b"\0" * (16 * 16 * 3 * 1152 * 2)),
+                    ("v.patch_embd.weight", [16, 16, 3, 1152], 1, b"\0" * (16 * 16 * 3 * 1152 * 2)),
+                ]),
+            ):
+                p = tdp / f"bad_{label}.gguf"
+                _make_gguf(p, good_kvs, tensors)
+                self.assertEqual(_run("gguf", str(p)), VIS_ERR_MISMATCH, f"failed to reject GGUF {label}")
+
+            # Safetensors valid shard + cross-shard duplicate rejection
+            st_ok = tdp / "ok.safetensors"
+            _make_st(
+                st_ok,
+                json.dumps({
+                    "model.visual.blocks.0.norm1.weight": {
+                        "dtype": "F32", "shape": [1152], "data_offsets": [0, len(f32_1152)],
+                    }
+                }).encode(),
+                f32_1152,
+            )
+            self.assertEqual(_run("st", str(st_ok)), 0)
+            self.assertEqual(_run("st", str(st_ok), str(st_ok)), VIS_ERR_MISMATCH)
+
+            # Safetensors missing/duplicate shape, wrong shapes, and oversized trailing byte_len
+            for label, hdr_bytes, payload, exp_rc in (
+                (
+                    "missing_shape",
+                    json.dumps({"model.visual.blocks.0.norm1.weight": {"dtype": "F32", "data_offsets": [0, 4608]}}).encode(),
+                    f32_1152,
+                    VIS_ERR_FORMAT,
+                ),
+                (
+                    "dup_shape_key",
+                    b'{"model.visual.blocks.0.norm1.weight":{"dtype":"F32","shape":[1152],"shape":[1152],"data_offsets":[0,4608]}}',
+                    f32_1152,
+                    VIS_ERR_FORMAT,
+                ),
+                (
+                    "transposed_qkv",
+                    json.dumps({"model.visual.blocks.0.attn.qkv.weight": {"dtype": "F16", "shape": [1152, 3456], "data_offsets": [0, 3456 * 1152 * 2]}}).encode(),
+                    b"\0" * (3456 * 1152 * 2),
+                    VIS_ERR_MISMATCH,
+                ),
+                (
+                    "wrong_1d",
+                    json.dumps({"model.visual.blocks.0.norm1.weight": {"dtype": "F32", "shape": [1024], "data_offsets": [0, 4096]}}).encode(),
+                    b"\0" * 4096,
+                    VIS_ERR_MISMATCH,
+                ),
+                (
+                    "wrong_5d_patch",
+                    json.dumps({"model.visual.patch_embed.proj.weight": {"dtype": "F16", "shape": [1152, 3, 1, 16, 16], "data_offsets": [0, 1152 * 768 * 2]}}).encode(),
+                    b"\0" * (1152 * 768 * 2),
+                    VIS_ERR_MISMATCH,
+                ),
+                (
+                    "trailing_bytes",
+                    json.dumps({"model.visual.blocks.0.norm1.weight": {"dtype": "F32", "shape": [1152], "data_offsets": [0, 4612]}}).encode(),
+                    b"\0" * 4612,
+                    VIS_ERR_BOUNDS,
+                ),
+            ):
+                p = tdp / f"bad_{label}.safetensors"
+                _make_st(p, hdr_bytes, payload)
+                self.assertEqual(_run("st", str(p)), exp_rc, f"failed to reject safetensors {label}")
+
+            # Per-slot completeness bitmask checks (spoofed total counts MUST fail!)
+            self.assertEqual(_run("complete"), 0)
+
+    @unittest.skipUnless(
+        shutil.which("nasm")
+        and shutil.which("ld")
+        and (REPO_ROOT / "build/qwen38_engine.o").is_file(),
+        "requires nasm, ld, and built engine objects",
+    )
+    def test_vision_dma_chunked_error_and_cache_no_poison(self):
+        # 1. Static guard: every vis_gpu_dma_*_chunked and gpu_dma_copy call in vision_engine.inc
+        #    must immediately check rax (test rax, rax + jnz/js).
+        ve_lines = (REPO_ROOT / "engine/qwen38/vision_engine.inc").read_text(encoding="utf-8").splitlines()
+        checked_calls = 0
+        for idx, line in enumerate(ve_lines):
+            stripped = line.split(";", 1)[0].strip()
+            if stripped in (
+                "call    vis_gpu_dma_h2d_chunked",
+                "call    vis_gpu_dma_d2h_chunked",
+                "call    gpu_dma_copy",
+            ):
+                nxt = [ve_lines[j].split(";", 1)[0].strip() for j in range(idx + 1, min(idx + 4, len(ve_lines)))]
+                self.assertTrue(
+                    len(nxt) >= 2 and nxt[0].startswith("test") and "rax, rax" in nxt[0]
+                    and (nxt[1].startswith("jnz") or nxt[1].startswith("js")),
+                    f"vision_engine.inc:{idx+1} unchecked DMA call: {stripped!r} -> {nxt}",
+                )
+                checked_calls += 1
+        self.assertGreaterEqual(checked_calls, 14)
+
+        # 2. Live execution linking real build/qwen38_engine.o against mock gpu_dma_copy:
+        #    (a) 6 MiB H2D fails on chunk 2 -> returns -1 immediately.
+        #    (b) 6 MiB D2H fails on chunk 2 -> returns -1 and leaves chunk 2 dst untouched.
+        #    (c) q38_vision_encode_all fails on D2H readback (7th DMA call) -> returns -1
+        #        AND does NOT insert into SHA-256 cache (vis_cache_get == 0).
+        #    (d) Control: when 7th DMA call succeeds -> returns 0 AND vis_cache_get == 1.
+        dma_asm = r"""
+bits 64
+default rel
+
+global _start
+global g_gpu, g_gpu1, g_peer_enabled, g_gpu_poisoned, g_gpu_wait_poll_fn
+global gpu_init, gpu_init_peer, gpu_set_active, gpu_alloc, gpu_free
+global gpu_submit_compute, gpu_submit_copy, gpu_wait_u64, gpu_fill_qmd_base, gpu_dma_copy
+global sys_write_str, sys_print_u64, sys_print_hex64
+global g_decode_raw, g_decode_compact
+
+extern vis_gpu_dma_h2d_chunked, vis_gpu_dma_d2h_chunked, q38_vision_encode_all
+extern vis_cache_init, vis_cache_get, vis_cache_destroy
+extern g_vis_xfer_va, g_vis_cache, g_vis_imgs, g_vis_readback_buf, g_vis_weights
+extern g_vis_n_images, g_dev, g_async_ce
+
+%define SYS_mmap 9
+%define SYS_exit_group 231
+
+section .bss
+alignb 64
+g_gpu:              resb 256
+g_gpu1:             resb 256
+g_mmio_dummy:       resb 4096
+g_peer_enabled:     resd 1
+g_gpu_poisoned:     resd 1
+g_decode_raw:       resd 1
+g_decode_compact:   resd 1
+alignb 8
+g_gpu_wait_poll_fn: resq 1
+g_dma_calls:        resd 1
+g_dma_fail_on:      resd 1
+g_out_ptr:          resq 1
+g_rgb_dummy:        resb 4096
+
+section .text
+gpu_init:
+gpu_init_peer:
+gpu_set_active:
+gpu_alloc:
+gpu_free:
+gpu_submit_compute:
+gpu_submit_copy:
+gpu_wait_u64:
+gpu_fill_qmd_base:
+sys_write_str:
+sys_print_u64:
+sys_print_hex64:
+    xor     eax, eax
+    ret
+
+gpu_dma_copy:
+    inc     dword [rel g_dma_calls]
+    mov     eax, [rel g_dma_fail_on]
+    test    eax, eax
+    jz      .ok
+    cmp     [rel g_dma_calls], eax
+    jne     .ok
+    mov     rax, -1
+    ret
+.ok:
+    xor     eax, eax
+    ret
+
+alloc_anon:
+    mov     rsi, rdi
+    xor     edi, edi
+    mov     edx, 3
+    mov     r10d, 0x22
+    mov     r8, -1
+    xor     r9d, r9d
+    mov     eax, SYS_mmap
+    syscall
+    cmp     rax, -4095
+    jae     .oom
+    ret
+.oom:
+    mov     edi, 88
+    mov     eax, SYS_exit_group
+    syscall
+
+_start:
+    ; Map staging (4 MiB) + 6 MiB src/dst + scratch GPU tables
+    mov     rdi, (4 << 20)
+    call    alloc_anon
+    mov     [rel g_vis_xfer_va], rax
+    mov     byte [rax], 0x5A                    ; distinct pattern in staging
+
+    mov     rdi, (6 << 20)
+    call    alloc_anon
+    mov     r12, rax                            ; 6 MiB host buf
+
+    ; (a) 6 MiB H2D: fail on chunk 2 -> returns -1 after exactly 2 calls
+    mov     dword [rel g_dma_calls], 0
+    mov     dword [rel g_dma_fail_on], 2
+    xor     edi, edi
+    mov     rsi, 0x10000000
+    mov     rdx, r12
+    mov     rcx, (6 << 20)
+    call    vis_gpu_dma_h2d_chunked
+    cmp     rax, -1
+    jne     .f1
+    cmp     dword [rel g_dma_calls], 2
+    jne     .f2
+
+    ; (b) 6 MiB D2H: chunk 2 sentinel 0xCC MUST NOT be overwritten when chunk 2 fails
+    mov     byte [r12 + (4 << 20)], 0xCC
+    mov     dword [rel g_dma_calls], 0
+    mov     dword [rel g_dma_fail_on], 2
+    xor     edi, edi
+    mov     rsi, r12
+    mov     rdx, 0x10000000
+    mov     rcx, (6 << 20)
+    call    vis_gpu_dma_d2h_chunked
+    cmp     rax, -1
+    jne     .f3
+    cmp     byte [r12 + (4 << 20)], 0xCC
+    jne     .f4
+
+    ; Wire minimal scratch device structs for q38_vision_encode_all (1 image: 32x32, N_p=4, N_m=1)
+    lea     rax, [rel g_mmio_dummy]
+    mov     [rel g_gpu + 88], rax               ; GPU_MMIO_PTR
+    mov     rdi, (8 << 20)
+    call    alloc_anon
+    mov     [rel g_dev + 8], rax                ; G_QMD_VA (covers slot 6016..6143)
+    mov     rdi, 0x10000
+    call    alloc_anon
+    mov     [rel g_dev + 16], rax               ; G_CTRL_VA
+    mov     qword [rel g_dev + 24], 0x10000000  ; G_WF16_VA (never deref'd by mock DMA)
+    mov     qword [rel g_dev + 32], 0x20000000  ; G_ACT_VA
+    mov     rdi, (2 << 20)
+    call    alloc_anon
+    mov     [rel g_async_ce + 48], rax          ; ACE_GPFIFO_VA
+    mov     rdi, 0x10000
+    call    alloc_anon
+    mov     [rel g_async_ce + 56], rax          ; ACE_PB_VA
+    lea     rax, [rel g_gpu]
+    mov     [rel g_async_ce + 80], rax          ; ACE_GPU_CTX
+    mov     qword [rel g_vis_weights + 0], 0x30000000
+    mov     [rel g_vis_readback_buf], r12
+
+    lea     rdi, [rel g_vis_cache]
+    mov     rsi, (1 << 20)
+    mov     edx, 16
+    call    vis_cache_init
+    test    eax, eax
+    jnz     .f5
+
+    ; Populate g_vis_imgs[0] (32x32 -> w_m=1, h_m=1, n_m=1, n_p=4)
+    mov     dword [rel g_vis_n_images], 1
+    lea     rbx, [rel g_vis_imgs]
+    lea     rax, [rel g_rgb_dummy]
+    mov     [rbx + 16], rax                     ; VI_RGB_PTR
+    mov     qword [rbx + 24], 32 * 32 * 3       ; VI_RGB_LEN
+    mov     dword [rbx + 32], 32                ; VI_W_IN
+    mov     dword [rbx + 36], 32                ; VI_H_IN
+    mov     dword [rbx + 40], 96                ; VI_STRIDE
+    mov     dword [rbx + 44], 32                ; VI_W_OUT
+    mov     dword [rbx + 48], 32                ; VI_H_OUT
+    mov     dword [rbx + 52], 1                 ; VI_W_M
+    mov     dword [rbx + 56], 1                 ; VI_H_M
+    mov     dword [rbx + 60], 1                 ; VI_N_M
+    mov     dword [rbx + 64], 4                 ; VI_N_P
+    mov     rax, 0x1122334455667788
+    mov     [rbx + 80], rax                     ; VI_SHA256
+
+    ; (c) Fail on 7th gpu_dma_copy (D2H readback after 6 H2D uploads in vis_run_single_image_gpu0!)
+    mov     dword [rel g_dma_calls], 0
+    mov     dword [rel g_dma_fail_on], 7
+    call    q38_vision_encode_all
+    test    rax, rax
+    jns     .f6
+    cmp     dword [rel g_dma_calls], 7
+    jne     .f7
+
+    ; SHA-256 cache MUST STILL BE A MISS (0) — failed readback must NEVER call vis_cache_put!
+    lea     rdi, [rel g_vis_cache]
+    lea     rsi, [rbx + 80]
+    mov     edx, 32
+    mov     ecx, 32
+    lea     r8,  [rel g_out_ptr]
+    xor     r9d, r9d
+    push    qword 0
+    call    vis_cache_get
+    add     rsp, 8
+    test    eax, eax
+    jnz     .f8
+
+    ; (d) Control: allow all DMAs to succeed -> encode returns 0 AND cache is now a HIT (1)!
+    mov     dword [rel g_dma_calls], 0
+    mov     dword [rel g_dma_fail_on], 0
+    call    q38_vision_encode_all
+    test    rax, rax
+    jnz     .f9
+    lea     rdi, [rel g_vis_cache]
+    lea     rsi, [rbx + 80]
+    mov     edx, 32
+    mov     ecx, 32
+    lea     r8,  [rel g_out_ptr]
+    xor     r9d, r9d
+    push    qword 0
+    call    vis_cache_get
+    add     rsp, 8
+    cmp     eax, 1
+    jne     .f10
+
+    lea     rdi, [rel g_vis_cache]
+    call    vis_cache_destroy
+    xor     edi, edi
+    mov     eax, SYS_exit_group
+    syscall
+
+.f1:  mov edi, 11
+      jmp .ex
+.f2:  mov edi, 12
+      jmp .ex
+.f3:  mov edi, 13
+      jmp .ex
+.f4:  mov edi, 14
+      jmp .ex
+.f5:  mov edi, 15
+      jmp .ex
+.f6:  mov edi, 16
+      jmp .ex
+.f7:  mov edi, 17
+      jmp .ex
+.f8:  mov edi, 18
+      jmp .ex
+.f9:  mov edi, 19
+      jmp .ex
+.f10: mov edi, 20
+.ex:
+      mov eax, SYS_exit_group
+      syscall
+"""
+        engine_objs = tuple(
+            REPO_ROOT / "build" / obj
+            for obj in (
+                "qwen38_engine.o",
+                "kernels_all_q38.o",
+                "gguf_qwen38.o",
+                "gguf_dflash2.o",
+                "safetensors_vfp6.o",
+                "tokenizer_gguf.o",
+                "syscalls.o",
+                "tokenizer.o",
+                "pretok.o",
+                "math.o",
+            )
+        )
+        with tempfile.TemporaryDirectory() as td:
+            _, exe = _build_nasm_exe(Path(td), "test_vis_dma", dma_asm, extra_objs=engine_objs)
+            res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
+            self.assertEqual(res.returncode, 0, f"vision DMA/cache test failed rc={res.returncode}: {res.stderr}")
 
 
 if __name__ == "__main__":

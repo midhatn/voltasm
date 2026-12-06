@@ -2743,6 +2743,8 @@ q38_batch_clone_slot_gpu:
     add     rdi, PR4_ACE_SEM_OFF
     mov     rsi, [rsp + rbx*8]
     call    gpu_wait_u64
+    test    rax, rax
+    js      .bcs_ret
     inc     ebx
     cmp     ebx, 2
     jl      .bcs_w
@@ -2757,6 +2759,7 @@ q38_batch_clone_slot_gpu:
     lea     rax, [rel g_pbt_slot_cseq]
     mov     dword [rax + r13*4], 0
 
+.bcs_ret:
     add     rsp, 32
     pop     r14
     pop     r13
@@ -3961,6 +3964,8 @@ q38_batch_forward_ragged:
     mov     rdi, [rbp + ACE_PB_VA]
     add     rdi, PR4_ACE_SEM_OFF
     call    gpu_wait_u64
+    test    rax, rax
+    js      .bfr_err
 
     ; Patch QMD 0 call_seq & optional constant-cache flush + tail QMD sem payload
     lea     rcx, [rel g_pbt_first_qmd]

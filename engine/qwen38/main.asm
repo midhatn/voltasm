@@ -13,7 +13,7 @@ default rel
 
 %include "constants.inc"
 
-extern g_ctx, gg_encode_prompt, tok_write_stdout
+extern g_ctx, gg_encode_prompt, tok_write_stdout, g_gpu_poisoned
 extern q38_gguf_load, q38_engine_init, q38_engine_reset, q38_forward_batch
 extern df2_gguf_load, q38_df2_ingest_tap_slice, q38_df2_begin_decode
 extern q38_df2_step, q38_df2_commit_meta, q38_df2_flush
@@ -1359,8 +1359,7 @@ _start:
     call    serve_run_openai_loop
     test    rax, rax
     js      .die
-    xor     edi, edi
-    call    sys_exit_group
+    jmp     .exit_ok
 .chk_bench_batch_mode:
     cmp     dword [rel g_bench_batch], 0
     je      .chk_bench_hgca_mode
@@ -1370,8 +1369,7 @@ _start:
     pop     rax
     test    eax, eax
     js      .die
-    xor     edi, edi
-    call    sys_exit_group
+    jmp     .exit_ok
 .chk_bench_hgca_mode:
     cmp     dword [rel g_bench_hgca], 0
     je      .chk_bench_loop_mode
@@ -1381,8 +1379,7 @@ _start:
     pop     rax
     test    eax, eax
     js      .die
-    xor     edi, edi
-    call    sys_exit_group
+    jmp     .exit_ok
 .chk_bench_loop_mode:
     cmp     dword [rel g_bench_loop], 0
     je      .chk_bench_pr7_mode
@@ -1392,8 +1389,7 @@ _start:
     pop     rax
     test    eax, eax
     js      .die
-    xor     edi, edi
-    call    sys_exit_group
+    jmp     .exit_ok
 .chk_bench_pr7_mode:
     cmp     dword [rel g_bench_pr7], 0
     je      .no_pr4_modes
@@ -1403,8 +1399,7 @@ _start:
     pop     rax
     test    eax, eax
     js      .die
-    xor     edi, edi
-    call    sys_exit_group
+    jmp     .exit_ok
 .no_pr4_modes:
 
     ; 2b. Load & smart-resize --image PPM files (no-op when text-only)
@@ -2222,8 +2217,7 @@ _start:
 %ifdef PROFILE_QMD
     call    q38_print_profile
 %endif
-    xor     edi, edi
-    call    sys_exit_group
+    jmp     .exit_ok
 
 ; --- Pure Prefill Benchmark Mode (--bench-pp B --bench-warm W --bench-iters N) ---
 .do_bench_pp:
@@ -2313,6 +2307,9 @@ _start:
 %ifdef PROFILE_QMD
     call    q38_print_profile
 %endif
+.exit_ok:
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .die
     xor     edi, edi
     call    sys_exit_group
 

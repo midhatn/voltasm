@@ -33,6 +33,7 @@ extern g_gpu1
 extern gpu_set_active
 extern gpu_alloc
 extern gpu_wait_u64
+extern g_gpu_poisoned
 
 ; --- Mirror nvrm.asm GPU_CTX_SIZE / offsets & alloc flags if not already defined ---
 %ifndef GPU_ALLOC_SYSMEM
@@ -643,6 +644,8 @@ ace_init_rank:
 ;   Includes SFENCE ordering around sysmem WC pushbuffer, GPFIFO, USERD, and MMIO.
 ; ============================================================================
 ace_submit:
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .ace_sub_poisoned
     push    r9
     push    r10
     call    ace_ctx_ptr
@@ -673,6 +676,7 @@ ace_submit:
     sfence
     pop     r10
     pop     r9
+.ace_sub_poisoned:
     ret
 
 ; ============================================================================
