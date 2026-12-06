@@ -110,7 +110,7 @@ make all prof examples
 # 2. Verify pure static ELF invariants (0 INTERP, 0 DYNAMIC, GNU_STACK RW, stripped) & ./voltasm --help
 make verify-static
 
-# 3. Run unit tests (118 tests incl. SM70 emulator, Ampere QMD v3.0, sandbox guard, Diamond-Loop, server, URC, Vision, HGCA & batching), examples, provenance & 168,960-slot audit
+# 3. Run unit tests (121 tests incl. SM70 emulator, Ampere QMD v3.0, sandbox guard, Diamond-Loop, server, URC, Vision, HGCA & batching), examples, provenance & 168,960-slot audit
 make test emu-ci audit-cpu hygiene
 
 # 4. (Optional) Independent CUDA 12.x NVIDIA differential oracle (fails closed if absent)
@@ -176,8 +176,8 @@ python3 toolchain/sass.py verify --arch SM70 build/nvlink.bin
 | `make prof` | Builds hardware QMDv02_02 nanosecond profiler ELF `build/voltasm-prof` (`-DPROFILE_QMD`) |
 | `make examples` | Builds bare-metal static NVRM/NVLink smoke ELFs `build/test_hello` & `build/test_nvlink` |
 | `make verify-static` | Asserts `0 INTERP`, `0 DYNAMIC`, `GNU_STACK RW`, non-empty `.rodata`, stripped ELF & `./voltasm --help` |
-| `make test` | Runs `118` unit/emulator/QMD/sandbox/loop/server/URC/HGCA/batch/tokenizer/auditor/231-kernel tests, `examples/*.sass` round-trips, and `tests/check_provenance.py` |
-| `make emu-ci` | Runs the `50`-test zero-GPU SM70 SASS emulator oracle, Ampere QMD v3.00 & Linux sandbox guard suite with `-W error` (`0` skipped) |
+| `make test` | Runs `121` unit/emulator/QMD/sandbox/loop/server/URC/HGCA/batch/tokenizer/auditor/231-kernel tests, `examples/*.sass` round-trips, and `tests/check_provenance.py` |
+| `make emu-ci` | Runs the `53`-test zero-GPU SM70 SASS emulator oracle, Ampere QMD v3.00 & Linux sandbox guard suite with `-W error` (`0` skipped) |
 | `make audit-cpu` | Zero-CUDA `168,960`-slot SM70 round-trip + all 3 CFG hazard auditors (`--disasm builtin`) |
 | `make audit` | Independent CUDA `12.x` `nvdisasm` differential oracle across all 3 auditors (`--disasm nvdisasm`) |
 | `make hygiene` | Verifies `LICENSE`/`NOTICE`, zero leaked paths/IPs/secrets, zero CRLF, valid relative doc links |

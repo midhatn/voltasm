@@ -628,6 +628,56 @@ class TestCapPolicyValidationAndLiveLinuxSandbox(unittest.TestCase):
                     p_live.kill()
                     p_live.wait(timeout=2.0)
 
+    def test_bool_schema_missing_exe_stall_preservation_and_shm_counter(self) -> None:
+        # Boolean schema_version=True (True == 1 in Python) must be rejected
+        with self.assertRaises(PolicyValidationError):
+            CapPolicy.from_dict({"schema_version": True, "name": "evil"})
+
+        # Missing explicit executable path fails closed with CapabilityEnforcementError
+        pol_pin = CapPolicy(
+            name="missing_exe",
+            pinned_executable_sha256="a" * 64,
+            landlock=LandlockSpec(enabled=False),
+        )
+        with self.assertRaises(CapabilityEnforcementError):
+            pol_pin.verify_executable("/nonexistent/voltasm/binary_does_not_exist")
+
+        # Non-timeout error (succeeded=False) must NOT reset consecutive_stalls to 0
+        pool = WorkerHealthPool(default_stall_threshold=2, default_cooldown_s=5.0)
+        l1 = pool.acquire("w-stall")
+        pool.release(l1, stalled=True, succeeded=False)
+        self.assertEqual(pool.snapshot("w-stall").consecutive_stalls, 1)
+        with self.assertRaises(ValueError):
+            pool.execute("w-stall", lambda: (_ for _ in ()).throw(ValueError("bad")))
+        self.assertEqual(pool.snapshot("w-stall").consecutive_stalls, 1)
+        # Subsequent stall reaches threshold=2 and trips OPEN
+        l2 = pool.acquire("w-stall")
+        pool.release(l2, stalled=True, succeeded=False)
+        self.assertEqual(pool.snapshot("w-stall").state, "OPEN")
+
+        # Timed-out sandboxed worker SHM reclamation increments registry.reclaimed_shm_count
+        pol_t = CapPolicy(
+            name="shm_cnt_test",
+            no_new_privs=True,
+            rlimits=RlimitSpec(as_bytes=1024 * 1024 * 1024, cpu_seconds=5, nofile=64),
+            landlock=LandlockSpec(enabled=False),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            shm_f = Path(td) / "timed_out.shm"
+            shm_f.write_bytes(b"orphan")
+            with WorkerRegistry(max_workers=4, max_per_owner=4) as reg:
+                res = run_sandboxed_subprocess(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    pol_t,
+                    timeout_s=0.1,
+                    registry=reg,
+                    slot_name="shm-counter-slot",
+                    shm_paths=[shm_f],
+                )
+                self.assertTrue(res.timed_out)
+                self.assertFalse(shm_f.exists())
+                self.assertEqual(reg.reclaimed_shm_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

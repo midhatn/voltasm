@@ -560,6 +560,39 @@ class TestAmperePushbufferAndSlm(unittest.TestCase):
         with self.assertRaises(QmdValidationError):
             decode_pushbuffer([nvm_inc_header(1, NVC7C0_SET_SHADER_LOCAL_MEMORY_A, 2), 0])
 
+    def test_negative_va_carveout_ordering_and_ptimer_bounds_rejected(self) -> None:
+        q3 = QmdV03_00()
+        with self.assertRaises(QmdValidationError):
+            q3.set_cbuf(0, 0x1000, -16)
+        with self.assertRaises(QmdValidationError):
+            q3.set_dependent(-256)
+        with self.assertRaises(QmdValidationError):
+            QmdV03_00(min_sm_config_smem=0).pack()
+        with self.assertRaises(QmdValidationError):
+            QmdV03_00(min_sm_config_smem=17, target_sm_config_smem=5, max_sm_config_smem=26).pack()
+        with self.assertRaises(QmdValidationError):
+            QmdV02_02(cwd_membar_type=2).pack()
+        with self.assertRaises(QmdValidationError):
+            QmdV02_02(min_sm_config_smem=0x19, target_sm_config_smem=0x11, max_sm_config_smem=0x19).pack()
+        with self.assertRaises(QmdValidationError):
+            configure_ptimer_profiling(q3, -16, 1)
+        with self.assertRaises(QmdValidationError):
+            configure_ptimer_profiling(q3, 0x1000, 1, sem_va=-4)
+        with self.assertRaises(QmdValidationError):
+            configure_ptimer_profiling(QmdV02_02(), 0x1000, 1, sem_va=0x2000, sem_payload=1 << 33)
+        with self.assertRaises(QmdValidationError):
+            pack_ptimer_record(-1, 1000)
+        with self.assertRaises(QmdValidationError):
+            pack_ptimer_record(1, -1)
+        with self.assertRaises(QmdValidationError):
+            calc_slm_non_throttled_per_tpc(16, warps_per_sm=0)
+        with self.assertRaises(QmdValidationError):
+            build_ampere_compute_pushbuffer(-256, 0x2000)
+        with self.assertRaises(QmdValidationError):
+            build_ampere_compute_pushbuffer(0x1000, -16)
+        with self.assertRaises(QmdValidationError):
+            build_ampere_compute_pushbuffer(0x1000, 0x2000, pcas2_action=0x10)
+
 
 class TestRandomizedQmdFuzz(unittest.TestCase):
     def test_random_v03_and_v02_lossless_roundtrip_100_cases(self) -> None:

@@ -24,7 +24,11 @@ for _p in (STAGE_ROOT / "toolchain", VOLTASM_ROOT / "toolchain"):
         sys.path.insert(0, str(_p))
 
 import codec  # noqa: E402
+import isa  # noqa: E402
 from emu_sm70 import (  # noqa: E402
+    K_CB,
+    K_IMM,
+    K_REG,
     ConstantMemory,
     DeadlockError,
     DecodeError,
@@ -561,29 +565,102 @@ class RealVoltasmKernelOracleTests(unittest.TestCase):
             self.assertGreater(len(prog), 0, f"empty kernel {name}")
             self.assertEqual(len(prog) * 16, len(img.code), f"truncated decode in {name}")
             for idx, di in enumerate(prog):
-                lo, hi = struct.unpack_from("<QQ", img.code, idx * 16)
-                ci = codec.decode(lo | (hi << 64), idx * 16, arch="SM70")
+                pc = idx * 16
+                lo, hi = struct.unpack_from("<QQ", img.code, pc)
+                ci = codec.decode(lo | (hi << 64), pc, arch="SM70")
                 c_ctrl = ci.control
                 c_no_yield = 0 if c_ctrl.yield_hint else 1
                 self.assertEqual(
                     (di.ctrl.stall, di.ctrl.no_yield, di.ctrl.wr, di.ctrl.rd, di.ctrl.wait, di.ctrl.reuse),
                     (c_ctrl.stall, c_no_yield, c_ctrl.wr, c_ctrl.rd, c_ctrl.wait, c_ctrl.reuse),
-                    f"ctrl diff at {name}+0x{idx * 16:x}",
+                    f"ctrl diff at {name}+0x{pc:x}",
                 )
                 self.assertEqual(
                     di.guard | (8 if di.guard_inv else 0),
                     ci.guard,
-                    f"guard diff at {name}+0x{idx * 16:x}",
+                    f"guard diff at {name}+0x{pc:x}",
                 )
                 e_base = "IDP" if di.op == "IDP4A" else di.op.split(".")[0]
                 c_base = ci.form.name.split(".")[0]
                 self.assertEqual(
                     e_base,
                     c_base,
-                    f"opcode diff at {name}+0x{idx * 16:x}: emu={di.op} codec={ci.form.name}",
+                    f"opcode diff at {name}+0x{pc:x}: emu={di.op} codec={ci.form.name}",
                 )
+                vals = ci.values
+                tmpl = ci.form.template
+                if "D" in vals:
+                    self.assertEqual(di.dst, vals["D"], f"dst diff at {name}+0x{pc:x}")
+                if "P" in vals:
+                    self.assertEqual(di.pdst, vals["P"], f"pdst diff at {name}+0x{pc:x}")
+                if "Q" in vals:
+                    self.assertEqual(di.psrc, vals["Q"], f"psrc diff at {name}+0x{pc:x}")
+                if "S" in vals:
+                    self.assertEqual(di.imm_a, vals["S"], f"special diff at {name}+0x{pc:x}")
+                if "O" in vals:
+                    exp_off = vals["O"] - (1 << 24) if (vals["O"] >> 23) else vals["O"]
+                    self.assertEqual(di.offset, exp_off, f"offset diff at {name}+0x{pc:x}")
+                if "T" in vals:
+                    self.assertEqual(di.target, ci.branch_target(), f"target diff at {name}+0x{pc:x}")
+                if "L" in vals:
+                    self.assertEqual(di.imm_a, vals["L"], f"lut diff at {name}+0x{pc:x}")
+                if "J" in vals:
+                    self.assertEqual(di.imm_b, vals["J"], f"shfl imm diff at {name}+0x{pc:x}")
+                src_regs = [s.reg for s in di.srcs if s.kind == K_REG]
+                src_imms = [s.imm for s in di.srcs if s.kind == K_IMM]
+                src_cbs = [(s.reg, s.imm) for s in di.srcs if s.kind == K_CB]
+                for rk in ("A", "B", "C"):
+                    if rk in vals:
+                        self.assertIn(vals[rk], src_regs, f"src {rk} diff at {name}+0x{pc:x}")
+                if "I" in vals:
+                    if ci.form.name.startswith(("P2R", "R2P")):
+                        self.assertEqual(di.imm_a, vals["I"], f"p2r/r2p mask diff at {name}+0x{pc:x}")
+                    else:
+                        self.assertIn(vals["I"], src_imms, f"imm diff at {name}+0x{pc:x}")
+                for ik in ("F", "H", "N"):
+                    if ik in vals:
+                        self.assertIn(vals[ik], src_imms, f"src {ik} diff at {name}+0x{pc:x}")
+                if "K" in vals:
+                    self.assertIn((0, vals["K"] * 4), src_cbs, f"cbuf diff at {name}+0x{pc:x}")
+                for neg_tok, key in (("-{A}", "A"), ("-{B}", "B"), ("-{C}", "C")):
+                    if neg_tok in tmpl:
+                        self.assertTrue(
+                            any(s.kind == K_REG and s.reg == vals[key] and s.neg for s in di.srcs),
+                            f"neg modifier diff on {neg_tok} at {name}+0x{pc:x}",
+                        )
+                for abs_tok, key in (("|{A}|", "A"), ("|{B}|", "B"), ("|{C}|", "C")):
+                    if abs_tok in tmpl:
+                        self.assertTrue(
+                            any(s.kind == K_REG and s.reg == vals[key] and s.abs for s in di.srcs),
+                            f"abs modifier diff on {abs_tok} at {name}+0x{pc:x}",
+                        )
             total_ins += len(prog)
         self.assertEqual(total_ins, expected_slots)
+
+        # Also cross-check all 168 SM70 ISA forms in isa.py directly (covering unused forms too)
+        sample_vals = {
+            "D": 12, "A": 14, "B": 16, "C": 18, "I": 0x12345678, "F": 0x3F800000,
+            "O": 0x20, "K": 0x160 // 4, "L": 0xCA, "H": 0x3210, "N": 7, "J": 5,
+            "T": 0x20, "P": 3, "Q": 4, "S": 33,
+        }
+        sm70_forms = [f for fl in isa.FORMS.values() for f in fl if "SM70" in f.arches]
+        self.assertGreaterEqual(len(sm70_forms), 168)
+        ctrl = codec.Control(stall=3, yield_hint=0, wr=2, rd=4, wait=0x15, reuse=0x3)
+        for form in sm70_forms:
+            vals = {k: sample_vals[k] for k in form.keys}
+            word = form.base | ctrl.word() | ((5 << 12) if form.guarded else 0)
+            for k, v in vals.items():
+                fld = isa.FIELDS[k]
+                word |= (v & ((1 << fld.width) - 1)) << fld.pos
+            di = decode_program(struct.pack("<QQ", word & ((1 << 64) - 1), word >> 64), base_pc=0x100)[0]
+            if "D" in vals:
+                self.assertEqual(di.dst, vals["D"], f"isa form {form.name} dst")
+            for neg_tok, key in (("-{A}", "A"), ("-{B}", "B"), ("-{C}", "C")):
+                if neg_tok in form.template:
+                    self.assertTrue(
+                        any(s.kind == K_REG and s.reg == vals[key] and s.neg for s in di.srcs),
+                        f"isa form {form.name} neg {neg_tok}",
+                    )
 
 
 class EmulatorInstructionAndSafetyTrapTests(unittest.TestCase):
@@ -1361,6 +1438,101 @@ class EmulatorInstructionAndSafetyTrapTests(unittest.TestCase):
         )
         with self.assertRaises(ScoreboardHazardError):
             Sm70Emulator(prog_bar6, check_scoreboard=True).run_cta(block=(32, 1, 1))
+
+    def test_wide_rz_stores_bundle_bounds_h2_imm_and_f2f_f16_rounding(self) -> None:
+        """Regression tests for RZ wide stores/HMMA, R254/R252 bundle overflow,
+        FP16x2 immediate swizzle isolation, and F2F.F16.F32 directed rounding modes.
+        """
+        out_va = 0x98_0000_0000
+        gmem = GlobalMemory()
+        gmem.map_region(out_va, b"\xAA" * 64, name="wide_rz_out")
+        cbuf = ConstantMemory()
+        cbuf.write_u64(0x160, out_va)
+        cbuf.write_u32(0x168, f32_to_u16(2.0) | (f32_to_u16(4.0) << 16))
+        cbuf.write_u32(0x16C, f32_to_u16(10.0) | (f32_to_u16(20.0) << 16))
+        cbuf.write_f32(0x170, 1.0 + 2**-12)  # strictly between FP16 0x3c00 and 0x3c01
+        cbuf.write_f32(0x174, 70000.0)       # exceeds FP16 max 65504.0 (0x7bff)
+
+        # (1) Legal STG.E.64/128 and STS.64/128 with RZ source must write all zeros (no IndexError)
+        #     and HMMA.884 with RZ in A/B/D must execute cleanly.
+        hmma_rz = _w(0x0236 | (7 << 12) | (255 << 16) | (255 << 24) | (255 << 32), 0x54FF | _ctrl(6))
+        # (2) HMUL2 / HADD2 / HFMA2 immediate forms with packed (0.5, 1.0) = 0x3C003800
+        #     (bits[61:60] == 3 must NOT trigger .H1_H1 swizzle!)
+        imm_h2 = f32_to_u16(0.5) | (f32_to_u16(1.0) << 16)
+        hmul2_imm = _w(0x0832 | (7 << 12) | (10 << 16) | (4 << 24) | (imm_h2 << 32), _ctrl(4))
+        hadd2_imm = _w(0x0830 | (7 << 12) | (11 << 16) | (4 << 24) | (imm_h2 << 32), _ctrl(4))
+        hfma2_imm = _w(0x0831 | (7 << 12) | (12 << 16) | (4 << 24) | (imm_h2 << 32), 5 | _ctrl(4))
+        # HFMA2 form=2 (0x431): R13 = R4.H0_H0 * R5 + (0.5, 1.0); bits[75:74]=2 must NOT neg/abs R5!
+        hfma2_f2 = _w(0x0431 | (7 << 12) | (13 << 16) | (4 << 24) | (imm_h2 << 32), 5 | (2 << 10) | _ctrl(4))
+        # (3) F2F.F16.F32 directed rounding: RP(1 + 2^-12)=0x3c01, RM(1 + 2^-12)=0x3c00,
+        #     RZ(70000.0)=0x7bff (65504.0), RN(70000.0)=0x7c00 (+inf)
+        f2f_rp = _w(0x0304 | (7 << 12) | (14 << 16) | (6 << 32), (2 << 20) | (1 << 11) | (2 << 14) | _ctrl(4))
+        f2f_rm = _w(0x0304 | (7 << 12) | (15 << 16) | (6 << 32), (2 << 20) | (1 << 11) | (1 << 14) | _ctrl(4))
+        f2f_rz_ovf = _w(0x0304 | (7 << 12) | (16 << 16) | (7 << 32), (2 << 20) | (1 << 11) | (3 << 14) | _ctrl(4))
+        f2f_rn_ovf = _w(0x0304 | (7 << 12) | (17 << 16) | (7 << 32), (2 << 20) | (1 << 11) | (0 << 14) | _ctrl(4))
+
+        prog = (
+            codec.assemble(
+                "IMAD.MOV.U32 R0, RZ, RZ, c[0x0][0x160] | stall=2\n"
+                "IMAD.MOV.U32 R1, RZ, RZ, c[0x0][0x164] | stall=2\n"
+                "IMAD.MOV.U32 R4, RZ, RZ, c[0x0][0x168] | stall=2\n"
+                "IMAD.MOV.U32 R5, RZ, RZ, c[0x0][0x16c] | stall=2\n"
+                "IMAD.MOV.U32 R6, RZ, RZ, c[0x0][0x170] | stall=2\n"
+                "IMAD.MOV.U32 R7, RZ, RZ, c[0x0][0x174] | stall=2\n"
+                "STG.E.64.SYS [R0+0x0], RZ | stall=4\n"
+                "STG.E.128.SYS [R0+0x10], RZ | stall=4\n"
+                "STS.64 [RZ+0x0], RZ | stall=4\n"
+                "STS.128 [RZ+0x10], RZ | stall=4\n",
+                arch="SM70",
+            )
+            + hmma_rz
+            + hmul2_imm
+            + hadd2_imm
+            + hfma2_imm
+            + hfma2_f2
+            + f2f_rp
+            + f2f_rm
+            + f2f_rz_ovf
+            + f2f_rn_ovf
+            + codec.assemble(
+                "STG.E.SYS [R0+0x20], R10 | stall=4\n"
+                "STG.E.SYS [R0+0x24], R11 | stall=4\n"
+                "STG.E.SYS [R0+0x28], R12 | stall=4\n"
+                "STG.E.SYS [R0+0x2c], R13 | stall=4\n"
+                "STG.E.SYS [R0+0x30], R14 | stall=4\n"
+                "STG.E.SYS [R0+0x34], R15 | stall=4\n"
+                "STG.E.SYS [R0+0x38], R16 | stall=4\n"
+                "STG.E.SYS [R0+0x3c], R17 | stall=4\n"
+                "EXIT | stall=5\n",
+                arch="SM70",
+            )
+        )
+        smem, _ = Sm70Emulator(prog, gmem=gmem, cbuf=cbuf).run_cta(block=(32, 1, 1))
+        self.assertEqual(gmem.read_raw(out_va, 8), b"\x00" * 8)
+        self.assertEqual(gmem.read_raw(out_va + 0x10, 16), b"\x00" * 16)
+        self.assertEqual(smem.read_bytes(0, 8), b"\x00" * 8)
+        self.assertEqual(smem.read_bytes(0x10, 16), b"\x00" * 16)
+
+        vals = struct.unpack("<8I", gmem.read_raw(out_va + 0x20, 32))
+        self.assertEqual((u16_to_f32(vals[0] & 0xFFFF), u16_to_f32(vals[0] >> 16)), (1.0, 4.0))
+        self.assertEqual((u16_to_f32(vals[1] & 0xFFFF), u16_to_f32(vals[1] >> 16)), (2.5, 5.0))
+        self.assertEqual((u16_to_f32(vals[2] & 0xFFFF), u16_to_f32(vals[2] >> 16)), (11.0, 24.0))
+        self.assertEqual((u16_to_f32(vals[3] & 0xFFFF), u16_to_f32(vals[3] >> 16)), (20.5, 41.0))
+        self.assertEqual(vals[4], 0x3C01)
+        self.assertEqual(vals[5], 0x3C00)
+        self.assertEqual(vals[6], 0x7BFF)
+        self.assertEqual(vals[7], 0x7C00)
+
+        # (4) High-register bundle boundary overflow (R254:R255 for .64, R252..R255 for .128) -> MisalignedRegError
+        for asm_line in ("LDG.E.64.SYS R254, [R0] | wr=0 stall=4", "LDG.E.128.SYS R252, [R0] | wr=0 stall=4"):
+            bad = codec.assemble(
+                "IMAD.MOV.U32 R0, RZ, RZ, c[0x0][0x160] | stall=2\n"
+                "IMAD.MOV.U32 R1, RZ, RZ, c[0x0][0x164] | stall=2\n"
+                + asm_line + "\nEXIT | wait=1 stall=5\n",
+                arch="SM70",
+            )
+            with self.assertRaises(MisalignedRegError, msg=asm_line):
+                Sm70Emulator(bad, gmem=gmem, cbuf=cbuf).run_cta(block=(1, 1, 1))
 
 
 if __name__ == "__main__":

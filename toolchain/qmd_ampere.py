@@ -437,9 +437,9 @@ class QmdV03_00:
     def set_cbuf(self, idx: int, addr: int, size: int, *, invalidate: bool = False) -> None:
         if not 0 <= idx < 8:
             raise QmdValidationError(f"constant buffer index {idx} out of range 0..7")
-        if (size & 0xF) != 0 or (size >> 4) > 0x1FFF:
+        if size < 0 or (size & 0xF) != 0 or (size >> 4) > 0x1FFF:
             raise QmdValidationError(
-                f"cbuf{idx} size {size:#x} must be 16B aligned and <= {0x1FFF << 4:#x}"
+                f"cbuf{idx} size {size:#x} must be non-negative, 16B aligned, and <= {0x1FFF << 4:#x}"
             )
         if addr < 0 or addr >= (1 << 49):
             raise QmdValidationError(f"cbuf{idx} addr {addr:#x} exceeds 49-bit VA")
@@ -465,9 +465,9 @@ class QmdV03_00:
         action: int = DEP_ACTION_INVALIDATE_COPY_SCHEDULE,
         prefetch: bool = False,
     ) -> None:
-        if child_qmd_va & 0xFF:
+        if child_qmd_va < 0 or (child_qmd_va & 0xFF) != 0:
             raise QmdValidationError(
-                f"dependent QMD VA {child_qmd_va:#x} must be 256-byte aligned"
+                f"dependent QMD VA {child_qmd_va:#x} must be non-negative and 256-byte aligned"
             )
         if (child_qmd_va >> 8) > 0xFFFFFFFF:
             raise QmdValidationError(
@@ -533,6 +533,18 @@ class QmdV03_00:
         if self.shared_memory_size < 0 or self.shared_memory_size > 0x3FFFF or (self.shared_memory_size & 0xFF) != 0:
             raise QmdValidationError(
                 f"shared_memory_size {self.shared_memory_size:#x} must be 256-byte aligned and <= 0x3ffff"
+            )
+        for label, code in (
+            ("min_sm_config_smem", self.min_sm_config_smem),
+            ("target_sm_config_smem", self.target_sm_config_smem),
+            ("max_sm_config_smem", self.max_sm_config_smem),
+        ):
+            if not 1 <= code <= 0x3F:
+                raise QmdValidationError(f"QMDv03_00 {label}={code} outside legal 6-bit range 1..63")
+        if not (self.min_sm_config_smem <= self.target_sm_config_smem <= self.max_sm_config_smem):
+            raise QmdValidationError(
+                f"SMEM carveout codes must satisfy min <= target <= max, got "
+                f"({self.min_sm_config_smem}, {self.target_sm_config_smem}, {self.max_sm_config_smem})"
             )
         if (
             self.local_mem_low_size < 0
@@ -925,6 +937,12 @@ class QmdV02_02:
             raise QmdValidationError(
                 f"expected QMD v2.2, got v{self.qmd_major_version}.{self.qmd_version}"
             )
+        if not 0 <= self.qmd_group_id <= 0x3F:
+            raise QmdValidationError(f"qmd_group_id={self.qmd_group_id:#x} outside 0..0x3f")
+        if self.cwd_membar_type not in (CWD_MEMBAR_L1_NONE, CWD_MEMBAR_L1_SYSMEMBAR, CWD_MEMBAR_L1_MEMBAR):
+            raise QmdValidationError(f"QMDv02_02 invalid cwd_membar_type={self.cwd_membar_type}")
+        if not 0 <= self.sass_version <= 0xFF:
+            raise QmdValidationError(f"sass_version={self.sass_version:#x} outside 0..0xff")
         gx, gy, gz = self.grid
         if gx <= 0 or gy <= 0 or gz <= 0 or gy > 0xFFFF or gz > 0xFFFF or gx > 0xFFFFFFFF:
             raise QmdValidationError(f"invalid grid dimensions {self.grid}")
@@ -939,6 +957,18 @@ class QmdV02_02:
         if self.shared_memory_size < 0 or self.shared_memory_size > 0x3FFFF or (self.shared_memory_size & 0xFF) != 0:
             raise QmdValidationError(
                 f"shared_memory_size {self.shared_memory_size:#x} must be 256-byte aligned and <= 0x3ffff"
+            )
+        for label, code in (
+            ("min_sm_config_smem", self.min_sm_config_smem),
+            ("target_sm_config_smem", self.target_sm_config_smem),
+            ("max_sm_config_smem", self.max_sm_config_smem),
+        ):
+            if not 1 <= code <= 0x7F:
+                raise QmdValidationError(f"QMDv02_02 {label}={code} outside legal 7-bit range 1..127")
+        if not (self.min_sm_config_smem <= self.target_sm_config_smem <= self.max_sm_config_smem):
+            raise QmdValidationError(
+                f"SMEM carveout codes must satisfy min <= target <= max, got "
+                f"({self.min_sm_config_smem}, {self.target_sm_config_smem}, {self.max_sm_config_smem})"
             )
         if (
             self.local_mem_low_size < 0
@@ -1182,6 +1212,8 @@ def configure_ptimer_profiling(
     graphs: release0 writes {payload, 0, PTIMER_lo, PTIMER_hi} (16 bytes) and
     release1 updates the channel completion semaphore without host CPU stalls.
     """
+    if ts_record_va < 0 or ts_record_va >= (1 << 40):
+        raise QmdValidationError(f"PTIMER record VA {ts_record_va:#x} outside 40-bit VA range")
     if ts_record_va & 0xF:
         raise QmdValidationError(
             f"PTIMER 16-byte record VA {ts_record_va:#x} must be 16-byte aligned"
@@ -1202,9 +1234,14 @@ def configure_ptimer_profiling(
         qmd.release_membar_type = MEMBAR_FE_SYSMEMBAR
 
     if sem_va is not None:
+        if sem_va < 0 or sem_va >= (1 << 40):
+            raise QmdValidationError(f"semaphore VA {sem_va:#x} outside 40-bit VA range")
         if sem_va & 0x3:
             raise QmdValidationError(f"semaphore VA {sem_va:#x} must be 4-byte aligned")
         sp = ts_payload if sem_payload is None else sem_payload
+        max_sp = 0xFFFFFFFF if isinstance(qmd, QmdV02_02) else ((1 << 64) - 1)
+        if sp < 0 or sp > max_sp:
+            raise QmdValidationError(f"sem_payload {sp} out of legal range [0, {max_sp:#x}]")
         qmd.release1 = ReleaseDesc(
             enable=True,
             addr=sem_va,
@@ -1218,9 +1255,13 @@ def configure_ptimer_profiling(
 
 def pack_ptimer_record(payload: int, ptimer_ns: int) -> bytes:
     """Encode a hardware 16-byte FOUR_WORDS release record {payload, 0, ts_lo, ts_hi}."""
+    if payload < 0 or payload > 0xFFFFFFFF:
+        raise QmdValidationError(f"PTIMER payload {payload} outside 32-bit unsigned range")
+    if ptimer_ns < 0 or ptimer_ns >= (1 << 64):
+        raise QmdValidationError(f"PTIMER timestamp {ptimer_ns} outside 64-bit unsigned range")
     return struct.pack(
         "<IIII",
-        payload & 0xFFFFFFFF,
+        payload,
         0,
         ptimer_ns & 0xFFFFFFFF,
         (ptimer_ns >> 32) & 0xFFFFFFFF,
@@ -1376,6 +1417,10 @@ def calc_slm_non_throttled_per_tpc(
     """
     if local_per_lane < 0:
         raise QmdValidationError(f"negative local_per_lane={local_per_lane}")
+    if warps_per_sm <= 0 or sms_per_tpc <= 0:
+        raise QmdValidationError(
+            f"warps_per_sm={warps_per_sm} and sms_per_tpc={sms_per_tpc} must be positive"
+        )
     per_warp = ((local_per_lane * 32) + 0x1FF) & ~0x1FF
     per_tpc = ((per_warp * warps_per_sm * sms_per_tpc) + 0x7FFF) & ~0x7FFF
     return per_tpc
@@ -1406,10 +1451,18 @@ def build_ampere_compute_pushbuffer(
         raise QmdValidationError(
             "subchannel 0 is reserved for GPFIFO; Ampere 0xC7C0 requires subchannel 1"
         )
-    if qmd_gpu_va & 0xFF:
-        raise QmdValidationError(f"qmd_gpu_va {qmd_gpu_va:#x} must be 256-byte aligned")
+    if qmd_gpu_va < 0 or (qmd_gpu_va & 0xFF) != 0:
+        raise QmdValidationError(
+            f"qmd_gpu_va {qmd_gpu_va:#x} must be non-negative and 256-byte aligned"
+        )
     if (qmd_gpu_va >> 8) > 0xFFFFFFFF:
         raise QmdValidationError(f"qmd_gpu_va {qmd_gpu_va:#x} exceeds 40-bit PCAS window")
+    if local_mem_va < 0 or local_mem_va >= (1 << 49):
+        raise QmdValidationError(f"local_mem_va {local_mem_va:#x} outside 49-bit VA range")
+    if not 0 <= pcas2_action <= 0xF:
+        raise QmdValidationError(f"pcas2_action {pcas2_action:#x} outside 4-bit range 0..0xf")
+    if not 0 <= shared_window_hi <= 0x1FFFF or not 0 <= local_window_hi <= 0x1FFFF:
+        raise QmdValidationError("shared/local window hi must be 17-bit unsigned")
     if tpc_count <= 0:
         raise QmdValidationError(f"tpc_count must be positive, got {tpc_count}")
 
