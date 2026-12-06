@@ -220,6 +220,28 @@ def check_imad_wide_mem_latency(instructions, raw, start, end):
     return violations
 
 
+def check_adj_load_half2_wait(instructions, raw, start, end):
+    """Volta SM70 guard: disallow adjacent LDG/LDS(wr<6, stall<2) -> HADD2.F32/HFMA2/HMUL2 WAIT(1<<wr)."""
+    violations = []
+    for pc in range(start, end - 16, 16):
+        op = instructions[pc]
+        if not re.search(r"\b(?:LDG|LDS)\b", op):
+            continue
+        high = int.from_bytes(raw[pc + 8:pc + 16], "little")
+        wr = (high >> 46) & 7
+        stall = (high >> 41) & 15
+        if wr >= 6 or stall >= 2:
+            continue
+        nop = instructions[pc + 16]
+        if not re.search(r"\b(?:HADD2\.F32|HFMA2|HMUL2)\b", nop):
+            continue
+        nhigh = int.from_bytes(raw[pc + 24:pc + 32], "little")
+        nwait = (nhigh >> 52) & 63
+        if nwait & (1 << wr):
+            violations.append((hex(pc), op, wr, stall, hex(pc + 16), nop, nwait))
+    return violations
+
+
 def audit_blob(raw, entries, disasm_mode="auto", nvdisasm_override=None):
     """Audit a raw SM70 .rodata blob and kernel entry table."""
     assembly, backend = disassemble_sm70(
@@ -254,6 +276,11 @@ def audit_blob(raw, entries, disasm_mode="auto", nvdisasm_override=None):
         iw_viol = check_imad_wide_mem_latency(instructions, raw, start, end)
         if iw_viol:
             raise ValueError(f"{name} has IMAD.WIDE->LDG/STG <4c latency hazard: {iw_viol}")
+        adj_viol = check_adj_load_half2_wait(instructions, raw, start, end)
+        if adj_viol:
+            raise ValueError(
+                f"{name} has adjacent LDG/LDS(wr<6,stall<2)->HADD2.F32/HFMA2/HMUL2 wait hazard: {adj_viol}"
+            )
     return len(entries), len(instructions), len(raw), backend
 
 
@@ -271,7 +298,8 @@ def audit(obj, executable, disasm_mode="auto", nvdisasm_override=None):
     )
     print(f"{executable}: {n_kernels} kernels, {n_slots} SM70 slots, "
           f"{n_bytes} bytes, 0 illegal opcodes, 0 stall/yield errors, "
-          f"0 XU barrier reuses, 0 HADD2.F32/IADD3->FP32/IMAD.WIDE latency hazards!")
+          f"0 XU barrier reuses, 0 HADD2.F32/IADD3->FP32/IMAD.WIDE latency hazards, "
+          f"0 adj LDG/LDS->half2 wait hazards!")
 
 
 def main(argv=None):

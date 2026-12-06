@@ -5,7 +5,7 @@ and three-layer static hazard auditor targeting NVIDIA Volta (`SM70` / `GV100`) 
 Ampere (`SM86`).
 
 - **Zero external packages:** pure Python 3 stdlib (`nasm` and GNU `binutils` only when auditing `.o` ELF images).
-- **Zero CUDA required for CI:** `toolchain/sass.py`, `toolchain/audit_sass_sm70.py --disasm builtin`, and `toolchain/check_raw_sm70.py --disasm builtin` verify all **`183` kernels / `129,280` instruction slots / `2,068,480` bytes** directly on CPU.
+- **Zero CUDA required for CI:** `toolchain/sass.py`, `toolchain/audit_sass_sm70.py --disasm builtin`, and `toolchain/check_raw_sm70.py --disasm builtin` verify all **`183` kernels / `129,328` instruction slots / `2,069,248` bytes** directly on CPU.
 - **Optional independent NVIDIA oracle:** pass `--nvdisasm /path/to/cuda-12.x/bin/nvdisasm` (or `--disasm nvdisasm`) to require byte-exact agreement against NVIDIA's CUDA `12.x` `nvdisasm -b SM70 -hex` (note: CUDA `13.x` dropped `SM70` support from `nvdisasm`).
 
 ## ISA Coverage (Pinned in [`PROVENANCE.json`](PROVENANCE.json))
@@ -25,7 +25,7 @@ Ampere (`SM86`).
 | [`hazards.py`](hazards.py) | CFG fixpoint scoreboard/barrier analyzer, `.64.SYS`/`.128.SYS` & FP64 bundle validator, XU barrier reuse checker, tensor latency & bank advisory diagnostics |
 | [`images.py`](images.py) | Raw `.bin` and NASM ELF `.o` `.rodata` kernel-table reader |
 | [`sass.py`](sass.py) | CLI entrypoint (`asm`, `dis`, `verify`, `--arch SM70|SM86`, `--nvdisasm`, `--json`) |
-| [`audit_sass_sm70.py`](audit_sass_sm70.py) | Volta `.rodata` linked-ELF completeness, opcode/stall legality, XU barrier reuse, `HADD2.F32 <8c`, `IADD3->FP32 <5c`, and `IMAD.WIDE->LDG/STG <4c` auditor (`--disasm {auto,nvdisasm,builtin}`) |
+| [`audit_sass_sm70.py`](audit_sass_sm70.py) | Volta `.rodata` linked-ELF completeness, opcode/stall legality, XU barrier reuse, `HADD2.F32 <8c`, `IADD3->FP32 <5c`, `IMAD.WIDE->LDG/STG <4c`, and adjacent `LDG/LDS(wr<6,stall<2)->HADD2.F32/HFMA2/HMUL2` wait auditor (`--disasm {auto,nvdisasm,builtin}`) |
 | [`check_raw_sm70.py`](check_raw_sm70.py) | Volta full-CFG fixed-latency RAW auditor (`4c/6c/9c/12c` incl. FP64 `DMUL`/`DADD`/`DFMA`) and full-CFG fixpoint MIO `LDG`/`LDS`/`STG`/`STS` address & source WAR auditor (`--disasm {auto,nvdisasm,builtin}`) |
 | [`emu_sm70.py`](emu_sm70.py) | Zero-GPU 32-lane Volta `SM70` functional SASS warp emulator, independent decoder & ELF64 `.rodata` loader |
 | [`qmd_ampere.py`](qmd_ampere.py) | Bit-exact Ampere `NVC7C0_QMDV03_00` (`SM80`/`SM86`/`SM87`) & Volta `NVC3C0_QMDV02_02` builder, PTIMER ring, `warp_esr` enum & NVK pushbuffer helpers |

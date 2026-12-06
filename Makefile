@@ -153,7 +153,8 @@ emu-ci: $(BUILD)/kernels_all_q38.o
 		tests/test_qmd_ampere.py \
 		tests/test_sandbox_guard.py \
 		tests/test_sampler_x86.py \
-		tests/test_v100_ext_upgrades.py
+		tests/test_v100_ext_upgrades.py \
+		tests/test_kv_value_centering.py
 
 audit-cpu: $(BUILD)/kernels_all_q38.o voltasm
 	$(PYTHON) -B toolchain/sass.py verify --arch SM70 $(BUILD)/kernels_all_q38.o

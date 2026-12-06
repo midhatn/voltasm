@@ -1247,6 +1247,7 @@ k_pr7_flash_decode_fp16q_q8kv_sm70:
 ;     0x1b0 u64 k_norm_va        ([256] f32; 0 -> raw pre-normalized K)
 ;     0x1b8 u64 rope_cos_va      ([MAX_SEQ, 32] f32; 0 -> skip RoPE64)
 ;     0x1c0 u64 rope_sin_va      ([MAX_SEQ, 32] f32)
+;     0x1c8 u64 v_center_va      ([2, 256] f32 per-rank mu; 0 -> uncentered)
 ; ============================================================================
 align 256
 k_pr7_kv_pack_fp4_nope_sm70:
@@ -1443,6 +1444,18 @@ k_pr7_kv_pack_fp4_nope_sm70:
     S_NOP               CTRL_WAIT(32, 1)
 
 .pr7_kvp_vpack:
+    ; Optional per-channel V-mean centering: V' = V - mu[kh, d] iff c0[0x1c8] != 0
+    S_MOV_C0            R20, 0x1c8, CTRL_ALU(1)             ; v_center_va lo
+    S_MOV_C0            R21, 0x1cc, CTRL_ALU(6)             ; v_center_va hi
+    S_LOP3_R            R18, R20, R21, LOP3_OR, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_EQ, P0, R18, 0, CTRL_YLD(13)
+    S_BRA               .pr7_kvp_vraw, PRED_P0, CTRL_ALU(5)
+    S_IMAD_I            R22, R1, 256, R0, CTRL_ALU(6)       ; kh * 256 + d
+    S_IMAD_WIDE_U32_I   R20, R22, 4, R20, CTRL_ALU(6)       ; &mu[kh, d]
+    S_LDG_E             R22, R20, 0, CTRL_WR(0, 2)          ; mu[kh, d] (bar 0)
+    S_FSUB_R            R17, R17, R22, CTRL_WAIT(3, 6)      ; V' = V - mu (wait bar 0 + 1)
+
+.pr7_kvp_vraw:
     ; V Pack: All 8 warps (g32 = 0..7) -> FP4-E2M1
     S_FMAX_ABS_R        R18, RZ, R17, CTRL_WAIT(2, 6)
     PR7_WARP_MAX_F32    R18, R19

@@ -83,7 +83,7 @@ implemented, isolated, and evaluated via thermally-balanced 6-sample `ABBA` on D
 
 Running `toolchain/sass.py verify --arch SM70 build/kernels_all_q38.o` reports **`0` errors**,
 **`53` advisory warnings** (down from `97` after pruning `55` unconditionally dead kernels), and
-**`1,113` register-bank notes** (down from `1,453`) across `183` kernels / `129,280`
+**`1,113` register-bank notes** (down from `1,453`) across `183` kernels / `129,328`
 instruction slots.
 
 - **Cause:** `toolchain/hazards.py` performs conservative static fixpoint analysis without

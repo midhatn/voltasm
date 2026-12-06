@@ -3,7 +3,7 @@
 `voltasm` executes **Qwen3.8-27B** (`64` transformer layers: `48` Gated DeltaNet linear-attention
 layers + `16` full gated attention layers, `D = 5120`, `F = 17408`, `V = 248,320`, plus the
 `27`-block Vision Transformer) across **Dual NVIDIA Tesla V100-SXM2-16GB (`TP=2`)** using
-**`183` hand-assembled Volta `SM70` kernels** (`129,280` instruction slots = `2,068,480` bytes of
+**`183` hand-assembled Volta `SM70` kernels** (`129,328` instruction slots = `2,069,248` bytes of
 kernel `.rodata` across `29` kernel modules, `65.8%` of `3.00 MiB` `PROG_ARENA_BYTES` with
 `1,077,248 B` [`1.027 MiB`] headroom) orchestrated by a pure x86-64 NASM `QMDv02_02` graph
 runtime (`engine/qwen38/qwen38_engine.asm`).
@@ -139,10 +139,15 @@ Implemented in `engine/kernels/kernels_vision_sm70.asm` (`9` kernels),
   Default `Q8_0_64` RoPE/NoPE-isolated KV cache (`17.0 KiB/tok/GPU` -> `4.25 GiB/GPU` @ `256K`) +
   cooperative `IDP4A` FlashDecoding, opt-in `--kv-fp16q` (`k_pr7_flash_decode_fp16q_q8kv_sm70`,
   `HMMA.884` FP16-Q + `V`-byte register prefetch eliminating `IDP4A` Q-quantization error by `42.7×`),
-  and opt-in `--kv-fp4-nope` (`k_pr7_kv_pack_fp4_nope_sm70` + `k_pr7_flash_decode_q8rope_fp4nope_sm70`,
-  asymmetric `Q8` RoPE + `FP4` NoPE cutting KV VRAM by `41.18%` to `640 B/tok/layer` to fit native
-  `512K` (`524,288`) context on `2× V100-16GB`, with `v0.8.1` `B=1..8` fused K-RMSNorm/RoPE64 and
-  native `FP4-NoPE` Hybrid URC save/restore), paired with GPU FP64 modular RoPE (`--rope-fp64`),
+  and opt-in `--kv-fp4-nope` (`k_pr7_kv_pack_fp4_nope_sm70` + `k_pr7_flash_decode_q8rope_fp4nope_sm70`
+  + `k_flash_decode_q8_0_64_red_sm70`, asymmetric `Q8` RoPE + `FP4` NoPE cutting KV VRAM by `41.18%` to
+  `640 B/tok/layer` to fit native `512K` (`524,288`) context on `2× V100-16GB`, with `B=1..8` fused
+  K-RMSNorm/RoPE64, native `FP4-NoPE` Hybrid URC save/restore salted by active `kv_v_center` FNV-1a
+  hash, and optional per-channel `V`-mean centering via `kv_v_center.safetensors` [`64 KiB` `F32 [16,4,256]`,
+  `32 KiB/GPU` stored in `g_kv_v_center_va: resq 2` outside `g_dev`]: subtracts `mu` in KV pack and adds
+  `+mu` once in `k_flash_decode_q8_0_64_red_sm70` strictly after `1/l` normalization and before
+  `sigmoid(gate)` — zero inner-loop FLOPs, zero extra KV bytes, auto-loaded when present or controlled
+  via `--kv-v-center` / `--no-kv-v-center`), paired with GPU FP64 modular RoPE (`--rope-fp64`),
   pinned host embeddings (`--embed-host`), `FMNMX` `[-65504, 65504]` residual tap saturation guard
   (`k_pr7_tap_f32_to_f16_clamped_sm70`, `regs=40`), `FR-Spec` Qwen3.8 special-token pinning
   (`frspec_special_pin.inc`, `248044..248076`), `FastDivmod` (`k_pr7_fast_divmod_u32_sm70`), and opt-in
@@ -209,4 +214,4 @@ Implemented in `engine/kernels/kernels_vision_sm70.asm` (`9` kernels),
 | `kernels_fa2_256_sm70.asm` | 1 | `256`-wide FlashAttention-2 kernel (`-DB8_ATTN_HMMA=1` fallback) |
 | `kernels_gdn_ab_hmma_sm70.asm` | 1 | `HMMA.884` GDN intra-chunk attention products (`-DQ23_FUSED_GDN=0 -DB8_AB_HMMA=1` fallback) |
 | `kernels_gdn_decode_fused_sm70.asm` | 1 | 1-QMD fused 48-layer Gated DeltaNet decode micro-megakernel (`k_gdn_decode_fused_b8_sm70`) |
-| **Total** | **183** | **`129,280` 128-bit SM70 slots (`2,068,480 B` `.rodata`, `65.8%` of `3.00 MiB` arena, `1.027 MiB` free)** |
+| **Total** | **183** | **`129,328` 128-bit SM70 slots (`2,069,248 B` `.rodata`, `65.8%` of `3.00 MiB` arena, `1.027 MiB` free)** |

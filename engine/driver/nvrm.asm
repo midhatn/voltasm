@@ -988,10 +988,13 @@ gpu_fill_qmd_base:
     mov     dword [rbx + 14*4], 1
 
     ; Uniform 32KB SMEM / 96KB L1 carveout (smem_cfg = 9) on Volta (max = 0x19 = 96KB)
+    ; QMDv02_02 requires >= 0x400 B and 256-byte alignment (unaligned shmem truncates on GV100)
     cmp     r9d, 0x400
     jae     .smem_min_ok
     mov     r9d, 0x400
 .smem_min_ok:
+    add     r9d, 255
+    and     r9d, ~255
     mov     eax, 9                      ; 32KB SMEM / 96KB L1
     ; dw17: shmem[17:0] | (smem_cfg << 18) | (0x19 << 25)
     mov     ecx, r9d
