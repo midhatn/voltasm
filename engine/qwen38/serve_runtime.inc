@@ -32,13 +32,25 @@
 %ifndef PFX_SLF_PROMPT_END
 %define PFX_SLF_PROMPT_END  (1 << 3)
 %endif
+%ifndef SCFG_TEMPERATURE
+%define SCFG_TEMPERATURE        0
+%define SCFG_TOP_P              4
+%define SCFG_TOP_K              8
+%define SCFG_PRESENCE_PENALTY   12
+%define SCFG_SEED               16
+%define SCFG_FLAGS              24
+%endif
 
 ; External symbols from tokenizer / engine / pr4_scale_runtime.inc
 extern tok_decode_to_buf
 extern gg_im_end, gg_tok_think_open, gg_tok_think_close, gg_tok_tool_open, gg_tok_tool_close
 extern g_serve_mode, g_pfx_budget_mib, g_pfx_active
 extern g_pfx_last_restore_ns, g_pfx_last_save_ns, g_pfx_last_cached_toks, g_pfx_last_slot_id
-extern q38_pfx_lookup_and_restore, q38_pfx_save_checkpoint, q38_pr4_shutdown
+extern q38_pfx_lookup_and_restore, q38_pfx_save_checkpoint, q38_pfx_save_checkpoint_async
+extern q38_pfx_async_fence, q38_async_kv_poll_hook, q38_pr4_shutdown
+extern g_pfx_last_df2_restored, g_df2_ring_synced, g_df2_last_prob_n_comm
+extern g_sampling_active, g_sampler_cfg, g_req_rng, g_presence_bitset
+extern pr7_rng_seed, pr7_presence_reset, pr7_presence_mark
 extern g_vis_inited, g_vis_mem_ptrs, g_vis_mem_lens, g_vis_img_paths, g_vis_n_images
 extern q38_vision_clear_request, q38_vision_get_hash_salt, _vis_mmap_ro
 extern g_loop_active, g_loop_req_t_override, g_loop_cd_mode
@@ -48,6 +60,9 @@ extern q38_loop_clip_prefill_chunk, q38_loop_ensure_compiled_t, q38_loop_on_toke
 section .rodata
 align 16
 m_srv_k_loopt: db "loop_t", 0
+align 4
+srv_f32_neg2:   dd 0xc0000000
+srv_f32_pos2:   dd 0x40000000
 srv_b64_lut:
     ; 128-byte ASCII -> 6-bit Base64 decode table (0xFF = invalid, 0xFE = '=' / whitespace)
     db 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFE,0xFE,0xFF,0xFF,0xFE,0xFF,0xFF ; 0..15
@@ -1777,11 +1792,12 @@ serve_handle_one_request:
     push    r13
     push    r14
     push    r15
-    ; Stack (104 B -> 16B aligned!):
+    ; Stack (120 B -> 16B aligned!):
     ;   [0]=conn_idx, [4]=conn_gen, [8]=n_prompt, [12]=restored_len, [16]=max_gen,
     ;   [20]=n_gen, [24]=ns_salt, [32]=t_req_start, [40]=ttft_ns, [48]=sem_ckpt_pos,
-    ;   [52]=parent_slot, [56]=finish_flags, [60]=use_df2, [64]=vis_ns
-    sub     rsp, 104
+    ;   [52]=parent_slot, [56]=finish_flags, [60]=use_df2, [64]=vis_ns,
+    ;   [104]=need_df2_flush, [108]=need_pe_save, [112]=req_wants_sampling
+    sub     rsp, 120
 
     mov     eax, [rel g_http_req + HREQ_CONN_IDX]
     mov     [rsp + 0], eax
@@ -1792,9 +1808,58 @@ serve_handle_one_request:
     mov     qword [rsp + 64], 0
     mov     dword [rsp + 72], 0
     mov     dword [rsp + 76], 0             ; client_aborted = 0
+    mov     dword [rsp + 104], 0            ; need_df2_flush = 0
+    mov     dword [rsp + 108], 0            ; need_pe_save = 0
+    mov     dword [rsp + 112], 0            ; req_wants_sampling = 0
+    mov     dword [rel g_sampling_active], 0
+    mov     dword [rel g_df2_ring_synced], 0
     mov     dword [rel g_loop_req_t_override], 0
     mov     qword [rel g_pfx_last_restore_ns], 0
     mov     qword [rel g_pfx_last_save_ns], 0
+    ; Item #3: Build per-request Pr7SamplerCfg, seed RNG & reset presence bitset!
+    movss   xmm0, [rel g_http_req + HREQ_TEMPERATURE]
+    movss   [rel g_sampler_cfg + SCFG_TEMPERATURE], xmm0
+    movss   xmm1, [rel g_http_req + HREQ_TOP_P]
+    movss   [rel g_sampler_cfg + SCFG_TOP_P], xmm1
+    mov     eax, [rel g_http_req + HREQ_TOP_K]
+    mov     [rel g_sampler_cfg + SCFG_TOP_K], eax
+    ; Clamp presence_penalty to [-2.0f, +2.0f] per OpenAI spec
+    movss   xmm2, [rel g_http_req + HREQ_PRESENCE_PENALTY]
+    ucomiss xmm2, xmm2
+    jp      .sho_pp_zero
+    maxss   xmm2, [rel srv_f32_neg2]
+    minss   xmm2, [rel srv_f32_pos2]
+    jmp     .sho_pp_st
+.sho_pp_zero:
+    xorps   xmm2, xmm2
+.sho_pp_st:
+    movss   [rel g_sampler_cfg + SCFG_PRESENCE_PENALTY], xmm2
+    mov     dword [rel g_sampler_cfg + SCFG_FLAGS], 0
+    ; Activate sampling iff temperature > 0.0f OR presence_penalty != 0.0f
+    xorps   xmm3, xmm3
+    ucomiss xmm0, xmm3
+    ja      .sho_samp_on
+    ucomiss xmm2, xmm3
+    jp      .sho_samp_done
+    je      .sho_samp_done
+.sho_samp_on:
+    mov     dword [rsp + 112], 1
+    test    dword [rel g_http_req + HREQ_FLAGS], HTTP_REQF_HAS_SEED
+    jz      .sho_rand_seed
+    mov     rsi, [rel g_http_req + HREQ_SEED]
+    jmp     .sho_do_seed
+.sho_rand_seed:
+    call    sys_clock_ns
+    mov     ecx, [rel g_http_req + HREQ_REQ_ID_NUM]
+    xor     rax, rcx
+    mov     rsi, rax
+.sho_do_seed:
+    mov     [rel g_sampler_cfg + SCFG_SEED], rsi
+    lea     rdi, [rel g_req_rng]
+    call    pr7_rng_seed
+    lea     rdi, [rel g_presence_bitset]
+    call    pr7_presence_reset
+.sho_samp_done:
 
     mov     rdi, [rel g_http_req + HREQ_RAW_BODY_PTR]
     mov     ecx, [rel g_http_req + HREQ_RAW_BODY_LEN]
@@ -1939,15 +2004,19 @@ serve_handle_one_request:
 
     ; --- Step D: Suffix Prefill (pos = restored_len .. n_prompt - 1) ---
 .sho_prefill_go:
-    ; Enable DFlash2 only on cold turns (restored_len == 0) so DFlash2's 5L KV ring is 100% populated!
+    ; Item #1: Enable DFlash2 on cold turns (restored_len == 0) OR warm URC hits with restored 5L KV ring!
     xor     eax, eax
     cmp     qword [rel cfg_df2_path], 0
     je      .sho_df2_set
     cmp     dword [rsp + 12], 0
-    jne     .sho_df2_set
+    je      .sho_df2_en
+    cmp     dword [rel g_pfx_last_df2_restored], 0
+    je      .sho_df2_set
+.sho_df2_en:
     mov     eax, 1
 .sho_df2_set:
     mov     [rsp + 60], eax
+    mov     [rel g_df2_ring_synced], eax
 
     ; Unified causal loop state init (text + multimodal): sync <think> state up to restored_len!
     call    q38_loop_reset_seq_empty
@@ -2002,6 +2071,14 @@ serve_handle_one_request:
     lea     rdi, [prompt_buf + rbx*4]
     mov     esi, eax
     call    q38_loop_clip_prefill_chunk
+    ; Enable sampling ONLY on the final prefill chunk producing Token 1 (prefix-chunking invariant seed!)
+    xor     ecx, ecx
+    lea     edx, [ebx + eax]
+    cmp     edx, r12d
+    jl      .sho_pp_sm_set
+    mov     ecx, [rsp + 112]
+.sho_pp_sm_set:
+    mov     [rel g_sampling_active], ecx
     push    rax
     lea     rdi, [prompt_buf + rbx*4]
     mov     esi, eax
@@ -2034,7 +2111,15 @@ serve_handle_one_request:
     mov     rdx, [rsp + 24]                 ; ns_salt
     mov     ecx, [rsp + 52]                 ; parent_slot
     mov     r8d, PFX_SLF_SEMANTIC
+    mov     eax, r12d
+    sub     eax, ebx
+    cmp     eax, 64
+    jbe     .sho_sem_async
     call    q38_pfx_save_checkpoint
+    jmp     .sho_sem_done
+.sho_sem_async:
+    call    q38_pfx_save_checkpoint_async
+.sho_sem_done:
     test    eax, eax
     js      .sho_pp_lp
     mov     [rsp + 52], eax                 ; becomes COW parent for prompt-end checkpoint!
@@ -2049,26 +2134,24 @@ serve_handle_one_request:
     call    sys_clock_ns
     sub     rax, [rsp + 32]
     mov     [rsp + 40], rax
+    mov     eax, [rsp + 112]
+    mov     [rel g_sampling_active], eax
 
-    ; Save Prompt-End checkpoint (PFX_SLF_PROMPT_END, exempt from Delta=2048!) unless we just saved <|im_end|> <=16 toks ago!
+    ; Decide whether Prompt-End checkpoint should run AFTER Token 1 wire emit!
+    mov     dword [rsp + 108], 0
     cmp     dword [rel g_pfx_active], 0
-    je      .sho_no_pe_save
+    je      .sho_pe_decided
     mov     eax, r12d
     sub     eax, [rsp + 72]
     cmp     dword [rsp + 72], 0
-    je      .sho_do_pe_save
+    je      .sho_pe_yes
     cmp     eax, 16
-    jbe     .sho_no_pe_save
-.sho_do_pe_save:
-    lea     rdi, [rel prompt_buf]
-    mov     esi, r12d
-    mov     rdx, [rsp + 24]
-    mov     ecx, [rsp + 52]
-    mov     r8d, PFX_SLF_PROMPT_END
-    call    q38_pfx_save_checkpoint
-.sho_no_pe_save:
+    jbe     .sho_pe_decided
+.sho_pe_yes:
+    mov     dword [rsp + 108], 1
+.sho_pe_decided:
 
-    ; --- Step E: Determine max_gen & Streaming Decode Loop ---
+    ; --- Step E: Determine max_gen & Emit Token 1 BEFORE Async KV Checkpoint (Item #2!) ---
     mov     eax, [rel g_http_req + HREQ_MAX_TOKENS]
     test    dword [rel g_http_req + HREQ_FLAGS], HTTP_REQF_HAS_MAX_TOKENS
     jnz     .sho_mg_set
@@ -2090,36 +2173,42 @@ serve_handle_one_request:
     mov     [rel srv_cur_cached_toks], ecx
     mov     dword [rel srv_cur_compl_toks], 0
     test    eax, eax
-    jz      .sho_send_done
+    jz      .sho_pe_before_done
 
-    ; Check if we should run DFlash2 speculative decode (cold turn + df2 enabled) or B=1 decode
-    cmp     dword [rsp + 60], 0
-    jne     .sho_df2_decode
-
-    ; --- Plain B=1 Streaming Decode Loop (61+ tok/s, 100% bit-exact!) ---
-.sho_b1_lp:
-    ; Check shutdown signal
-    cmp     qword [rel http_sig_stop_flag], 0
-    jne     .sho_send_done
-    ; Check EOS
+    ; Check EOS on Token 1 (r14d) BEFORE emitting over SSE
     lea     rax, [rel g_ctx]
     cmp     r14, [rax + CTX_EOS_1]
-    je      .sho_hit_eos
+    je      .sho_tok1_eos
     cmp     r14, [rax + CTX_EOS_2]
-    je      .sho_hit_eos
+    je      .sho_tok1_eos
     cmp     r14d, [rel srv_tok_im_end]
-    je      .sho_hit_eos
+    je      .sho_tok1_eos
 
-    ; Emit token r14d over HTTP/SSE immediately (with live usage counts for stop-sequence hits!)
+    ; EMIT TOKEN 1 IMMEDIATELY ON THE WIRE BEFORE CHECKPOINTING (0 ms checkpoint stall on TTFT!)
     inc     dword [rsp + 20]
     mov     eax, [rsp + 20]
     mov     [rel srv_cur_compl_toks], eax
+    cmp     dword [rel g_sampling_active], 0
+    je      .sho_t1_nomark
+    lea     rdi, [rel g_presence_bitset]
+    mov     esi, r14d
+    call    pr7_presence_mark
+.sho_t1_nomark:
     mov     edi, r14d
     mov     esi, [rsp + 0]
     mov     edx, [rsp + 4]
     call    srv_emit_token
 
-    ; Abort immediately if stop sequence triggered or client disconnected!
+    ; NOW save Prompt-End checkpoint (sync GDN+conv+DF2 ring+tail blk; completed KV streams ASYNC on COPY4!)
+    cmp     dword [rsp + 108], 0
+    je      .sho_after_pe_save
+    lea     rdi, [rel prompt_buf]
+    mov     esi, r12d
+    mov     rdx, [rsp + 24]
+    mov     ecx, [rsp + 52]
+    mov     r8d, PFX_SLF_PROMPT_END
+    call    q38_pfx_save_checkpoint_async
+.sho_after_pe_save:
     mov     edi, [rsp + 0]
     mov     esi, [rsp + 4]
     call    srv_conn_is_active
@@ -2130,9 +2219,63 @@ serve_handle_one_request:
     cmp     eax, [rsp + 16]
     jae     .sho_send_done
 
+    ; Branch: DFlash2 speculative decode (cold OR warm URC-DF2 hit!) vs Plain B=1 decode
+    cmp     dword [rsp + 60], 0
+    jne     .sho_df2_begin
+    jmp     .sho_b1_step
+
+.sho_tok1_eos:
+    mov     dword [rsp + 56], HTTP_TOK_FINISH_STOP
+.sho_pe_before_done:
+    cmp     dword [rsp + 108], 0
+    je      .sho_send_done
+    lea     rdi, [rel prompt_buf]
+    mov     esi, r12d
+    mov     rdx, [rsp + 24]
+    mov     ecx, [rsp + 52]
+    mov     r8d, PFX_SLF_PROMPT_END
+    call    q38_pfx_save_checkpoint_async
+    jmp     .sho_send_done
+
+    ; --- Plain B=1 Streaming Decode Loop ---
+.sho_b1_lp:
+    cmp     qword [rel http_sig_stop_flag], 0
+    jne     .sho_send_done
+    lea     rax, [rel g_ctx]
+    cmp     r14, [rax + CTX_EOS_1]
+    je      .sho_hit_eos
+    cmp     r14, [rax + CTX_EOS_2]
+    je      .sho_hit_eos
+    cmp     r14d, [rel srv_tok_im_end]
+    je      .sho_hit_eos
+
+    inc     dword [rsp + 20]
+    mov     eax, [rsp + 20]
+    mov     [rel srv_cur_compl_toks], eax
+    cmp     dword [rel g_sampling_active], 0
+    je      .sho_b1_nomark
+    lea     rdi, [rel g_presence_bitset]
+    mov     esi, r14d
+    call    pr7_presence_mark
+.sho_b1_nomark:
+    mov     edi, r14d
+    mov     esi, [rsp + 0]
+    mov     edx, [rsp + 4]
+    call    srv_emit_token
+
+    mov     edi, [rsp + 0]
+    mov     esi, [rsp + 4]
+    call    srv_conn_is_active
+    test    eax, eax
+    jz      .sho_log_metrics
+
+    mov     eax, [rsp + 20]
+    cmp     eax, [rsp + 16]
+    jae     .sho_send_done
+.sho_b1_step:
+    call    q38_async_kv_poll_hook
     mov     edi, r14d
     call    q38_loop_on_token
-    ; Forward next token at pos = ebx
     mov     [rel one_tok], r14d
     lea     rdi, [rel one_tok]
     mov     esi, 1
@@ -2144,46 +2287,19 @@ serve_handle_one_request:
     inc     ebx
     jmp     .sho_b1_lp
 
-    ; --- DFlash2 100%-Lossless Speculative Streaming Decode Loop (~180-230 tok/s!) ---
-.sho_df2_decode:
-    ; Check EOS on first token r14d (produced by prefill!)
-    lea     rax, [rel g_ctx]
-    cmp     r14, [rax + CTX_EOS_1]
-    je      .sho_df2_eos
-    cmp     r14, [rax + CTX_EOS_2]
-    je      .sho_df2_eos
-    cmp     r14d, [rel srv_tok_im_end]
-    je      .sho_df2_eos
-
-    ; Emit first token r14d immediately!
-    inc     dword [rsp + 20]
-    mov     eax, [rsp + 20]
-    mov     [rel srv_cur_compl_toks], eax
-    mov     edi, r14d
-    mov     esi, [rsp + 0]
-    mov     edx, [rsp + 4]
-    call    srv_emit_token
-
-    mov     edi, [rsp + 0]
-    mov     esi, [rsp + 4]
-    call    srv_conn_is_active
-    test    eax, eax
-    jz      .sho_log_metrics
-
-    mov     eax, [rsp + 20]
-    cmp     eax, [rsp + 16]
-    jae     .sho_send_done
-
+    ; --- DFlash2 Lossless Speculative Streaming Decode Loop (Greedy + Probabilistic!) ---
+.sho_df2_begin:
     mov     edi, r14d
     call    q38_loop_on_token
     mov     edi, r14d
     call    q38_sam_step_anchor
-    ; Exact ABI: q38_df2_begin_decode(edi = pos, esi = anchor_tok)
     mov     edi, ebx
     mov     esi, r14d
     call    q38_df2_begin_decode
+    mov     dword [rsp + 104], 1            ; need_df2_flush = 1 (deferred until AFTER [DONE]!)
 
 .sho_df2_lp:
+    call    q38_async_kv_poll_hook
     cmp     qword [rel http_sig_stop_flag], 0
     jne     .sho_df2_done
     mov     eax, [rsp + 16]
@@ -2208,6 +2324,10 @@ serve_handle_one_request:
     test    eax, eax
     js      .sho_err503
     mov     ebp, [rel g_df2_last_verify_b]  ; actual verify_B (1..8)
+    cmp     dword [rel g_sampling_active], 0
+    je      .sho_df2_cnt_ok
+    mov     ebp, [rel g_df2_last_prob_n_comm] ; exact lossless rejection commit count (1..verify_B)
+.sho_df2_cnt_ok:
 
     ; Exact lossless greedy acceptance loop (j = 0..verify_B-1, 1:1 with main.asm!)
     xor     r13d, r13d                      ; j = 0
@@ -2230,6 +2350,12 @@ serve_handle_one_request:
     inc     dword [rsp + 20]
     mov     ecx, [rsp + 20]
     mov     [rel srv_cur_compl_toks], ecx
+    cmp     dword [rel g_sampling_active], 0
+    je      .sho_df2_nomark
+    lea     rdi, [rel g_presence_bitset]
+    mov     esi, r14d
+    call    pr7_presence_mark
+.sho_df2_nomark:
     mov     edi, r14d
     call    q38_loop_on_token
     mov     edi, r14d
@@ -2271,9 +2397,12 @@ serve_handle_one_request:
     lea     eax, [r13d + 1]
     cmp     eax, ebp
     jge     .sho_df2_acc_dn
+    cmp     dword [rel g_sampling_active], 0
+    jne     .sho_df2_acc_nx
     lea     rdx, [rel df2_vids]
     cmp     r14d, [rdx + rax*4]             ; target_tok[j] == verify_ids[j+1]?
     jne     .sho_df2_acc_dn
+.sho_df2_acc_nx:
     inc     r13d
     jmp     .sho_df2_acc
 .sho_df2_acc_eos:
@@ -2307,7 +2436,6 @@ serve_handle_one_request:
     mov     dword [rsp + 56], HTTP_TOK_FINISH_STOP
     jmp     .sho_send_done
 .sho_df2_done:
-    call    q38_df2_flush
     cmp     dword [rsp + 76], 0
     jne     .sho_log_metrics
     jmp     .sho_send_done
@@ -2417,9 +2545,17 @@ serve_handle_one_request:
     call    http_server_poll_once
 
 .sho_cleanup:
+    ; Deferred post-[DONE] flush & async KV fence (0.0 ms added to wire TTFT or [DONE] tail!)
+    cmp     dword [rsp + 104], 0
+    je      .sho_cln_no_df2
+    call    q38_df2_flush
+.sho_cln_no_df2:
+    call    q38_pfx_async_fence
+    mov     dword [rel g_sampling_active], 0
+    mov     dword [rel g_df2_ring_synced], 0
     mov     dword [rel g_loop_req_t_override], 0
     call    srv_free_req_imgs
-    add     rsp, 104
+    add     rsp, 120
     pop     r15
     pop     r14
     pop     r13

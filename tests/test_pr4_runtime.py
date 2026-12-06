@@ -1490,6 +1490,13 @@ g_vis_n_images: resd 1
 g_loop_active: resd 1
 g_loop_req_t_override: resd 1
 g_loop_cd_mode: resd 1
+g_pfx_last_df2_restored: resd 1
+g_df2_ring_synced: resd 1
+g_df2_last_prob_n_comm: resd 1
+g_sampling_active: resd 1
+g_sampler_cfg: resb 32
+g_req_rng: resb 16
+g_presence_bitset: resb 31040
 
 section .text
 ; Minimal stubs for unused engine externs referenced by serve_runtime.inc
@@ -1501,6 +1508,12 @@ tok_decode_to_buf:
 write_f64_2dp:
 q38_pfx_lookup_and_restore:
 q38_pfx_save_checkpoint:
+q38_pfx_save_checkpoint_async:
+q38_pfx_async_fence:
+q38_async_kv_poll_hook:
+pr7_rng_seed:
+pr7_presence_reset:
+pr7_presence_mark:
 q38_pr4_shutdown:
 q38_vision_get_hash_salt:
 _vis_mmap_ro:

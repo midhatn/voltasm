@@ -92,6 +92,7 @@
 %define HTTP_REQF_HAS_TEMP          (1 << 6)
 %define HTTP_REQF_HAS_TOP_P         (1 << 7)
 %define HTTP_REQF_PREFILLED_THINK   (1 << 8)    ; prompt ends with <think> -> start in HDFA_THINK
+%define HTTP_REQF_HAS_PRES_PEN      (1 << 9)    ; request supplied presence_penalty
 
 ; --- Token Event Flags (HttpTokEvent.flags) ---
 %define HTTP_TOK_DONE               (1 << 0)
@@ -257,7 +258,7 @@
 %define HREQ_REQ_ID_NUM             132
 %define HREQ_RAW_BODY_PTR           136
 %define HREQ_RAW_BODY_LEN           144
-%define HREQ_RESERVED               152
+%define HREQ_PRESENCE_PENALTY       152         ; f32 presence_penalty (default 0.0f)
 %define HREQ_SIZE                   160
 
 ; --- HttpTokEvent Struct (64 bytes) ---
@@ -596,7 +597,8 @@ t_hdrs:                 db "content-length", 0, "transfer-encoding", 0, "connect
 t_top_keys:             db "messages", 0, "prompt", 0, "model", 0, "stream", 0, "stream_options", 0
                         db "max_tokens", 0, "max_completion_tokens", 0, "temperature", 0, "top_p", 0
                         db "top_k", 0, "seed", 0, "stop", 0, "tools", 0
-                        db "enable_thinking", 0, "start_in_think", 0, "chat_template_kwargs", 0, 0
+                        db "enable_thinking", 0, "start_in_think", 0, "chat_template_kwargs", 0
+                        db "presence_penalty", 0, 0
 t_roles:                db "system", 0, "developer", 0, "assistant", 0, "tool", 0, 0
 t_msg_keys:             db "role", 0, "content", 0, "tool_calls", 0, 0
 align 4
@@ -3020,6 +3022,7 @@ align 4
     dd .por_k_sopts - .por_jt, .por_k_maxtok - .por_jt, .por_k_maxcomp - .por_jt, .por_k_temp - .por_jt
     dd .por_k_topp - .por_jt, .por_k_topk - .por_jt, .por_k_seed - .por_jt, .por_k_stop - .por_jt
     dd .por_k_tools - .por_jt, .por_k_eth - .por_jt, .por_k_eth - .por_jt, .por_k_ctk - .por_jt
+    dd .por_k_prespen - .por_jt
 section .text
 .por_k_eth:
     cmp     byte [r13], 'n'
@@ -3132,6 +3135,10 @@ section .text
 .por_k_temp:
     lea     rdx, [r15 + HREQ_TEMPERATURE]
     mov     ecx, HTTP_REQF_HAS_TEMP
+    jmp     .por_f32
+.por_k_prespen:
+    lea     rdx, [r15 + HREQ_PRESENCE_PENALTY]
+    mov     ecx, HTTP_REQF_HAS_PRES_PEN
     jmp     .por_f32
 .por_k_topp:
     lea     rdx, [r15 + HREQ_TOP_P]

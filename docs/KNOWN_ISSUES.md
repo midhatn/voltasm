@@ -82,14 +82,14 @@ implemented, isolated, and evaluated via thermally-balanced 6-sample `ABBA` on D
 ## `K7` `[open]` — Advisory Scoreboard Warnings & Notes in `toolchain/sass.py`
 
 Running `toolchain/sass.py verify --arch SM70 build/kernels_all_q38.o` reports **`0` errors**,
-**`97` advisory warnings**, and **`1,453` register-bank notes** across `231` kernels / `168,960`
-instruction slots.
+**`97` advisory warnings**, and **`1,453` register-bank notes** across `238` kernels / `170,864`
+instruction slots (`+0` new warnings and `+0` new notes from the `7` new serving/microarch kernels).
 
 - **Cause:** `toolchain/hazards.py` performs conservative static fixpoint analysis without
   tracking predicate correlations or cross-iteration loop-entry barrier invariants in deeply
   double-buffered unrolled K-loops, and uses a conservative `24`-cycle tensor issue-window
   estimate (`TENSOR_LATENCY = 24`).
-- **Verification:** All `231` kernels pass `audit_sass_sm70.py` (`0` errors),
+- **Verification:** All `238` kernels pass `audit_sass_sm70.py` (`0` errors),
   `check_raw_sm70.py` (`0` CFG fixed-latency RAW errors, `0` CFG MIO addr/src WAR errors),
   and real Dual-V100 lossless text + vision + continuous-batching parity + `156.9 MiB` bitwise-deterministic GDN state checks.
   Refining predicate-correlated double-buffer tracking in `toolchain/hazards.py` to separate
@@ -116,12 +116,18 @@ instruction slots.
   states, per-slot `Q8_0_64` KV slices, and a `4 MiB` batch QMD arena (**`+2,224 MiB/GPU`** over
   `B=1` + `DFlash2`, totaling `14,892 MiB/GPU` on `V100-16GB`). When `--batch-max` is unset (`1`),
   extra batch VRAM allocation is **`0 MiB`**.
-- **`HGCA-Exact` DDR4 Thread Scaling:** On dual-socket Xeon E5-2695 v4 (`36C/72T`), host DDR4
-  bandwidth peaks at **`36` physical cores (`30.81 GB/s`, `9.26 ms` @ `L=16,384`)** rather than
-  `72` SMT threads (`22.09 GB/s`, `12.91 ms`) due to hyperthread/cross-NUMA contention. Also,
-  comparing `HGCA-Exact` FP32-Q attention against GPU `k_flash_decode_q8_0_64_idp4a_sm70` shows
-  `mean_abs_err = 0.003138` (`max_abs_err = 0.125774`) solely because the GPU `IDP4A` kernel
-  quantizes `Q` to INT8, whereas `HGCA-Exact` matches an exact FP64 reference to `< 1e-4`.
+- **`HGCA-Exact` DDR4 Thread Scaling & `Q8_0_64` `Q`-Quantization Fix (`--kv-fp16q`):** On
+  dual-socket Xeon E5-2695 v4 (`36C/72T`), host DDR4 bandwidth peaks at **`36` physical cores
+  (`30.81 GB/s`, `9.26 ms` @ `L=16,384`)** rather than `72` SMT threads (`22.09 GB/s`, `12.91 ms`)
+  due to hyperthread/cross-NUMA contention. The prior `IDP4A` INT8-query discrepancy against
+  `HGCA-Exact` (`max_abs_err = 0.125774`, `mean_abs_err = 0.003138`) is now **resolved via opt-in
+  `--kv-fp16q`** (`k_pr7_flash_decode_fp16q_q8kv_sm70`, `HMMA.884` FP16-Q + `V`-byte register
+  prefetch), which cuts live Layer-63 `max_abs_err` **`42.7×` (`0.125774 -> 0.002944`)** and
+  `mean_abs_err` **`15.8×` (`0.003138 -> 0.000199`)**, matches `--kv-fp16` `128/128` bit-exact,
+  and beats `--kv-q8` on `L=4015` `DFlash2` (`201.01` vs `193.76 tok/s`, `+3.7%`) and `L=16012`
+  prefill (`542.51` vs `535.27 tok/s`, `+1.4%`). Default `--kv-q8` remains `IDP4A` so pure `B=1`
+  long-context decode incurs zero regression (`66.57` vs `73.62 tok/s` `-9.6%` at `L=4015`,
+  `48.19` vs `65.69 tok/s` `-26.6%` at `L=16012` under `--kv-fp16q`).
 - **Single-Connection Loop in `--serve`:** The pure-NASM HTTP/1.1 server processes requests
   sequentially on a single worker loop (with non-blocking `poll` + Slowloris `408` timeouts,
   early GPU abort on `stop` / client disconnect, and multi-turn DDR4 Hybrid URC reuse) rather than
@@ -162,4 +168,20 @@ instruction slots.
   LM-head pass). `--loop-chase` is verified live on Dual-V100 in `--bench-loop` (`K5` SSM decay
   + `4`-tap conv1d mirror, `0.00e-6` error) and mixed into `pfx_set_namespace_salt`; fixed-`T`
   inference graphs execute all `T` passes directly rather than dynamically skipping deeper passes.
+
+---
+
+## `K11` `[documented]` — Non-512-Aligned Warm-URC Chunk Boundaries & Opt-In `v2` / `FP4-NoPE` Modes
+
+- **Chunk-Boundary FP16 Accumulation on Warm Prefix-Cache Hits:** When a cached `<|im_end|>`
+  checkpoint lands on an exact `512`-token prefill boundary (e.g., `cached_tokens = 1536`),
+  warm-URC `DFlash2` matches cold `DFlash2` and cold `B=1` `96/96` bit-exact across `--kv-fp16`,
+  `--kv-fp16q`, and `--kv-q8`. When a warm hit splits a `512`-token GDN chunk mid-block (e.g.,
+  `cached_tokens = 2762`), FP16 chunkwise WY accumulation order differs by `~1e-5` (1 ULP) vs
+  unsplit cold prefill, which can occasionally flip a near-tie greedy logit deep in a generation
+  while remaining `100%` bit-exact deterministic across repeated runs (`run1 == run2`).
+- **Backward Compatibility of `diamond-vfp6-v2` & `--kv-fp4-nope`:** Default checkpoints remain
+  `diamond-vfp6-v1` (zero change for existing checkpoints); `diamond-vfp6-v2` (`0x4800` scale-shifted
+  `INT8 g=64` via `tools/pr7_v2_codec.py`) and `--kv-fp4-nope` (asymmetric `Q8-RoPE + FP4-NoPE` KV
+  unlocking `--max-seq 524288` on `2× V100-16GB`) are opt-in and verified live via `--bench-pr7`.
 

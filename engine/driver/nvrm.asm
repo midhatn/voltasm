@@ -117,6 +117,7 @@ global gpu_alloc
 global gpu_submit_compute
 global gpu_submit_copy
 global gpu_wait_u64
+global g_gpu_wait_poll_fn
 global gpu_fill_qmd_base
 global gpu_dma_copy
 global sys_write_str
@@ -713,6 +714,17 @@ gpu_wait_u64:
     jae     .done
     pause
     inc     ecx
+    test    ecx, 0xff
+    jnz     .spin_chk_to
+    mov     rax, [rel g_gpu_wait_poll_fn]
+    test    rax, rax
+    jz      .spin_chk_to
+    sub     rsp, 8
+    push    rcx
+    call    rax
+    pop     rcx
+    add     rsp, 8
+.spin_chk_to:
     test    ecx, 0x3ffff
     jnz     .spin
     mov     edi, CLOCK_MONOTONIC
@@ -1837,6 +1849,10 @@ sys_print_hex64:
     syscall
     add     rsp, 32
     ret
+
+section .bss
+alignb 8
+g_gpu_wait_poll_fn: resq 1
 
 section .rodata
 str_gpu_timeout: db "[ERR] GPU wait timeout (3s)!", 10

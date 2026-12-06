@@ -307,10 +307,10 @@ emit_df2_f32_to_f16:
     push    rsi
     push    rdx
     mov     edx, edi
-    lea     rsi, [rel k_q19_f32_to_f16_5120_sm70]
+    lea     rsi, [rel k_pr7_tap_f32_to_f16_clamped_sm70]
     mov     ecx, 1
     mov     r8d, 256
-    mov     r9d, 32
+    mov     r9d, 40
     push    qword 0x400
     call    emit_qmd
     add     rsp, 8
@@ -318,6 +318,7 @@ emit_df2_f32_to_f16:
     pop     r8                                  ; dst_f16_va
     mov     [rdx + 0x160], r8
     mov     [rdx + 0x168], r9
+    mov     dword [rdx + 0x170], 0              ; default FMNMX [-65504, 65504] + NaN->0 clamp
     ret
 
 emit_df2_rd32_gemm:
@@ -1380,13 +1381,14 @@ build_df2_graphs:
 %endif
 .skip_sel_h:
 
-    ; Pre-convert [7, 5120] FP32 -> ACT_XF16_OFF FP16 once (~3 us) so LM-head avoids 320x redundant X F2F!
-    EMIT_Q  k_q19_f32_to_f16_5120_sm70, 7, 1, 256, 32, 0x400
+    ; Pre-convert [7, 5120] FP32 -> ACT_XF16_OFF FP16 once (~3 us) with FMNMX +-65504 clamp!
+    EMIT_Q  k_pr7_tap_f32_to_f16_clamped_sm70, 7, 1, 256, 40, 0x400
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_XF16_OFF]
     mov     [rdx + 0x160], r8                   ; dst_f16_va
     lea     r8, [rcx + DF2_NORM_F32_OFF + 20480] ; src_f32_va[1..7]
     mov     [rdx + 0x168], r8
+    mov     dword [rdx + 0x170], 0
     jmp     .p2c_lmh
 
 .p2c_rd32:
@@ -2024,6 +2026,9 @@ q38_df2_step:
     cmp     dword [rsp + 4], 1
     jle     .do_b1_plain_path
 
+    ; Under stochastic T>0 / presence_penalty sampling, always run full DFlash2 draft for exact q_j!
+    cmp     dword [rel g_sampling_active], 0
+    jne     .do_full_draft
     ; M8-SAM Phase-A & Top7LmsCtrl (--sam / --spec auto) decision hook (STRICT invariant: DFlash2 stays k=7!)
     mov     eax, [rel g_sam_enabled]
     or      eax, [rel g_spec_auto]
@@ -2152,11 +2157,18 @@ q38_df2_step:
     add     [rel g_df2_draft_ns], rcx
     mov     [rsp + 24], rax
 
+    cmp     dword [rel g_sampling_active], 0
+    jne     .draft_prob_sample
     mov     rsi, [rel g_dev + G_CTRL_VA]
     add     rsi, CTRL_DF2_VERIFY_OFF
     mov     rdi, [rsp + 8]
     mov     ecx, 8
     rep     movsd
+    jmp     .draft_done
+.draft_prob_sample:
+    mov     rdi, [rsp + 8]
+    mov     esi, [rsp + 4]
+    call    df2_sample_draft_block
 .draft_done:
 
     mov     r15d, [rsp + 4]
@@ -2176,6 +2188,8 @@ q38_df2_step:
     js      .step_ret
     jmp     .sp_after_ver
 .sp_stock_ver:
+    mov     edi, [rel g_sampling_active]
+    call    q38_sync_lmh_t20_mode
     cmp     r15d, [rel g_last_spec_patched_B]
     je      .sp_skip_pre
     lea     r9d, [r15d + 3]
@@ -2266,6 +2280,14 @@ q38_df2_step:
     mov     [rel g_df2_last_verify_ns], rax
     add     [rel g_df2_verify_ns], rax
 
+    cmp     dword [rel g_sampling_active], 0
+    je      .sp_greedy_red
+    mov     rdi, r14
+    mov     rsi, [rsp + 16]
+    mov     edx, r15d
+    call    df2_verify_reject_block
+    jmp     .step_ret
+.sp_greedy_red:
     mov     r8, [rel g_dev + G_CTRL_VA]
     add     r8, CTRL_OUT_OFF
     mov     r9, [rel g_dev + G_STRIDE + G_CTRL_VA]
@@ -2379,3 +2401,243 @@ q38_df2_flush:
     xor     eax, eax
 .fl_ret:
     ret
+
+; ============================================================================
+; PR #7 Item #3: Lossless Probabilistic DFlash2 Draft & Rejection Helpers
+; ============================================================================
+; df2_sample_draft_block(rdi = u32 verify_ids[8], esi = B in 2..8)
+df2_sample_draft_block:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 24                             ; 16B aligned!
+    mov     r12, rdi                            ; verify_ids
+    mov     eax, [rel g_df2_anchor_tok]
+    mov     [r12], eax                          ; verify_ids[0] = anchor
+    lea     r13d, [esi - 1]                     ; k_draft = B - 1 (1..7)
+    test    r13d, r13d
+    jle     .dsd_ret
+    ; DMA GPU 0 merged canonical draft Top-16 logits & IDs (448 B + 448 B) -> CTRL_VA
+    xor     edi, edi
+    call    gpu_set_active
+    mov     rdi, [rel g_dev + G_CTRL_VA]
+    add     rdi, CTRL_DF2_T16_VAL_OFF
+    mov     rsi, [rel g_dev + G_ACT_VA]
+    add     rsi, DF2_LOGITS_OFF
+    mov     edx, 448
+    call    gpu_dma_copy
+    mov     rdi, [rel g_dev + G_CTRL_VA]
+    add     rdi, CTRL_DF2_T16_ID_OFF
+    mov     rsi, [rel g_dev + G_ACT_VA]
+    add     rsi, (DF2_LOGITS_OFF + 0x1000)
+    mov     edx, 448
+    call    gpu_dma_copy
+    lfence
+    xor     ebx, ebx                            ; j = 0..k_draft-1
+.dsd_lp:
+    cmp     ebx, r13d
+    jge     .dsd_restore
+    mov     r14d, ebx
+    shl     r14d, 6                             ; j * 16 * 4 = j * 64
+    mov     r15d, ebx
+    imul    r15d, 80                            ; j * 20 * 4 = j * 80
+    lea     rax, [rel g_df2_draft_probs]
+    add     rax, r15
+    sub     rsp, 8
+    push    rax                                 ; [rsp+0] = out_probs (16B aligned!)
+    mov     rdi, [rel g_dev + G_CTRL_VA]
+    lea     rsi, [rdi + CTRL_DF2_T16_ID_OFF]
+    add     rdi, CTRL_DF2_T16_VAL_OFF
+    add     rdi, r14
+    add     rsi, r14
+    mov     edx, 16
+    lea     rcx, [rel g_sampler_cfg]
+    lea     r8,  [rel g_req_rng]
+    lea     r9,  [rel g_presence_bitset]
+    call    pr7_sample_top20
+    add     rsp, 16
+    mov     ebp, eax                            ; sampled draft token x
+    mov     [r12 + rbx*4 + 4], ebp              ; verify_ids[j + 1] = x
+    ; Copy 16 IDs -> g_df2_draft_ids[j*20..+15] and pad slots 16..19 with {0.0f, 0xFFFFFFFF}
+    mov     rsi, [rel g_dev + G_CTRL_VA]
+    add     rsi, CTRL_DF2_T16_ID_OFF
+    add     rsi, r14
+    lea     rdi, [rel g_df2_draft_ids]
+    add     rdi, r15
+    cld
+    mov     ecx, 16
+    rep     movsd
+    mov     dword [rdi + 0],  0xFFFFFFFF
+    mov     dword [rdi + 4],  0xFFFFFFFF
+    mov     dword [rdi + 8],  0xFFFFFFFF
+    mov     dword [rdi + 12], 0xFFFFFFFF
+    lea     rdi, [rel g_df2_draft_probs]
+    add     rdi, r15
+    xor     eax, eax
+    mov     [rdi + 64], eax
+    mov     [rdi + 68], eax
+    mov     [rdi + 72], eax
+    mov     [rdi + 76], eax
+    ; Tentatively mark x in g_presence_bitset (saving prior bit for reverse restore)
+    lea     rdi, [rel g_presence_bitset]
+    mov     esi, ebp
+    call    pr7_presence_has
+    lea     rcx, [rel g_df2_orig_pres]
+    mov     [rcx + rbx], al
+    lea     rdi, [rel g_presence_bitset]
+    mov     esi, ebp
+    call    pr7_presence_mark
+    inc     ebx
+    jmp     .dsd_lp
+.dsd_restore:
+    lea     r8, [rel g_presence_bitset]
+    lea     r9, [rel g_df2_orig_pres]
+    mov     ebx, r13d
+.dsd_rlp:
+    dec     ebx
+    js      .dsd_ret
+    cmp     byte [r9 + rbx], 0
+    jne     .dsd_rlp
+    mov     eax, [r12 + rbx*4 + 4]
+    cmp     eax, PR7_VOCAB_MAX
+    jae     .dsd_rlp
+    mov     ecx, eax
+    shr     eax, 6
+    and     ecx, 63
+    btr     [r8 + rax*8], rcx
+    jmp     .dsd_rlp
+.dsd_ret:
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; df2_verify_reject_block(rdi = verify_ids, rsi = out_ttoks, edx = B) -> eax = 0 OK / <0 err
+df2_verify_reject_block:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 104                            ; [rsp+0..79]=Pr7Df2RejectArgs (16B aligned!)
+    mov     r12, rdi                            ; verify_ids
+    mov     r13, rsi                            ; out_ttoks
+    mov     r14d, edx                           ; B (1..8)
+    ; Merge GPU 0 + GPU 1 target Top-20 -> G_CTRL_VA[0] + CTRL_T20_VAL/ID_OFF
+    mov     edi, r14d
+    call    q38_run_target_top20_merge
+    test    eax, eax
+    js      .dvr_ret
+    ; Materialize exact target_probs[0..B-1][0..19] with matching tentative presence bits
+    xor     ebx, ebx                            ; j = 0..B-1
+.dvr_plp:
+    cmp     ebx, r14d
+    jge     .dvr_prestore
+    test    ebx, ebx
+    jz      .dvr_no_mark
+    mov     ebp, [r12 + rbx*4]                  ; verify_ids[j]
+    lea     rdi, [rel g_presence_bitset]
+    mov     esi, ebp
+    call    pr7_presence_has
+    lea     rcx, [rel g_df2_orig_pres]
+    mov     [rcx + rbx - 1], al
+    lea     rdi, [rel g_presence_bitset]
+    mov     esi, ebp
+    call    pr7_presence_mark
+.dvr_no_mark:
+    mov     r15d, ebx
+    imul    r15d, 80                            ; j * 20 * 4
+    lea     rax, [rel g_df2_target_probs]
+    add     rax, r15
+    sub     rsp, 8
+    push    rax
+    mov     rdi, [rel g_dev + G_CTRL_VA]
+    lea     rsi, [rdi + CTRL_T20_ID_OFF]
+    add     rdi, CTRL_T20_VAL_OFF
+    add     rdi, r15
+    add     rsi, r15
+    mov     edx, 20
+    lea     rcx, [rel g_sampler_cfg]
+    xor     r8d, r8d                            ; rng = NULL (compute probs only!)
+    lea     r9,  [rel g_presence_bitset]
+    call    pr7_sample_top20
+    add     rsp, 16
+    inc     ebx
+    jmp     .dvr_plp
+.dvr_prestore:
+    lea     r8, [rel g_presence_bitset]
+    lea     r9, [rel g_df2_orig_pres]
+    lea     ebx, [r14d - 1]
+.dvr_rlp:
+    dec     ebx
+    js      .dvr_reject
+    cmp     byte [r9 + rbx], 0
+    jne     .dvr_rlp
+    mov     eax, [r12 + rbx*4 + 4]
+    cmp     eax, PR7_VOCAB_MAX
+    jae     .dvr_rlp
+    mov     ecx, eax
+    shr     eax, 6
+    and     ecx, 63
+    btr     [r8 + rax*8], rcx
+    jmp     .dvr_rlp
+.dvr_reject:
+    mov     [rsp + DF2R_VERIFY_IDS], r12
+    lea     rax, [rel g_df2_draft_probs]
+    mov     [rsp + DF2R_DRAFT_PROBS], rax
+    lea     rax, [rel g_df2_draft_ids]
+    mov     [rsp + DF2R_DRAFT_IDS], rax
+    lea     rax, [rel g_df2_target_probs]
+    mov     [rsp + DF2R_TARGET_PROBS], rax
+    mov     rax, [rel g_dev + G_CTRL_VA]
+    add     rax, CTRL_T20_ID_OFF
+    mov     [rsp + DF2R_TARGET_IDS], rax
+    lea     rax, [rel g_req_rng]
+    mov     [rsp + DF2R_RNG], rax
+    mov     [rsp + DF2R_OUT_COMMITTED], r13
+    mov     [rsp + DF2R_B], r14d
+    mov     dword [rsp + DF2R_K], 20
+    movss   xmm0, [rel g_sampler_cfg + SCFG_TEMPERATURE]
+    xorps   xmm1, xmm1
+    mov     eax, 1
+    ucomiss xmm0, xmm1
+    jbe     .dvr_gset
+    xor     eax, eax
+.dvr_gset:
+    mov     [rsp + DF2R_GREEDY_FLAG], eax
+    mov     dword [rsp + DF2R_PAD], 0
+    mov     qword [rsp + DF2R_RESERVED], 0
+    mov     rdi, rsp
+    call    pr7_df2_reject_sample
+    test    eax, eax
+    jle     .dvr_err
+    mov     [rel g_df2_last_prob_n_comm], eax
+    xor     eax, eax
+    jmp     .dvr_ret
+.dvr_err:
+    mov     eax, -1
+.dvr_ret:
+    add     rsp, 104
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+section .bss
+alignb 64
+g_df2_draft_probs:      resd 160
+g_df2_draft_ids:        resd 160
+g_df2_target_probs:     resd 160
+g_df2_orig_pres:        resb 8
+section .text

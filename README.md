@@ -8,13 +8,13 @@
 
 ## What voltasm Does
 
-`voltasm` builds a **`2.84 MiB` (`2,983,152 B`)** statically linked Linux x86-64 ELF64 multimodal
+`voltasm` builds a **`2.89 MiB` (`3,031,576 B`)** statically linked Linux x86-64 ELF64 multimodal
 inference engine and OpenAI-compatible HTTP/SSE server (`./voltasm`) directly from pure NASM
 assembly using **only `nasm` and `ld`**.
 It talks directly to `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia1`, and `/dev/nvidia-uvm`
 via raw Linux syscalls, drives Dual Tesla V100 GPUs over NVLink 2.0 + dedicated 5-PCE Async
-Copy Engines (`COPY4` / `NVC3B5`), and dispatches **`231` hand-assembled Volta `SM70` SASS
-kernels** (`168,960` instruction slots, `2.578 MiB` kernel `.rodata`) via hardware `QMDv02_02`
+Copy Engines (`COPY4` / `NVC3B5`), and dispatches **`238` hand-assembled Volta `SM70` SASS
+kernels** (`170,864` instruction slots, `2.607 MiB` kernel `.rodata`) via hardware `QMDv02_02`
 `DEPENDENT_QMD` graphs — paired with a zero-dependency Python 3 stdlib SASS assembler, decoder,
 and 3-layer static hazard auditor.
 
@@ -50,7 +50,11 @@ and 3-layer static hazard auditor.
   `image_url` (`data:` URI, local PPM, and agentic `crop_zoom` ROI), `usage.prompt_tokens_details.cached_tokens`,
   CORS, Slowloris `408` timeouts, and clean `SIGTERM`/`SIGINT` exit — backed by a `256K`-capable
   NUMA Node-0 DDR4 Hybrid Unified Radix Cache with **Layer-Wise Overlapped Dual-GPU `NVC3B5` Async DMA**
-  (`26.7–27.2 ms` restore, `89.8%–91.4%` warm hit rate, cutting multi-turn TTFT `276.6 -> 174.2 ms`).
+  plus **Warm-URC `DFlash2` 5-layer KV ring restore** (`244–393 tok/s` warm multi-turn speculative decode
+  instead of `75 tok/s` `B=1` fallback, `4.1×–5.0×` lower TTFT), **Async Wire-TTFT** (Token 1 emitted
+  before async `COPY4` KV checkpointing; `0.015 ms` last-token-to-`[DONE]` tail), and **real stochastic
+  sampling (`temperature`, `top_p`, `top_k`, `presence_penalty`, `seed`) + lossless probabilistic `DFlash2`
+  rejection sampling** (`temp=0` keeps 100% bit-exact greedy fast path).
 - **Project Diamond-Loop (`--loop-adapter`, `--loop-t 1..4`, `--loop-cd hidden`, `--bench-loop`):**
   11 new Volta `SM70` kernels (`kernels_q28_loop_adapter_sm70.asm`) run 80-SM/GPU (`160` SMs dual-GPU)
   persistent cooperative FP16 `v3.1`/`v4.1` loop adapters (`6.56×` faster than 1-SM FP32: `0.98 ms` vs
@@ -65,12 +69,19 @@ and 3-layer static hazard auditor.
   uneven draft verification (`4/4` bit-exact), and `0.49 ms` `ReplaySSM` rollback, paired with
   zero-libc `SYS_clone`+`futex` AVX2 `HGCA-Exact` host-RAM attention (`30.81 GB/s` at 36 physical
   cores) and silicon-lottery asymmetric `TP=2` auto-detection (`r >= 1.030` guard).
+- **SM70 Serving & Microarchitecture Upgrades (`kernels_pr7_v100_sm70.asm`, `tools/v100_ops_qa_gate.py`, `tools/pr7_v2_codec.py`):**
+  Adds `7` audited SM70 kernels (`k_pr7_top20_merge_sm70`, `FMNMX` `[-65504, 65504]` `DFlash2` tap clamp,
+  opt-in `--kv-fp16q` `HMMA.884` FP16-Q FlashDecode reducing Layer-63 `Q8_0_64` error `42.7×` and
+  eliminating `K9`, opt-in `--kv-fp4-nope` asymmetric `Q8-RoPE + FP4-NoPE` KV unlocking native **`512K`
+  (`524,288`) context on `2× V100-16GB`**, `FastDivmod`, and opt-in `diamond-vfp6-v2` `0x4800` scale-shifted
+  codec), `FR-Spec` Qwen3.8 special-token pinning (`248044..248076`), live `--bench-pr7` silicon self-test,
+  and `tools/v100_ops_qa_gate.py` (preflight, KLD self-consistency, live SSE gap probe & HF release audit).
 - **Zero-GPU Volta `SM70` Functional SASS Emulator, Ampere `SM80`/`SM86` QMD v3.00 & Linux Sandbox Guard:**
-  - [`toolchain/emu_sm70.py`](toolchain/emu_sm70.py) independently decodes all **`168,960 / 168,960` SM70 instruction slots** across all `231` NASM ELF `.rodata` kernels (`0` diffs vs `codec.py`) and functionally executes 32-lane Volta warps (`HMMA.884`, `BAR.SYNC`, ITS `BSSY`/`BSYNC`/`WARPSYNC`, FP64, non-FTZ FP16x2, 32-bank SMEM conflict counter, dynamic scoreboard hazard traps, and per-lane uninit/OOB/alignment traps) directly on CPU.
+  - [`toolchain/emu_sm70.py`](toolchain/emu_sm70.py) independently decodes all **`170,864 / 170,864` SM70 instruction slots** across all `238` NASM ELF `.rodata` kernels (`0` diffs vs `codec.py`) and functionally executes 32-lane Volta warps (`HMMA.884`, `BAR.SYNC`, ITS `BSSY`/`BSYNC`/`WARPSYNC`, FP64, non-FTZ FP16x2, 32-bank SMEM conflict counter, dynamic scoreboard hazard traps, and per-lane uninit/OOB/alignment traps) directly on CPU.
   - [`toolchain/qmd_ampere.py`](toolchain/qmd_ampere.py) and [`docs/AMPERE_SM80_SM86_PORTING.md`](docs/AMPERE_SM80_SM86_PORTING.md) provide bit-exact Ampere `NVC7C0_QMDV03_00` (`SM80`/`SM86`/`SM87`) and Volta `NVC3C0_QMDV02_02` (`SM70`) pack/unpack builders, hardware `reg_count >= max_gpr + 3` validation, SMEM carveout encoding, zero-CPU-stall `release0`/`release1` PTIMER profiling rings, `warp_esr[15:0]` enum decoding, and minimal NVK `0xC7C0` pushbuffer helpers.
   - [`tools/sandbox_guard.py`](tools/sandbox_guard.py) provides generation-pinned `{pid, pidfd, boot_uuid}` worker ownership with PID-reuse immunity and orphan SHM reclamation, 72-thread-safe circuit-breaker health slots, and declarative Linux `PR_SET_NO_NEW_PRIVS` / `RLIMIT_*` / Landlock LSM / SHA-256 subprocess isolation.
-- **`168,960 / 168,960` Strict 128-Bit SM70 Round-Trip (Gated on Every Push):** Every 128-bit
-  instruction word across all **`231` kernels** (`2,703,360 B` kernel `.rodata`, `31` kernel modules)
+- **`170,864 / 170,864` Strict 128-Bit SM70 Round-Trip (Gated on Every Push):** Every 128-bit
+  instruction word across all **`238` kernels** (`2,733,824 B` kernel `.rodata`, `32` kernel modules)
   decodes, prints, re-parses, and re-encodes bit-identically on CPU CI (zero CUDA required),
   matches NVIDIA CUDA `12.9.2` `nvdisasm -b SM70 -hex` 1:1, and passes all three static auditors
   with **`0` illegal opcodes, `0` stall/yield errors, `0` XU barrier reuses, and `0` CFG RAW/WAR
@@ -110,7 +121,7 @@ make all prof examples
 # 2. Verify pure static ELF invariants (0 INTERP, 0 DYNAMIC, GNU_STACK RW, stripped) & ./voltasm --help
 make verify-static
 
-# 3. Run unit tests (121 tests incl. SM70 emulator, Ampere QMD v3.0, sandbox guard, Diamond-Loop, server, URC, Vision, HGCA & batching), examples, provenance & 168,960-slot audit
+# 3. Run unit tests (150 tests incl. SM70 emulator, Ampere QMD v3.0, sandbox guard, sampler, Warm-URC DF2, Diamond-Loop, server, URC, Vision, HGCA & batching), examples, provenance & 170,864-slot audit
 make test emu-ci audit-cpu hygiene
 
 # 4. (Optional) Independent CUDA 12.x NVIDIA differential oracle (fails closed if absent)
@@ -176,9 +187,9 @@ python3 toolchain/sass.py verify --arch SM70 build/nvlink.bin
 | `make prof` | Builds hardware QMDv02_02 nanosecond profiler ELF `build/voltasm-prof` (`-DPROFILE_QMD`) |
 | `make examples` | Builds bare-metal static NVRM/NVLink smoke ELFs `build/test_hello` & `build/test_nvlink` |
 | `make verify-static` | Asserts `0 INTERP`, `0 DYNAMIC`, `GNU_STACK RW`, non-empty `.rodata`, stripped ELF & `./voltasm --help` |
-| `make test` | Runs `121` unit/emulator/QMD/sandbox/loop/server/URC/HGCA/batch/tokenizer/auditor/231-kernel tests, `examples/*.sass` round-trips, and `tests/check_provenance.py` |
-| `make emu-ci` | Runs the `53`-test zero-GPU SM70 SASS emulator oracle, Ampere QMD v3.00 & Linux sandbox guard suite with `-W error` (`0` skipped) |
-| `make audit-cpu` | Zero-CUDA `168,960`-slot SM70 round-trip + all 3 CFG hazard auditors (`--disasm builtin`) |
+| `make test` | Runs `150` unit/emulator/QMD/sandbox/sampler/upgrades/loop/server/URC/HGCA/batch/tokenizer/auditor/238-kernel tests, `examples/*.sass` round-trips, and `tests/check_provenance.py` |
+| `make emu-ci` | Runs the `82`-test strict `-W error` suite (`test_emu_sm70`, `test_qmd_ampere`, `test_sandbox_guard`, `test_pr7_sampler`, `test_pr7_v100_upgrades`; `0` skipped) |
+| `make audit-cpu` | Zero-CUDA `170,864`-slot SM70 round-trip + all 3 CFG hazard auditors (`--disasm builtin`) |
 | `make audit` | Independent CUDA `12.x` `nvdisasm` differential oracle across all 3 auditors (`--disasm nvdisasm`) |
 | `make hygiene` | Verifies `LICENSE`/`NOTICE`, zero leaked paths/IPs/secrets, zero CRLF, valid relative doc links |
 | `make clean` / `help` | Removes `build/` and `./voltasm`, or prints target summary |
@@ -200,7 +211,10 @@ python3 toolchain/sass.py verify --arch SM70 build/nvlink.bin
 | `--raw` / `--tokens` / `--prompt-ids <csv>` | Skip chat template wrapping / print raw token IDs / feed comma-separated token IDs |
 | `--image <path.ppm>` | Binary PPM (`P6`) input image (repeatable up to 64; replaces `<image>` tags or auto-prepends) |
 | `--mmproj <path.gguf>` / `--dump-vision-emb <path>` | Standalone `mmproj-F16.gguf` projector for GGUF / diagnostic dump of `[N_merged, 5120]` FP16 embeddings |
-| `--kv-q8` / `--kv-fp16` / `--max-seq N` | `Q8_0_64` RoPE/NoPE-isolated KV + `IDP4A` FlashDecoding (default ON for Diamond), FP16 KV, or context limit (`512..262144`) |
+| `--kv-q8` / `--kv-fp16` / `--kv-fp16q` / `--kv-fp4-nope` | `Q8_0_64` KV + `IDP4A` (default ON for Diamond), FP16 KV, `HMMA.884` FP16-Q FlashDecode (`42.7×` lower `K9` error), or asymmetric `Q8-RoPE + FP4-NoPE` KV (`-41.18%` KV VRAM) |
+| `--max-seq N` | Context limit (`512..262144`; up to `524288` with `--kv-fp4-nope`) |
+| `--temp F` / `--top-p F` / `--top-k N` / `--presence-penalty F` / `--seed N` | Stochastic sampling & lossless probabilistic `DFlash2` rejection sampling (`temp=0` = 100% bit-exact greedy fast path) |
+| `--bench-pr7` | Runs live Dual-V100 6-suite verification across all `7` SM70 serving/microarch kernels |
 | `--rope-fp64` / `--embed-host` | GPU FP64 modular RoPE (`< 3.1e-7 rad` @ `256K`) / NUMA Node-0 pinned host embeddings (`-1.25 GiB/GPU`) |
 | `--dflash2 <df2>` / `--frspec 32k\|64k\|off` | Lossless `DFlash2` (`dflash2/` V100-FP6, `dflash2_fp8/` FP8-E4M3, or `Q8_0.gguf`) + nested FR-Spec cutoff |
 | `--sam` / `--sam-min-len N` / `--spec auto\|sam` | `M8-SAM` CPU suffix automaton and `Top7LmsCtrl` adaptive NLMS + Beta-Binomial speculative controller |
@@ -264,14 +278,14 @@ and `A100-40GB` (`SM80`) verification matrix.
 
 ```text
 voltasm/
-├── .github/workflows/ci.yml   # Zero-CUDA ubuntu-24.04 build, static ELF, test & 168,960-slot audit
+├── .github/workflows/ci.yml   # Zero-CUDA ubuntu-24.04 build, static ELF, test & 170,864-slot audit
 ├── Makefile                   # all (./voltasm), prof, examples, verify-static, test, emu-ci, audit-cpu, audit, hygiene
 ├── engine/
 │   ├── driver/                # Direct Volta GV100 NVRM/UVM 580.x + 5-PCE Async CE (COPY4 / NVC3B5)
 │   ├── runtime/               # Minimal zero-libc x86-64 runtime, 256K BPE tokenizer & loop_runtime.inc
-│   ├── qwen38/                # Qwen3.8-27B TP=2 engine, Diamond-Loop, OpenAI server, Hybrid URC, Batching, HGCA, Vision, CLI
-│   └── kernels/               # sass_sm70.inc + 31 kernel modules (231 SM70 kernels, 168,960 slots)
-├── tools/                     # sandbox_guard.py (pidfd/circuit-breaker/Landlock) & diamond_loop/ (.dloop v3, verifier, ACE/GEPA)
+│   ├── qwen38/                # Qwen3.8-27B TP=2 engine, Diamond-Loop, OpenAI server, sampler, Warm-URC DF2, async TTFT, Vision, CLI
+│   └── kernels/               # sass_sm70.inc + 32 kernel modules (238 SM70 kernels, 170,864 slots)
+├── tools/                     # v100_ops_qa_gate.py, pr7_v2_codec.py, sandbox_guard.py & diamond_loop/
 ├── toolchain/                 # Standalone Python 3 stdlib SM70/SM86 assembler, decoder, SM70 emulator, Ampere QMD v3.0 & 3 auditors
 ├── tests/                     # Toolchain, SM70 emulator, Ampere QMD, sandbox, Diamond-Loop, server/URC/HGCA/batch/Vision & hygiene gates
 ├── examples/                  # Standalone .sass kernels + bare-metal Dual-V100 NVRM/NVLink smoke binaries
@@ -284,7 +298,7 @@ voltasm/
 - [`docs/AMPERE_SM80_SM86_PORTING.md`](docs/AMPERE_SM80_SM86_PORTING.md) — Ampere `SM80`/`SM86`/`SM87` QMD v3.00 (`NVC7C0`), `max_gpr + 3` law, zero-stall PTIMER profiling, `warp_esr[15:0]` enum table & NVK pushbuffer guide
 - [`docs/ENCODER_AND_HAZARD_GUARDS.md`](docs/ENCODER_AND_HAZARD_GUARDS.md) — Complete fail-closed error/warning specification for all 3 static auditors
 - [`docs/SM70_CONTROL_WORD.md`](docs/SM70_CONTROL_WORD.md) — 128-bit instruction layout, 23-bit scheduling control word, and NASM/`sass.py` polarity map
-- [`docs/KERNEL_ARCHITECTURE.md`](docs/KERNEL_ARCHITECTURE.md) — Diamond fused `V100-FP6`/`INT8 g=64` prefill & decode, OpenAI server, Hybrid URC, `BN=16/32` continuous batching, `HGCA-Exact`, Vision, and 31-module inventory
+- [`docs/KERNEL_ARCHITECTURE.md`](docs/KERNEL_ARCHITECTURE.md) — Diamond fused `V100-FP6`/`INT8 g=64` prefill & decode, OpenAI server, Warm-URC `DFlash2`, async wire-TTFT, sampling, `BN=16/32` batching, `HGCA-Exact`, Vision, and 32-module inventory
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — Dual-V100 (`SM70`) Text + Vision + `256K` benchmarks, `A100-40GB` (`SM80`) real-weight proof, Zero-Lie Quality Eval, and reproduction commands
 - [`docs/KNOWN_ISSUES.md`](docs/KNOWN_ISSUES.md) — Driver ABI scope, CUDA 13 `SM70` note, ECC-off disclosure, Vision UVM PTE metadata, and rejected negative results
 - [`docs/TESTS.md`](docs/TESTS.md) — CPU CI, CUDA `12.x` oracle, and Dual-V100 silicon verification suites
