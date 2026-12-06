@@ -2023,6 +2023,7 @@ q38_df2_begin_decode:
     mov     qword [rel g_df2_acc_total], 0
     mov     qword [rel g_df2_draft_ns], 0
     mov     qword [rel g_df2_verify_ns], 0
+    call    ev_tau_reset_stats
 
     pop     r13
     pop     r12
@@ -2235,11 +2236,16 @@ q38_df2_step:
     mov     rdi, [rsp + 8]
     mov     ecx, 8
     rep     movsd
-    jmp     .draft_done
+    jmp     .draft_ev_tau
 .draft_prob_sample:
     mov     rdi, [rsp + 8]
     mov     esi, [rsp + 4]
     call    df2_sample_draft_block
+.draft_ev_tau:
+    mov     edi, [rsp + 0]
+    mov     esi, [rsp + 4]
+    call    df2_maybe_apply_ev_tau
+    mov     [rsp + 4], eax
 .draft_done:
 
     mov     r15d, [rsp + 4]
@@ -3287,5 +3293,99 @@ emit_df2_far_layer_retrieve:
     add     r8, [rel g_df2_far_off_dsin]
     mov     [rdx + 0x1c0], r8                   ; rope_delta_sin_va
 .efl_ret:
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; df2_maybe_apply_ev_tau(edi = u32 pos, esi = u32 max_b) -> eax = effective_b
+;   Context-aware lossless EV-tau dynamic draft length hook (mode == 2 only).
+;   Phase 1 (T > 0): 0 B extra DMA (reuses CTRL_DF2_T16_VAL_OFF + g_df2_draft_probs).
+;   Phase 2 (T = 0, pos >= 2048): single 448 B D2H DMA of DF2_LOGITS_OFF (u_top1).
+;   Active strictly on Q8_0_64 IDP4A KV (disabled on --kv-fp16q, --kv-fp4-nope,
+;   --kv-fp16, looped verify, M8-SAM mode==1, plain mode==0, and --no-ev-tau).
+; ----------------------------------------------------------------------------
+df2_maybe_apply_ev_tau:
+    push    rbx
+    push    rbp
+    sub     rsp, 8                              ; 16B aligned before every call
+    mov     ebx, edi                            ; pos
+    mov     ebp, esi                            ; max_b
+
+    xor     esi, esi
+    cmp     dword [rel g_kv_q8], 0
+    je      .ev_chk
+    cmp     dword [rel g_kv_fp16q], 0
+    jne     .ev_chk
+    cmp     dword [rel g_kv_fp4_nope], 0
+    jne     .ev_chk
+    cmp     dword [rel g_loop_active], 0
+    jne     .ev_chk
+    mov     esi, 1
+.ev_chk:
+    mov     edi, [rel g_ev_tau_enabled]
+    mov     edx, [rel g_df2_last_mode]
+    mov     ecx, [rel g_sampling_active]
+    mov     r8d, ebx
+    mov     r9d, ebp
+    call    ev_tau_gate_check
+    test    eax, eax
+    jz      .ev_keep
+
+    cmp     dword [rel g_sampling_active], 0
+    jne     .ev_t_pos
+
+    ; Phase 2 (T = 0 greedy, pos >= 2048): DMA GPU 0 merged Top-16 logits (448 B)
+    xor     edi, edi
+    call    gpu_set_active
+    mov     rdi, [rel g_dev + G_CTRL_VA]
+    add     rdi, CTRL_DF2_T16_VAL_OFF
+    mov     rsi, [rel g_dev + G_ACT_VA]
+    add     rsi, DF2_LOGITS_OFF
+    mov     edx, 448
+    call    gpu_dma_copy
+    lfence
+    xor     esi, esi                            ; NULL -> unscaled u_top1 (scale = 1.0)
+    jmp     .ev_decide
+
+.ev_t_pos:
+    ; Phase 1 (T > 0, 0 B extra DMA): fall back to u_top1 when presence_penalty != 0
+    ; so tentative presence-bitset marking never couples B* to sampled draws x_j.
+    xor     esi, esi
+    mov     eax, [rel g_sampler_cfg + SCFG_PRESENCE_PENALTY]
+    and     eax, 0x7FFFFFFF
+    jnz     .ev_decide
+    lea     rsi, [rel g_df2_draft_probs]
+
+.ev_decide:
+    mov     rdi, [rel g_dev + G_CTRL_VA]
+    add     rdi, CTRL_DF2_T16_VAL_OFF
+    mov     edx, ebp                            ; max_b
+    mov     ecx, ebx                            ; pos
+    mov     r8d, [rel g_sampling_active]
+    test    r8d, r8d
+    setnz   r8b
+    movzx   r8d, r8b
+    cmp     dword [rel g_df2_ret_cap], 0
+    je      .ev_no_farkv
+    cmp     ebx, EV_TAU_FAR_KV_MIN_POS
+    jbe     .ev_no_farkv
+    or      r8d, EV_TAU_FLAG_FAR_KV
+.ev_no_farkv:
+    mov     r9d, [rel g_last_spec_patched_B]
+    call    ev_tau_decide_from_logits
+    mov     [rel g_df2_last_verify_b], eax
+    lea     ecx, [eax - 1]
+    mov     [rel g_df2_last_k], ecx
+    mov     ebx, eax
+    mov     edi, eax
+    call    ev_tau_record_b
+    mov     eax, ebx
+    jmp     .ev_ret
+
+.ev_keep:
+    mov     eax, ebp
+.ev_ret:
+    add     rsp, 8
+    pop     rbp
     pop     rbx
     ret

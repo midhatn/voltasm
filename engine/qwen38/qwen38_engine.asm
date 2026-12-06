@@ -9508,6 +9508,7 @@ section .text
 %include "frspec_special_pin.inc"
 %include "spec_ctrl_runtime.inc"
 %include "sampler_x86.inc"
+%include "ev_tau_runtime.inc"
 %include "dflash2_runtime.inc"
 %include "vision_runtime.inc"
 %include "vision_engine.inc"

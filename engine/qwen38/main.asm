@@ -40,6 +40,7 @@ extern g_df2_last_verify_b, g_df2_last_mode, g_df2_last_k
 extern g_df2_last_draft_ns, g_df2_last_verify_ns
 extern q38_sam_init, q38_sam_reset, q38_sam_feed_prompt
 extern q38_sam_step_anchor, q38_sam_on_step_done, q38_sam_record_commit
+extern g_ev_tau_enabled, g_ev_tau_steps, g_ev_tau_b_sum, g_ev_tau_hist
 extern g_vis_mmproj_path, g_vis_dump_emb_path
 extern g_vis_max_pixels, g_vis_max_patches
 extern g_vis_n_images, g_vis_img_paths, g_vis_img_nm
@@ -67,7 +68,7 @@ extern q38_dump_gdn_state
 %endif
 
 section .rodata
-m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
+m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--ev-tau|--no-ev-tau] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
 m_fl_help:  db "--help", 0
 m_fl_h:     db "-h", 0
 m_def_p:    db "The capital of France is", 0
@@ -147,6 +148,8 @@ m_fl_kv16q: db "--kv-fp16q", 0
 m_fl_kvfp4: db "--kv-fp4-nope", 0
 m_fl_kvvc:  db "--kv-v-center", 0
 m_fl_nokvvc: db "--no-kv-v-center", 0
+m_fl_evtau:  db "--ev-tau", 0
+m_fl_noevtau: db "--no-ev-tau", 0
 m_fl_bv100: db "--bench-v100", 0
 m_fl_bpr7:  db "--bench-pr7", 0
 align 4
@@ -204,6 +207,11 @@ m_df2_h3:   db " tau=", 0
 m_df2_h4:   db " draft=", 0
 m_df2_h5:   db " ms/step verify=", 0
 m_df2_h6:   db " ms/step", 10, 0
+m_evt_h1:   db "EV-tau:  steps=", 0
+m_evt_h2:   db " avg_B=", 0
+m_evt_h3:   db " hist=[", 0
+m_evt_cm:   db ",", 0
+m_evt_h4:   db "]", 10, 0
 m_b_sample: db "BENCH_PP ", 0
 m_b_ns:     db " ns=", 0
 m_b_tok:    db " next_tok=", 0
@@ -297,6 +305,7 @@ _start:
     mov     dword [rel g_sam_enabled], 0
     mov     dword [rel g_sam_min_len], 10
     mov     dword [rel g_spec_auto], 0
+    mov     dword [rel g_ev_tau_enabled], 1
     mov     dword [rel g_embed_host], 0
     mov     dword [rel g_embed_host_mode], 0
     mov     dword [rel g_host_reserve_mib], 1536
@@ -1362,9 +1371,25 @@ _start:
     lea     rsi, [rel m_fl_nokvvc]
     call    str_eq
     test    rax, rax
-    jz      .chk_pr7_bench
+    jz      .chk_ev_tau
     mov     dword [rel g_no_kv_v_center], 1
     mov     qword [rel g_kv_v_center_path], 0
+    jmp     .arg_next
+.chk_ev_tau:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_evtau]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_no_ev_tau
+    mov     dword [rel g_ev_tau_enabled], 1
+    jmp     .arg_next
+.chk_no_ev_tau:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_noevtau]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_pr7_bench
+    mov     dword [rel g_ev_tau_enabled], 0
     jmp     .arg_next
 .chk_pr7_bench:
     mov     rdi, r14
@@ -2396,7 +2421,7 @@ _start:
     call    sys_write_str
     mov     eax, [rel g_sam_enabled]
     or      eax, [rel g_spec_auto]
-    jz      .gen_done
+    jz      .chk_ev_tau_log
     lea     rdi, [rel m_sam_h1]
     call    sys_write_str
     mov     rdi, [rel g_sam_steps]
@@ -2414,6 +2439,39 @@ _start:
     mov     rdi, [rel g_plain_steps]
     call    sys_print_u64
     lea     rdi, [rel m_nl]
+    call    sys_write_str
+.chk_ev_tau_log:
+    mov     rax, [rel g_ev_tau_steps]
+    test    rax, rax
+    jz      .gen_done
+    lea     rdi, [rel m_evt_h1]
+    call    sys_write_str
+    mov     rdi, [rel g_ev_tau_steps]
+    call    sys_print_u64
+    lea     rdi, [rel m_evt_h2]
+    call    sys_write_str
+    cvtsi2sd xmm0, qword [rel g_ev_tau_b_sum]
+    cvtsi2sd xmm1, qword [rel g_ev_tau_steps]
+    divsd   xmm0, xmm1
+    mov     edi, 1
+    call    write_f64_2dp
+    lea     rdi, [rel m_evt_h3]
+    call    sys_write_str
+    mov     rdi, [rel g_ev_tau_hist + 0]
+    call    sys_print_u64
+    lea     rdi, [rel m_evt_cm]
+    call    sys_write_str
+    mov     rdi, [rel g_ev_tau_hist + 8]
+    call    sys_print_u64
+    lea     rdi, [rel m_evt_cm]
+    call    sys_write_str
+    mov     rdi, [rel g_ev_tau_hist + 16]
+    call    sys_print_u64
+    lea     rdi, [rel m_evt_cm]
+    call    sys_write_str
+    mov     rdi, [rel g_ev_tau_hist + 24]
+    call    sys_print_u64
+    lea     rdi, [rel m_evt_h4]
     call    sys_write_str
 
 .gen_done:
