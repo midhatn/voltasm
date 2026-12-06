@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels_q23_m6lite_sm70.asm - Experiment Q23 (M6-Lite Fused GDN Micro-Megakernel)
+; kernels_gdn_decode_fused_sm70.asm - Experiment Q23 (M6-Lite Fused GDN Micro-Megakernel)
 ;   Pure x86-64 NASM -> Hand-Assembled Volta SM70 (GV100) Native SASS
 ;   Zero nvcc. Zero ptxas. Zero libcuda.so. Zero isa.py additions.
 ;

@@ -41,7 +41,7 @@
 %define SCFG_FLAGS              24
 %endif
 
-; External symbols from tokenizer / engine / pr4_scale_runtime.inc
+; External symbols from tokenizer / engine / serve_scale_runtime.inc
 extern tok_decode_to_buf
 extern gg_im_end, gg_tok_think_open, gg_tok_think_close, gg_tok_tool_open, gg_tok_tool_close
 extern g_serve_mode, g_pfx_budget_mib, g_pfx_active, g_gpu_poisoned

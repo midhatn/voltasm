@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels_q22_decode_bw_sm70.asm - Experiment Q22 (Zero-W-SMEM RD32 Decode Rocket)
+; kernels_decode_rd32_sm70.asm - Experiment Q22 (Zero-W-SMEM RD32 Decode Rocket)
 ;   Volta SM70 (Dual Tesla V100-SXM2-16GB) Pure NASM -> Native SM70 SASS.
 ;   Zero nvcc. Zero ptxas. Zero libcuda.so.
 ;

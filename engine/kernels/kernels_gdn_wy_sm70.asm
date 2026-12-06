@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels_q4_gdn_wy_sm70.asm - Experiment Q4:
+; kernels_gdn_wy_sm70.asm - Experiment Q4:
 ;   Chunkwise WY / UT Volta SM70 Tensor Core (HMMA.884) Gated DeltaNet (BT=32)
 ;   Grounded in Yang et al., "Gated Delta Networks" (arXiv:2412.06464, ICLR 2025)
 ;   and fla-org/flash-linear-attention PR #1932.

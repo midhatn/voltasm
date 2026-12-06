@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels_trackab_fused_128x256_sm70.asm - Track A x B Super-Fusion SM70 SASS
+; kernels_gemm_fused_128x256_sm70.asm - Track A x B Super-Fusion SM70 SASS
 ;   Fused Zero-Tensor-Contention Q5_K_4K_F32 & Q6_K_4K_F32 Method B Dequant
 ;   Inside Volta GV100 8-Warp 128x256 DP, 128x256 Two-Phase HSK, and
 ;   Dual-GEMM 128x128 Two-Phase HSK + In-Register SwiGLU->FP16 Kernels!
@@ -47,7 +47,7 @@
 ;
 ; Dependencies (already included before this file in kernels_all_q38.asm):
 ;   - ../dense/sass_sm70.inc
-;   - kernels_trackb_128x256_sm70.asm (TB_SLICE_K4, TB_EPILOGUE_*, TB_RCP_U32,
+;   - kernels_gemm_f16_128x256_sm70.asm (TB_SLICE_K4, TB_EPILOGUE_*, TB_RCP_U32,
 ;     TB_EXACT_DIV_U32, S_BAR_SYNC_DEFER, S_LDG_E_128_CONST_GPU, S_STG_E_EF_*)
 ; ============================================================================
 

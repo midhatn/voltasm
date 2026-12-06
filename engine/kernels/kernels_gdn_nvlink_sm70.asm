@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels_trackc_gdn_nvlink_sm70.asm - Track C SM70 SASS GDN + NVLink AllReduce
+; kernels_gdn_nvlink_sm70.asm - Track C SM70 SASS GDN + NVLink AllReduce
 ;   Pure NASM -> Native Volta SM70 (GV100 / Tesla V100) Machine Code.
 ;   Zero nvcc. Zero ptxas. Zero libcuda.so. Zero C/C++. Zero changes to dense/.
 ;

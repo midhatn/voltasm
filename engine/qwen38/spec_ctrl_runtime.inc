@@ -1,5 +1,5 @@
 ; ============================================================================
-; top7_runtime.inc - PR #3 Diamond + Top-7 Runtime Controllers (Pure x86-64 NASM)
+; spec_ctrl_runtime.inc - PR #3 Diamond + Top-7 Runtime Controllers (Pure x86-64 NASM)
 ;   Included by qwen38_engine.asm (zero libc, zero heap except sam_cpu_x86 mmap).
 ;
 ; Contains:

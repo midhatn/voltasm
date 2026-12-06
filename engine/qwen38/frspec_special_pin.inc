@@ -1,7 +1,7 @@
 ; SPDX-License-Identifier: MIT
 ; ============================================================================
 ; frspec_special_pin.inc - Explicit Qwen3.8 Special-Token Pinning (248044..248076)
-;   Pure x86-64 NASM helper for FR-Spec df2_supp_reset (top7_runtime.inc)
+;   Pure x86-64 NASM helper for FR-Spec df2_supp_reset (spec_ctrl_runtime.inc)
 ;
 ; Pre-seeds all 33 Qwen3.8 special tokens (248044..248076: <|endoftext|>,
 ; <|im_start|>, <|im_end|>, <|vision_start|>, <|vision_end|>, <|image_pad|>,
@@ -43,7 +43,7 @@ section .text
 
 ; ----------------------------------------------------------------------------
 ; void pr7_df2_supp_pin_specials(rdi = void (*note_tokens_fn)(const u32*, i32))
-;   Standalone-testable dispatcher; when inlined inside top7_runtime.inc's
+;   Standalone-testable dispatcher; when inlined inside spec_ctrl_runtime.inc's
 ;   df2_supp_reset, replaces indirect call with direct `call df2_supp_note_tokens`!
 ; ----------------------------------------------------------------------------
 pr7_df2_supp_pin_specials:

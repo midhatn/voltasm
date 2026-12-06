@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels_p1_256x128_sm70.asm - Research Pillar P1 Volta SM70 (GV100)
+; kernels_gemm_256x128_soa16_sm70.asm - Research Pillar P1 Volta SM70 (GV100)
 ;   Tier-1 CuBLAS-Beating 256(N)x128(M) 8-Warp HMMA.884.F32.F32 Kernels +
 ;   P1-1 16 B/(row, half) SOA16 Repack & Universal 2,048 B Sub-Tile Ecosystem +
 ;   P1-3 CTA-Uniform 2/3-Way Projection Fusion (att_qkv 7168, gdn_qkv_gate 8192) +

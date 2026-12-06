@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels_q6_streamk_sm70.asm - Experiment Q6:
+; kernels_gemm_streamk_sm70.asm - Experiment Q6:
 ;   N_tiles-Lockstep Deterministic 160-CTA Stream-K GEMM + Coalesced Fixup
 ;   Targets all wave-quantized K=5120 shapes:
 ;     - ffn_gate / ffn_up (8704x5120, 272 tiles -> 40x4 lockstep = 160 CTAs)

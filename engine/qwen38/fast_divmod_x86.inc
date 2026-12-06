@@ -4,7 +4,7 @@
 ;   Pure x86-64 NASM (Zero libc. System V AMD64 ABI.)
 ;
 ; Precomputes exact Robison (2005) / Granlund-Montgomery 32-bit unsigned
-; multiply-add-shift parameters for kernels_pr7_v100_sm70.asm's
+; multiply-add-shift parameters for kernels_v100_ext_sm70.asm's
 ; FAST_DIVMOD_U32_DYN / FAST_DIVMOD_U32_IMM macros:
 ;   q = (((uint64_t)n * mul + add) >> 32) >> shift
 ;     = ((((uint64_t)n * mul + add) >> 32) * shift_mul + shift_add) >> 32

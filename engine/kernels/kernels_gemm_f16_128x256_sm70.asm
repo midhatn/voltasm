@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels_trackb_128x256_sm70.asm - Track B Volta SM70 (GV100) High-Throughput
+; kernels_gemm_f16_128x256_sm70.asm - Track B Volta SM70 (GV100) High-Throughput
 ;   8-Warp 128x256 Pure-FP16 GEMM, Two-Phase Hybrid Stream-K, and Fused
 ;   Dual-GEMM 128x128 In-Register SwiGLU->FP16 Kernels
 ;

@@ -57,27 +57,27 @@ and 3-layer static hazard auditor.
   sampling (`temperature`, `top_p`, `top_k`, `presence_penalty`, `seed`) + lossless probabilistic `DFlash2`
   rejection sampling** (`temp=0` keeps 100% bit-exact greedy fast path).
 - **Project Diamond-Loop (`--loop-adapter`, `--loop-t 1..4`, `--loop-cd hidden`, `--bench-loop`):**
-  11 new Volta `SM70` kernels (`kernels_q28_loop_adapter_sm70.asm`) run 80-SM/GPU (`160` SMs dual-GPU)
+  11 new Volta `SM70` kernels (`kernels_loop_adapter_sm70.asm`) run 80-SM/GPU (`160` SMs dual-GPU)
   persistent cooperative FP16 `v3.1`/`v4.1` loop adapters (`6.56×` faster than 1-SM FP32: `0.98 ms` vs
   `6.44 ms` at `B=1`, `10,000×` dual-GPU barrier stress PASS in `193.30 ms`) plus non-mutating `TreeWY`
   speculative GDN (`<= 2 ULP`), reaching **`99.45–103.86 tok/s`** at `T=2 + DFlash2` (`tau = 4.88–5.08`,
   `384/384` bit-exact across `</think>`), token-ID `<think>`-only `LoopCD-Hidden` immune to quoted
   `"</think>"`, salted `--prefix-cache` isolation, and sandboxed multi-agent tooling in `tools/diamond_loop/`.
 - **Continuous Batching (`B=2..16`), `BN=16/32` `TETRIS`, Sarathi, `ReplaySSM`, 72T AVX2 `HGCA-Exact` & `--tp-asym auto`:**
-  Four new Volta `BN=16/32` Tensor Core kernels (`kernels_q26_bn16_bn32_sm70.asm`) scale continuous
+  Four new Volta `BN=16/32` Tensor Core kernels (`kernels_batched_decode_sm70.asm`) scale continuous
   batching from **`68.58 tok/s` (`B=1`) to `543.19 tok/s` (`B=16`, `7.92×`, `16/16` bit-exact)**
   plus Sarathi chunked prefill + decode piggybacking (`543.11 tok/s`, `8/8` bit-exact), `TETRIS`
   uneven draft verification (`4/4` bit-exact), and `0.49 ms` `ReplaySSM` rollback, paired with
   zero-libc `SYS_clone`+`futex` AVX2 `HGCA-Exact` host-RAM attention (`30.81 GB/s` at 36 physical
   cores) and silicon-lottery asymmetric `TP=2` auto-detection (`r >= 1.030` guard).
-- **SM70 Serving & Microarchitecture Upgrades (`kernels_pr7_v100_sm70.asm`, `tools/v100_ops_qa_gate.py`, `tools/pr7_v2_codec.py`):**
+- **SM70 Serving & Microarchitecture Upgrades (`kernels_v100_ext_sm70.asm`, `tools/v100_ops_qa_gate.py`, `tools/vfp6_v2_codec.py`):**
   Adds `7` audited SM70 kernels (`k_pr7_top20_merge_sm70`, `FMNMX` `[-65504, 65504]` `DFlash2` tap clamp,
   opt-in `--kv-fp16q` `HMMA.884` FP16-Q FlashDecode reducing Layer-63 `Q8_0_64` error `42.7×` and
   resolving the `K9` `Q8_0_64` `Q`-quantization gap, opt-in `--kv-fp4-nope` asymmetric `Q8-RoPE + FP4-NoPE`
   KV unlocking native **`512K` (`524,288`) context on `2× V100-16GB`**, `FastDivmod`, and opt-in
   `diamond-vfp6-v2` `0x4800` scale-shifted codec; `v0.8.1` rejects `diamond-vfp6-v2` on normal inference
-  launch (`--bench-pr7` unpack self-test only) and rejects `--loop-adapter --kv-fp4-nope` fail-closed),
-  `FR-Spec` Qwen3.8 special-token pinning (`248044..248076`), live `--bench-pr7` silicon self-test,
+  launch (`--bench-v100` unpack self-test only) and rejects `--loop-adapter --kv-fp4-nope` fail-closed),
+  `FR-Spec` Qwen3.8 special-token pinning (`248044..248076`), live `--bench-v100` silicon self-test,
   and `tools/v100_ops_qa_gate.py` (preflight, KLD self-consistency, live SSE gap probe & HF release audit).
 - **Zero-GPU Volta `SM70` Functional SASS Emulator, Ampere `SM80`/`SM86` QMD v3.00 & Linux Sandbox Guard:**
   - [`toolchain/emu_sm70.py`](toolchain/emu_sm70.py) independently decodes all **`129,280 / 129,280` SM70 instruction slots** across all `183` NASM ELF `.rodata` kernels (`0` diffs vs `codec.py`) and functionally executes 32-lane Volta warps (`HMMA.884`, `BAR.SYNC`, ITS `BSSY`/`BSYNC`/`WARPSYNC`, FP64, non-FTZ FP16x2, 32-bank SMEM conflict counter, dynamic scoreboard hazard traps, and per-lane uninit/OOB/alignment traps) directly on CPU.
@@ -193,7 +193,7 @@ python3 toolchain/sass.py verify --arch SM70 build/nvlink.bin
 | `make examples` | Builds bare-metal static NVRM/NVLink smoke ELFs `build/test_hello` & `build/test_nvlink` |
 | `make verify-static` | Asserts `0 INTERP`, `0 DYNAMIC`, `GNU_STACK RW`, non-empty `.rodata`, stripped ELF & `./voltasm --help` |
 | `make test` | Runs `155` unit/emulator/QMD/sandbox/sampler/upgrades/loop/server/URC/HGCA/batch/tokenizer/auditor/183-kernel tests, `examples/*.sass` round-trips, and `tests/check_provenance.py` |
-| `make emu-ci` | Runs the `82`-test strict `-W error` suite (`test_emu_sm70`, `test_qmd_ampere`, `test_sandbox_guard`, `test_pr7_sampler`, `test_pr7_v100_upgrades`; `0` skipped) |
+| `make emu-ci` | Runs the `82`-test strict `-W error` suite (`test_emu_sm70`, `test_qmd_ampere`, `test_sandbox_guard`, `test_sampler_x86`, `test_v100_ext_upgrades`; `0` skipped) |
 | `make audit-cpu` | Zero-CUDA `129,280`-slot SM70 round-trip + all 3 CFG hazard auditors (`--disasm builtin`) |
 | `make audit` | Independent CUDA `12.x` `nvdisasm` differential oracle across all 3 auditors (`--disasm nvdisasm`) |
 | `make hygiene` | Verifies `LICENSE`/`NOTICE`, zero leaked paths/IPs/secrets, zero CRLF, valid relative doc links |
@@ -219,7 +219,7 @@ python3 toolchain/sass.py verify --arch SM70 build/nvlink.bin
 | `--kv-q8` / `--kv-fp16` / `--kv-fp16q` / `--kv-fp4-nope` | `Q8_0_64` KV + `IDP4A` (default ON for Diamond), FP16 KV, `HMMA.884` FP16-Q FlashDecode (`42.7×` lower `K9` error), or asymmetric `Q8-RoPE + FP4-NoPE` KV (`-41.18%` KV VRAM) |
 | `--max-seq N` | Context limit (`512..262144`; up to `524288` with `--kv-fp4-nope`) |
 | `--temp F` / `--top-p F` / `--top-k N` / `--presence-penalty F` / `--seed N` | Stochastic sampling & lossless probabilistic `DFlash2` rejection sampling (`temp=0` = 100% bit-exact greedy fast path) |
-| `--bench-pr7` | Runs live Dual-V100 6-suite verification across all `7` SM70 serving/microarch kernels |
+| `--bench-v100` | Runs live Dual-V100 6-suite verification across all `7` SM70 serving/microarch kernels (deprecated hidden alias: `--bench-pr7`) |
 | `--rope-fp64` / `--embed-host` | GPU FP64 modular RoPE (`< 3.1e-7 rad` @ `256K`) / NUMA Node-0 pinned host embeddings (`-1.25 GiB/GPU`) |
 | `--dflash2 <df2>` / `--frspec 32k\|64k\|off` | Lossless `DFlash2` (`dflash2/` V100-FP6, `dflash2_fp8/` FP8-E4M3, or `Q8_0.gguf`) + nested FR-Spec cutoff |
 | `--sam` / `--sam-min-len N` / `--spec auto\|sam` | `M8-SAM` CPU suffix automaton and `Top7LmsCtrl` adaptive NLMS + Beta-Binomial speculative controller |
@@ -290,7 +290,7 @@ voltasm/
 │   ├── runtime/               # Minimal zero-libc x86-64 runtime, 256K BPE tokenizer & loop_runtime.inc
 │   ├── qwen38/                # Qwen3.8-27B TP=2 engine, Diamond-Loop, OpenAI server, sampler, Warm-URC DF2, async TTFT, Vision, CLI
 │   └── kernels/               # sass_sm70.inc + 29 kernel modules (183 SM70 kernels, 129,280 slots)
-├── tools/                     # v100_ops_qa_gate.py, pr7_v2_codec.py, sandbox_guard.py & diamond_loop/
+├── tools/                     # v100_ops_qa_gate.py, vfp6_v2_codec.py, sandbox_guard.py & diamond_loop/
 ├── toolchain/                 # Standalone Python 3 stdlib SM70/SM86 assembler, decoder, SM70 emulator, Ampere QMD v3.0 & 3 auditors
 ├── tests/                     # Toolchain, SM70 emulator, Ampere QMD, sandbox, Diamond-Loop, server/URC/HGCA/batch/Vision & hygiene gates
 ├── examples/                  # Standalone .sass kernels + bare-metal Dual-V100 NVRM/NVLink smoke binaries

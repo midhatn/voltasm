@@ -7,10 +7,10 @@ Verifies ALL 7 PR #7 deliverables end-to-end without touching live GPUs:
   1. SM70 SASS assembly (`nasm -Werror`), 100% `codec.py` round-trip (`sass.py verify`),
      `audit_sass_sm70.py`, and `check_raw_sm70.py` (0 errors, 0 warnings).
   2. 128-bit binary execution in `emu_sm70.py` (`check_scoreboard=True`) for ALL 7
-     kernels in `engine/kernels/kernels_pr7_v100_sm70.asm`.
+     kernels in `engine/kernels/kernels_v100_ext_sm70.asm`.
   3. Native ELF64 x86-64 execution via `ctypes` for `urc_df2_ring.inc`,
      `serve_async_ttft.inc`, `frspec_special_pin.inc`, and `fast_divmod_x86.inc`.
-  4. Pure-stdlib verification of `tools/pr7_v2_codec.py` and `tools/v100_ops_qa_gate.py`.
+  4. Pure-stdlib verification of `tools/vfp6_v2_codec.py` and `tools/v100_ops_qa_gate.py`.
   5. Strict tree-wide hygiene scan (0 CRLF, 0 banned arch tokens, 0 internal tags,
      0 local paths/hostnames/private IPs/secrets).
 
@@ -39,7 +39,7 @@ import unittest
 PR7_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PR7_ROOT / "tools"))
 
-import pr7_v2_codec as v2_codec  # noqa: E402
+import vfp6_v2_codec as v2_codec  # noqa: E402
 import v100_ops_qa_gate as qa_gate  # noqa: E402
 
 
@@ -186,8 +186,8 @@ class TestPr7Sm70KernelsAndAudit(unittest.TestCase):
         assert _VOLTASM_ROOT is not None and _EMU_DIR is not None
         cls._tmpdir = tempfile.TemporaryDirectory(prefix="pr7_sm70_")
         tmp = Path(cls._tmpdir.name)
-        cls.obj_path = tmp / "kernels_pr7_v100_sm70.o"
-        asm_path = PR7_ROOT / "engine" / "kernels" / "kernels_pr7_v100_sm70.asm"
+        cls.obj_path = tmp / "kernels_v100_ext_sm70.o"
+        asm_path = PR7_ROOT / "engine" / "kernels" / "kernels_v100_ext_sm70.asm"
         inc_dir = _VOLTASM_ROOT / "engine" / "kernels"
 
         subprocess.run(
@@ -289,9 +289,9 @@ class TestPr7Sm70KernelsAndAudit(unittest.TestCase):
             tmp_dir = Path(self._tmpdir.name)
             wrapper = tmp_dir / "kernels_all_plus_pr7.asm"
             k_all_src = k_all_path.read_text(encoding="utf-8")
-            if "kernels_pr7_v100_sm70.asm" not in k_all_src:
+            if "kernels_v100_ext_sm70.asm" not in k_all_src:
                 k_all_src = k_all_src.replace(
-                    "sass_kernels_end:", '%include "kernels_pr7_v100_sm70.asm"\nsass_kernels_end:', 1
+                    "sass_kernels_end:", '%include "kernels_v100_ext_sm70.asm"\nsass_kernels_end:', 1
                 )
             wrapper.write_text(k_all_src, encoding="utf-8")
             r_inc = subprocess.run(
@@ -626,7 +626,7 @@ class TestPr7Sm70KernelsAndAudit(unittest.TestCase):
         )
         self._run_kernel("k_pr7_kv_pack_fp4_nope_sm70", (n_kh, ctx_len, 1), (256, 1, 1), cb_pack, mem)
 
-        # Verify Kernel 6 output matches `pr7_v2_codec.pack_kv_token_q8rope_fp4nope` BIT-FOR-BIT!
+        # Verify Kernel 6 output matches `vfp6_v2_codec.pack_kv_token_q8rope_fp4nope` BIT-FOR-BIT!
         k_hat_all = [[[] for _ in range(n_kh)] for _ in range(ctx_len)]
         v_hat_all = [[[] for _ in range(n_kh)] for _ in range(ctx_len)]
         for pos in range(ctx_len):
@@ -1234,7 +1234,7 @@ class TestPr7NativeX86RuntimeModules(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Suite 3: Pure-Stdlib Codecs (`pr7_v2_codec.py`) & QA Gate (`v100_ops_qa_gate.py`)
+# Suite 3: Pure-Stdlib Codecs (`vfp6_v2_codec.py`) & QA Gate (`v100_ops_qa_gate.py`)
 # ---------------------------------------------------------------------------
 class TestPr7CodecsAndOpsQaGate(unittest.TestCase):
     def test_vfp6_v1_v2_metadata_backward_compat_and_subnormal_precision(self) -> None:
@@ -1489,16 +1489,16 @@ class TestPr7StagedTreeHygiene(unittest.TestCase):
         checked = 0
 
         pr7_files = [
-            "engine/kernels/kernels_pr7_v100_sm70.asm",
+            "engine/kernels/kernels_v100_ext_sm70.asm",
             "engine/qwen38/urc_df2_ring.inc",
             "engine/qwen38/serve_async_ttft.inc",
             "engine/qwen38/sampler_x86.inc",
             "engine/qwen38/frspec_special_pin.inc",
             "engine/qwen38/fast_divmod_x86.inc",
-            "tools/pr7_v2_codec.py",
+            "tools/vfp6_v2_codec.py",
             "tools/v100_ops_qa_gate.py",
-            "tests/test_pr7_sampler.py",
-            "tests/test_pr7_v100_upgrades.py",
+            "tests/test_sampler_x86.py",
+            "tests/test_v100_ext_upgrades.py",
         ]
         scan_paths = [PR7_ROOT / f for f in pr7_files if (PR7_ROOT / f).is_file()]
         for path in sorted(scan_paths):

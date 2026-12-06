@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels_p2_nvlink_sm70.asm — Research Pillar P2 NVLink 2.0 Overlap Kernels
+; kernels_nvlink_overlap_sm70.asm — Research Pillar P2 NVLink 2.0 Overlap Kernels
 ;   Target: Dual Tesla V100-SXM2-16GB (Volta SM70 / GV100 / NV6)
 ;   Pure hand-assembled SM70 SASS (0 nvcc, 0 ptxas, 0 isa.py additions!)
 ;

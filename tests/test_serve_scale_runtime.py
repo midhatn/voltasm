@@ -1678,8 +1678,13 @@ _start:
         exe = str(REPO_ROOT / "voltasm")
         h = subprocess.run([exe, "--help"], capture_output=True, text=True)
         self.assertEqual(h.returncode, 0)
-        for flag in ("--serve", "--prefix-cache", "--batch-max", "--hgca", "--tp-asym"):
+        for flag in ("--serve", "--prefix-cache", "--batch-max", "--hgca", "--tp-asym", "--bench-v100"):
             self.assertIn(flag, h.stdout, f"missing {flag} in --help")
+        # Legacy --bench-pr7 remains accepted as a silent backward-compatible alias (hidden from --help)
+        self.assertNotIn("--bench-pr7", h.stdout)
+        for bench_flag in ("--bench-v100", "--bench-pr7"):
+            r_b = subprocess.run([exe, "-m", "/nonexistent_voltasm_model.gguf", bench_flag], capture_output=True, text=True)
+            self.assertNotIn("Usage: voltasm", r_b.stdout, f"CLI parser rejected valid flag {bench_flag}: {r_b.stdout!r}")
         # FIX6: dead --vision-resident flag must be removed!
         self.assertNotIn("--vision-resident", h.stdout)
         # No opaque roadmap labels in CLI --help
