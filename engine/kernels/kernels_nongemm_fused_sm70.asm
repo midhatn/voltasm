@@ -1685,7 +1685,7 @@ global k_rmsnorm_lmhead_argmax_planar_sm70
     S_FADD_I            R22, R22, F32_NEG_MAGIC_P32, CTRL_ALU(1)
     S_LOP3_3I           R23, R23, 63, R31, LOP3_AB_OR_C, CTRL_ALU(1)
     S_LOP3_3I           R24, R24, 63, R31, LOP3_AB_OR_C, CTRL_ALU(1)
-    S_LOP3_3I           R25, R25, 63, R31, LOP3_AB_OR_C, CTRL_ALU(2)
+    S_LOP3_3I           R25, R25, 63, R31, LOP3_AB_OR_C, CTRL_ALU(4)
     S_FADD_I            R23, R23, F32_NEG_MAGIC_P32, CTRL_ALU(1)
     S_FADD_I            R24, R24, F32_NEG_MAGIC_P32, CTRL_ALU(1)
     S_FADD_I            R25, R25, F32_NEG_MAGIC_P32, CTRL_ALU(3)

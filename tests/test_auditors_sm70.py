@@ -446,6 +446,66 @@ class CheckRawSm70BuiltinTests(unittest.TestCase):
                 errs_ok, _ = self._check(tmpl.format(s=6))
                 self.assertFalse(errs_ok, f"unexpected RAW error for {label} at stall=6: {errs_ok}")
 
+    def test_fp16x2_to_any_under_9c(self):
+        cases = [
+            ("HMUL2->HMUL2", "HMUL2 R8, R4, R5 | stall={s}\nHMUL2 R10, R8, R6 | stall=9\nEXIT | stall=5"),
+            ("HMUL2->HFMA2", "HMUL2 R8, R4, R5 | stall={s}\nHFMA2 R10, R8, R6, R7 | stall=9\nEXIT | stall=5"),
+            ("HMUL2->HADD2.F32", "HMUL2 R8, R4, R5 | stall={s}\nHADD2.F32 R10, R8.H0_H0, -RZ.H0_H0 | stall=9\nEXIT | stall=5"),
+            ("HFMA2->HMUL2", "HFMA2 R8, R4, R5, R6 | stall={s}\nHMUL2 R10, R8, R7 | stall=9\nEXIT | stall=5"),
+            ("HMUL2->HMMA", "HMUL2 R21, R4, R5 | stall={s}\nHMMA.884.F32.F32.STEP0 R0, R12.ROW, R20.ROW, R0 | stall=4\nEXIT | stall=5"),
+            ("HMUL2->PRMT", "HMUL2 R8, R4, R5 | stall={s}\nPRMT R10, R8, 0x5410, RZ | stall=4\nEXIT | stall=5"),
+            ("HFMA2->FADD", "HFMA2 R8, R4, R5, R6 | stall={s}\nFADD R10, R8, R2 | stall=4\nEXIT | stall=5"),
+            ("HMUL2->SHFL", "HMUL2 R8, R4, R5 | stall={s}\nSHFL.BFLY PT, R10, R8, 0x2, 0x1f | wr=0 stall=4\nEXIT | wait=1 stall=5"),
+            ("HMUL2->LDS addr", "HMUL2 R8, R4, R5 | stall={s}\nLDS R10, [R8] | wr=0 stall=4\nEXIT | wait=1 stall=5"),
+        ]
+        for label, tmpl in cases:
+            for bad_s in (6, 8):
+                with self.subTest(case=label, stall=bad_s):
+                    errs, _ = self._check(tmpl.format(s=bad_s))
+                    self.assertTrue(errs, f"expected <9c RAW error for {label} at stall={bad_s}")
+            with self.subTest(case=label, stall=9):
+                errs_ok, _ = self._check(tmpl.format(s=9))
+                self.assertFalse(errs_ok, f"unexpected RAW error for {label} at stall=9: {errs_ok}")
+
+    def test_cross_pipe_int_to_fp32_and_falu(self):
+        iadd_cases = [
+            ("IADD3->FADD", "IADD3 R8, R4, R5, RZ | stall={s}\nFADD R10, R8, R2 | stall=4\nEXIT | stall=5"),
+            ("IADD3->FMNMX", "IADD3 R8, R4, R5, RZ | stall={s}\nFMNMX R10, R8, R2, !PT | stall=4\nEXIT | stall=5"),
+            ("IADD3->FSEL", "IADD3 R8, R4, R5, RZ | stall={s}\nFSEL R10, R8, R2, P0 | stall=4\nEXIT | stall=5"),
+        ]
+        for label, tmpl in iadd_cases:
+            with self.subTest(case=label, stall=4):
+                errs, _ = self._check(tmpl.format(s=4))
+                self.assertTrue(errs, f"expected <5c RAW error for {label} at stall=4")
+            with self.subTest(case=label, stall=5):
+                errs_ok, _ = self._check(tmpl.format(s=5))
+                self.assertFalse(errs_ok, f"unexpected RAW error for {label} at stall=5: {errs_ok}")
+
+        non_iadd_cases = [
+            ("LOP3->FADD", "LOP3.LUT R8, R4, 0x3f, R5, 0xea, !PT | stall={s}\nFADD R10, R8, R2 | stall=4\nEXIT | stall=5"),
+            ("SEL->FADD", "SEL R8, RZ, R4, P0 | stall={s}\nFADD R10, R10, R8 | stall=4\nEXIT | stall=5"),
+            ("SEL->FMNMX", "SEL R8, R5, R4, P0 | stall={s}\nFMNMX R10, R10, R8, !PT | stall=4\nEXIT | stall=5"),
+            ("PRMT->FADD", "PRMT R8, R4, 0x5410, R5 | stall={s}\nFADD R10, R8, R2 | stall=4\nEXIT | stall=5"),
+            ("SHF->FMUL", "SHF.R.U32.HI R8, RZ, 0x8, R4 | stall={s}\nFMUL R10, R8, R2 | stall=4\nEXIT | stall=5"),
+        ]
+        for label, tmpl in non_iadd_cases:
+            for bad_s in (4, 5):
+                with self.subTest(case=label, stall=bad_s):
+                    errs, _ = self._check(tmpl.format(s=bad_s))
+                    self.assertTrue(errs, f"expected <6c RAW error for {label} at stall={bad_s}")
+            with self.subTest(case=label, stall=6):
+                errs_ok, _ = self._check(tmpl.format(s=6))
+                self.assertFalse(errs_ok, f"unexpected RAW error for {label} at stall=6: {errs_ok}")
+
+        # Same-pipe INT -> INT remains 4c (incl. PRMT and SEL).
+        same_pipe_ok = [
+            "PRMT R8, R4, 0x4140, RZ | stall=4\nLOP3.LUT R8, R8, R5, RZ, 0xfc, !PT | stall=4\nEXIT | stall=5",
+            "SEL R8, R4, R5, P0 | stall=4\nIADD3 R10, R8, R2, RZ | stall=4\nEXIT | stall=5",
+        ]
+        for src in same_pipe_ok:
+            errs_same, _ = self._check(src)
+            self.assertFalse(errs_same, f"same-pipe INT @ 4c must stay allowed: {errs_same}")
+
     def test_no_legacy_fmnmx_allowlist_remains(self):
         # All 46 pre-existing FMNMX <6c sites have been raised to >=6c; no bypass table exists.
         self.assertFalse(hasattr(check_raw_sm70, "LEGACY_FMNMX_RAW_ALLOWLIST"))

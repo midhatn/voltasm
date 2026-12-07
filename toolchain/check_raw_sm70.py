@@ -3,14 +3,15 @@
 Volta SM70 static SASS hazard auditor:
   1. CFG-aware fixed-latency RAW latency check (across straight-line, branches, and loop back-edges):
      - <4c same-pipe ALU / FP32
+     - <5c cross-pipe IADD3 -> FP32 FMA (FADD/FSUB/FMUL/FFMA) or FALU (FSEL/FMNMX)
+     - <6c cross-pipe non-IADD INT (LOP3/SHF/MOV/SEL/PRMT/LEA) -> FP32 FMA or FALU
      - <6c cross-pipe INT (IADD3/LOP3/SHF/MOV/SEL/PRMT/LEA) <-> IMAD (including IMAD.MOV)
      - <6c cross-pipe FALU (FSEL/FMNMX, ALU/FCMP pipe) <-> FP32 FMA (FADD/FSUB/FMUL/FFMA) or IMAD
      - <6c FALU (FSEL/FMNMX) -> F2F/F2I/MUFU/SHFL/LD*/ST*/FP16x2/FALU
      - <6c cross-pipe INT -> FP16x2 (HFMA2/HMUL2/HADD2/HSET2/HMNMX2)
-     - <6c ALU / FALU / IMAD / FP32 / FP16x2 -> MIO address register ([Ra] in LDG/LDS/STG/STS) or SHFL source
+     - <6c ALU / FALU / IMAD / FP32 -> MIO address register ([Ra] in LDG/LDS/STG/STS) or SHFL source
      - <6c INT (incl. PRMT) / FALU / IMAD / FP32 -> MIO store data register (STG/STS)
-     - <9c FP16x2 (HADD2/HMUL2/HFMA2) -> MIO store data register (STG/STS)
-     - <9c HADD2 / HADD2.F32 / FP64 (DMUL/DADD/DFMA) -> any consumer
+     - <9c FP16x2 (HADD2 / HADD2.F32 / HMUL2 / HFMA2) or FP64 (DMUL/DADD/DFMA) -> any consumer
      - <12c ISETP/FSETP/R2P -> predicated/branch/FSEL consumer (6c for SEL)
   2. Full CFG dataflow Volta MIO address/source WAR hazard check
      (catches LDG/LDS/STG/STS address or data registers clobbered before their
@@ -146,9 +147,7 @@ def pipe_of(op):
 
 def req_reg_lat(prod_op, cons_op, is_mio_addr, is_mio_data=False):
     pp, cp = pipe_of(prod_op), pipe_of(cons_op)
-    if pp in ("HADD2", "FP64"):
-        return 9
-    if is_mio_data and pp == "FP16X2":
+    if pp in ("HADD2", "FP16X2", "FP64"):
         return 9
     if is_mio_data and pp in ("INT", "IMAD", "FP", "FALU"):
         return 6
@@ -158,6 +157,8 @@ def req_reg_lat(prod_op, cons_op, is_mio_addr, is_mio_data=False):
         return 6
     if (pp == "FALU" and cp == "FP") or (pp == "FP" and cp == "FALU"):
         return 6
+    if pp == "INT" and cp in ("FP", "FALU"):
+        return 5 if prod_op.startswith("IADD") else 6
     if pp == "FALU" and (
         cp == "FALU"
         or cons_op.startswith(("F2F", "F2I", "MUFU", "SHFL", "LDG", "LDS", "STG", "STS"))
@@ -165,7 +166,7 @@ def req_reg_lat(prod_op, cons_op, is_mio_addr, is_mio_data=False):
         return 6
     if pp in ("INT", "FALU") and cons_op.startswith(("HFMA2", "HMUL2", "HADD2", "HSET2", "HMNMX2")):
         return 6
-    if (is_mio_addr or cons_op.startswith("SHFL")) and pp in ("INT", "IMAD", "FP", "FP16X2", "FALU"):
+    if (is_mio_addr or cons_op.startswith("SHFL")) and pp in ("INT", "IMAD", "FP", "FALU"):
         return 6
     return 4
 
@@ -481,8 +482,8 @@ def audit_object(obj, disasm_mode="auto", nvdisasm_override=None):
 
     print(
         f"check_raw_sm70: {len(syms)} kernels checked, {hard_errs} CFG RAW errors "
-        f"(<4c ALU / <6c cross-pipe/IMAD.MOV/FSEL/FMNMX/INT->FP16x2/MIO-addr/MIO-data/SHFL "
-        f"/ <9c HADD2/FP16x2->ST/FP64 / <12c pred), "
+        f"(<4c ALU / <5c IADD->FP/FALU / <6c cross-pipe/INT->FP/FALU/IMAD.MOV/FSEL/FMNMX/INT->FP16x2/MIO-addr/MIO-data/SHFL "
+        f"/ <9c FP16x2/FP64 / <12c pred), "
         f"{mio_war_errs} CFG MIO-addr/src WAR errors."
     )
     return len(syms), hard_errs, mio_war_errs
