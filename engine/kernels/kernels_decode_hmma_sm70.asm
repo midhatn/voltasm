@@ -78,6 +78,8 @@
 %define Q19_F32_NEG_127         0xc2fe0000  ; -127.0f
 %define Q19_F32_INV_127         0x3c010204  ; 1.0f / 127.0f
 %define Q19_F32_MIN_AMAX        0x0da24260  ; 1.0e-30f (matches TD_F32_MIN_AMAX; prevents 127/amax +inf -> 0*inf NaN!)
+%define Q19_F32_F16_MAX         0x477fe000  ; +65504.0f (FP16 finite max)
+%define Q19_F32_F16_MIN         0xc77fe000  ; -65504.0f (FP16 finite min)
 %define Q19_F16X2_ONE           0x3c003c00  ; {1.0h, 1.0h} for direct FP16x2 HFMA2 unpack
 %define Q19_F16X2_NEG_1P5       0xbe00be00  ; {-1.5h, -1.5h} exact FP16x2 bias multiplier
 
@@ -515,10 +517,39 @@ k_df2_swa_attn_b8_splitk_sm70:
     S_END_KERNEL
     S_PAD_256
 
+; Non-destructive clamped FP32->FP16x2 pack (bit-exact to k_pr7_tap_f32_to_f16_clamped_sm70:
+;   NaN -> +0.0f, -0.0f preserved, FMNMX clamp [-65504.0f, +65504.0f], RNE F2F.F16.F32).
+; All SM70 cross-pipe / FALU / MIO store-data stalls strictly >= 6c (FSETP->SEL >= 13c).
+; Args: s0, s1, s2, s3, t0, t1, t2, t3, d0, d1, r_max, r_min
+%macro Q19_CLAMP_PACK4_F16_COPY 12
+    S_FSETP_R           CMP_EQ, P0, %1, %1, CTRL_ALU(1)
+    S_FSETP_R           CMP_EQ, P1, %2, %2, CTRL_ALU(1)
+    S_FSETP_R           CMP_EQ, P2, %3, %3, CTRL_ALU(1)
+    S_FSETP_R           CMP_EQ, P3, %4, %4, CTRL_YLD(13)
+    S_SEL_R             %5, %1, RZ, P0, CTRL_ALU(1)
+    S_SEL_R             %6, %2, RZ, P1, CTRL_ALU(1)
+    S_SEL_R             %7, %3, RZ, P2, CTRL_ALU(1)
+    S_SEL_R             %8, %4, RZ, P3, CTRL_ALU(6)
+    S_FMIN_R            %5, %5, %11, CTRL_ALU(1)
+    S_FMIN_R            %6, %6, %11, CTRL_ALU(1)
+    S_FMIN_R            %7, %7, %11, CTRL_ALU(1)
+    S_FMIN_R            %8, %8, %11, CTRL_ALU(6)
+    S_FMAX_R            %5, %5, %12, CTRL_ALU(1)
+    S_FMAX_R            %6, %6, %12, CTRL_ALU(1)
+    S_FMAX_R            %7, %7, %12, CTRL_ALU(1)
+    S_FMAX_R            %8, %8, %12, CTRL_ALU(6)
+    S_F2F_F16_F32       %5, %5, CTRL_WR(0, 1)
+    S_F2F_F16_F32       %6, %6, CTRL_WR(1, 1)
+    S_F2F_F16_F32       %7, %7, CTRL_WR(2, 1)
+    S_F2F_F16_F32       %8, %8, CTRL_WR(3, 4)
+    S_PRMT_I            %9,  %5, 0x5410, %6, CTRL_WAIT(3, 1)
+    S_PRMT_I            %10, %7, 0x5410, %8, CTRL_WAIT(12, 6)
+%endmacro
+
 ; ----------------------------------------------------------------------------
 ; 2. k_df2_swa_attn_b8_splitk_red_sm70
 ;    Exact log-sum-exp combine across active splits + optional FP32 store +
-;    fused Q8_1_F32 quantization (exact ABI/guard parity with k_df2_swa_attn_b8_sm70!)
+;    optional clamped FP16 store + fused Q8_1_F32 quantization!
 ;    grid = (16, 8, 1), block = 32 (1 warp), regs = 48 (max GP <= R43), smem = 0x400
 ;    c0[0x160] u64 out_f32_va     ([8, 2048] f32; 0 = skip)
 ;    c0[0x168] u64 out_qs_va      ([8, 2048] int8 Q8_1_F32; 0 = skip)
@@ -526,6 +557,8 @@ k_df2_swa_attn_b8_splitk_sm70:
 ;    c0[0x178] u64 sk_buf_va      (ACT_SK_OFF)
 ;    c0[0x180] u64 state_va       ([+44]=df2_ctx_len s; 0 -> c0[0x188]=s_imm)
 ;    c0[0x188] u32 s_imm
+;    (c0[0x18c..0x19f] reserved for HMMA split-K reducer ring_cap/split_k/far ABI)
+;    c0[0x1a0] u64 out_f16_va     (optional [8, 2048] f16 clamped [-65504,65504]+NaN->0; 0 = skip)
 ; ----------------------------------------------------------------------------
 align 256
 k_df2_swa_attn_b8_splitk_red_sm70:
@@ -630,9 +663,24 @@ k_df2_swa_attn_b8_splitk_red_sm70:
     S_MOV_C0            R5, 0x164, CTRL_ALU(6)
     S_LOP3_R            R6, R4, R5, LOP3_OR, CTRL_ALU(6)
     S_ISETP_U32_I       CMP_EQ, P0, R6, 0, CTRL_YLD(13)
-    S_BRA               .swsr_q81, PRED_P0, CTRL_ALU(5)
+    S_BRA               .swsr_f16, PRED_P0, CTRL_ALU(5)
     S_IMAD_WIDE_U32_I   R4, R12, 4, R4, CTRL_ALU(6)
     S_STG_E_128         R4, 0, R36, CTRL_RD(5, 2)
+    S_NOP               CTRL_WAIT(32, 1)
+
+.swsr_f16:
+    S_WARPSYNC_ALL      CTRL_ALU(6)
+    ; Optional clamped FP16 store ([-65504, 65504] + NaN->0; preserves R36..R39!)
+    S_MOV_C0            R4, 0x1a0, CTRL_ALU(1)              ; out_f16_va (leaves 0x18c..0x19f free)
+    S_MOV_C0            R5, 0x1a4, CTRL_ALU(6)
+    S_LOP3_R            R6, R4, R5, LOP3_OR, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_EQ, P0, R6, 0, CTRL_YLD(13)
+    S_BRA               .swsr_q81, PRED_P0, CTRL_ALU(5)
+    S_MOV_I             R28, Q19_F32_F16_MAX, CTRL_ALU(1)
+    S_MOV_I             R29, Q19_F32_F16_MIN, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R4, R12, 2, R4, CTRL_ALU(6)         ; &out_f16[i, qh*128 + lane*4]
+    Q19_CLAMP_PACK4_F16_COPY R36, R37, R38, R39, R20, R21, R22, R23, R24, R25, R28, R29
+    S_STG_E_64          R4, 0, R24, CTRL_RD(5, 2)
     S_NOP               CTRL_WAIT(32, 1)
 
 .swsr_q81:
@@ -2040,6 +2088,7 @@ k_df2_sel_gather_succ_sm70:
 ;    c0[0x190] u64 state_va          ([+56]=df2_anchor_tok; 0 -> c0[0x19c]=anchor_imm)
 ;    c0[0x198] u32 vocab_size        (248320)
 ;    c0[0x19c] u32 anchor_imm
+;    c0[0x1a0] u32 h_proj_sk         (optional split-K count on h_proj_va [sk, 7, 256]; 0/1 = single-split)
 ; ----------------------------------------------------------------------------
 align 256
 k_df2_selector_walk_fast_sm70:
@@ -2105,7 +2154,22 @@ k_df2_selector_walk_fast_sm70:
 
     ; 1. Compute q_r (R32) = A_pred[pred, r] * H[step, r] (100% local HBM2!)
     S_LDS               R8,  RZ,  0x800, CTRL_WR(0, 1)      ; pred
-    S_LDG_E             R30, R40, 0,     CTRL_WR(1, 2)      ; H[step, r]
+    S_LDG_E             R30, R40, 0,     CTRL_WR(1, 1)      ; H[0, step, r]
+    S_MOV_C0            R25, 0x1a0, CTRL_ALU(6)             ; h_proj_sk (0/1 = single-split)
+    S_ISETP_U32_I       CMP_EQ, P1, R25, 10, CTRL_YLD(13)
+    S_BRA               .swkf_h_nop10, PRED_NP1, CTRL_ALU(5)
+    ; Fast path h_proj_sk == 10: overlap all 9 extra splits with pred_q/pred_d HBM2 load (1 RTT!)
+    S_LDG_E             R16, R40,  7168, CTRL_WR(1, 1)
+    S_LDG_E             R17, R40, 14336, CTRL_WR(1, 1)
+    S_LDG_E             R18, R40, 21504, CTRL_WR(1, 1)
+    S_LDG_E             R19, R40, 28672, CTRL_WR(1, 1)
+    S_LDG_E             R20, R40, 35840, CTRL_WR(1, 1)
+    S_LDG_E             R21, R40, 43008, CTRL_WR(1, 1)
+    S_LDG_E             R22, R40, 50176, CTRL_WR(1, 1)
+    S_LDG_E             R23, R40, 57344, CTRL_WR(1, 1)
+    S_LDG_E             R24, R40, 64512, CTRL_WR(1, 2)
+.swkf_h_nop10:
+    S_WARPSYNC_ALL      CTRL_ALU(6)
     S_IMIN_U32_R        R8,  R8,  R39,   CTRL_WAIT(1, 6)
     S_IMAD_WIDE_U32_I   R10, R8,  256, R42, CTRL_ALU(1)     ; &pred_q[pred, r]
     S_IMAD_WIDE_U32_I   R12, R8,  16,  R44, CTRL_ALU(6)     ; &pred_d[pred, r>>5]
@@ -2114,7 +2178,34 @@ k_df2_selector_walk_fast_sm70:
     S_F16_TO_F32_H0     R15, R15, CTRL_WAIT(4, 1)
     S_I2F_S32           R14, R14, CTRL_ALU(6)               ; >= 11c since HADD2 R15!
     S_FMUL_R            R32, R14, R15, CTRL_ALU(6)          ; A_r
-    S_FMUL_R            R32, R32, R30, CTRL_WAIT(2, 6)      ; q_r = A_r * H_r
+    S_BRA               .swkf_h_chk_gen, PRED_NP1, CTRL_ALU(5)
+    S_FADD_R            R30, R30, R16, CTRL_WAIT(2, 1)
+    S_FADD_R            R17, R17, R18, CTRL_ALU(1)
+    S_FADD_R            R19, R19, R20, CTRL_ALU(1)
+    S_FADD_R            R21, R21, R22, CTRL_ALU(1)
+    S_FADD_R            R23, R23, R24, CTRL_ALU(6)
+    S_FADD_R            R30, R30, R17, CTRL_ALU(1)
+    S_FADD_R            R19, R19, R21, CTRL_ALU(6)
+    S_FADD_R            R30, R30, R19, CTRL_ALU(6)
+    S_FADD_R            R30, R30, R23, CTRL_ALU(6)
+    S_BRA               .swkf_h_done, PRED_PT, CTRL_ALU(5)
+.swkf_h_chk_gen:
+    S_ISETP_U32_I       CMP_GT, P0, R25, 1, CTRL_WAIT_YLD(2, 13)
+    S_BRA               .swkf_h_done, PRED_NP0, CTRL_ALU(5)
+    S_MOV_R             R26, R40, CTRL_ALU(1)
+    S_MOV_R             R27, R41, CTRL_ALU(1)
+    S_MOV_I             R29, 1,   CTRL_ALU(6)
+.swkf_h_lp:
+    S_ISETP_U32_R       CMP_GE, P0, R29, R25, CTRL_YLD(13)
+    S_BRA               .swkf_h_done, PRED_P0, CTRL_ALU(5)
+    S_IMAD_WIDE_U32_I   R26, R33, 7168, R26, CTRL_ALU(6)    ; + 7 * 256 * 4 B
+    S_LDG_E             R28, R26, 0, CTRL_WR(1, 4)
+    S_FADD_R            R30, R30, R28, CTRL_WAIT(2, 6)
+    S_IADD3_I           R29, R29, 1, RZ, CTRL_ALU(6)
+    S_BRA               .swkf_h_lp, PRED_PT, CTRL_ALU(5)
+.swkf_h_done:
+    S_WARPSYNC_ALL      CTRL_ALU(6)
+    S_FMUL_R            R32, R32, R30, CTRL_ALU(6)          ; q_r = A_r * H_r
 
     ; 2. Evaluate all 16 candidates in 4 pipelined batches of 4 (0 NVLink traffic!)
     S_MOV_I             R29, 0, CTRL_ALU(6)                 ; j_base = 0, 4, 8, 12

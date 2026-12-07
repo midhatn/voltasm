@@ -88,6 +88,8 @@
 %endif
 %define TD_F32_127          0x42fe0000  ; +127.0f
 %define TD_F32_NEG_127      0xc2fe0000  ; -127.0f
+%define TD_F32_F16_MAX      0x477fe000  ; +65504.0f (FP16 finite max)
+%define TD_F32_F16_MIN      0xc77fe000  ; -65504.0f (FP16 finite min)
 %define TD_F32_INV_127      0x3c010204  ; 1.0f / 127.0f
 %define TD_F32_NEG_1P5      0xbfc00000  ; -1.5f
 %define TD_F32_MIN_AMAX     0x0da24260  ; 1.0e-30f (prevents 127/amax +inf -> 0*inf NaN -> FMNMX=-127!)
@@ -154,6 +156,36 @@ global k_df2_quant_f32_to_q8_1_sm70
     S_F2F_F16_F32       %4, %4, CTRL_WR(3, 4)
     S_PRMT_I            %5, %1, 0x5410, %2, CTRL_WAIT(3, 1)
     S_PRMT_I            %6, %3, 0x5410, %4, CTRL_WAIT(12, 6)
+%endmacro
+
+; Non-destructive clamped FP32->FP16x2 pack (bit-exact to k_pr7_tap_f32_to_f16_clamped_sm70:
+;   NaN -> +0.0f, -0.0f preserved, FMNMX clamp [-65504.0f, +65504.0f], RNE F2F.F16.F32).
+; All SM70 cross-pipe / FALU / MIO store-data stalls strictly >= 6c (FSETP->SEL >= 13c).
+; Args: s0, s1, s2, s3, t0, t1, t2, t3, d0, d1, r_max, r_min
+; Preserves s0..s3; clobbers P0..P3, t0..t3, d0, d1; uses XU bars 0..3.
+%macro TD_CLAMP_PACK4_F16_COPY 12
+    S_FSETP_R           CMP_EQ, P0, %1, %1, CTRL_ALU(1)
+    S_FSETP_R           CMP_EQ, P1, %2, %2, CTRL_ALU(1)
+    S_FSETP_R           CMP_EQ, P2, %3, %3, CTRL_ALU(1)
+    S_FSETP_R           CMP_EQ, P3, %4, %4, CTRL_YLD(13)
+    S_SEL_R             %5, %1, RZ, P0, CTRL_ALU(1)
+    S_SEL_R             %6, %2, RZ, P1, CTRL_ALU(1)
+    S_SEL_R             %7, %3, RZ, P2, CTRL_ALU(1)
+    S_SEL_R             %8, %4, RZ, P3, CTRL_ALU(6)
+    S_FMIN_R            %5, %5, %11, CTRL_ALU(1)
+    S_FMIN_R            %6, %6, %11, CTRL_ALU(1)
+    S_FMIN_R            %7, %7, %11, CTRL_ALU(1)
+    S_FMIN_R            %8, %8, %11, CTRL_ALU(6)
+    S_FMAX_R            %5, %5, %12, CTRL_ALU(1)
+    S_FMAX_R            %6, %6, %12, CTRL_ALU(1)
+    S_FMAX_R            %7, %7, %12, CTRL_ALU(1)
+    S_FMAX_R            %8, %8, %12, CTRL_ALU(6)
+    S_F2F_F16_F32       %5, %5, CTRL_WR(0, 1)
+    S_F2F_F16_F32       %6, %6, CTRL_WR(1, 1)
+    S_F2F_F16_F32       %7, %7, CTRL_WR(2, 1)
+    S_F2F_F16_F32       %8, %8, CTRL_WR(3, 4)
+    S_PRMT_I            %9,  %5, 0x5410, %6, CTRL_WAIT(3, 1)
+    S_PRMT_I            %10, %7, 0x5410, %8, CTRL_WAIT(12, 6)
 %endmacro
 
 ; Warp-wide FP32 sum reduction via 5x SHFL.BFLY on %1 (scratch %2, uses bar 0)
@@ -1770,6 +1802,8 @@ k_df2_gemm_q8_0_q8_1_b8_sm70:
 ;     c0[0x1c4] u32 flags           (bit 0: dyn_is_side1_only [B,2,320]; bit 1: B from state[+48] n_ctx;
 ;                                    bit 2: force B=B_imm even when state_va!=0 [reads df2_call_seq only!])
 ;     c0[0x1c8] u32 B_imm           (fallback B when state_va == 0 or flags&4)
+;     c0[0x1cc] u32 reserved        (0)
+;     c0[0x1d0] u64 out_f16_va      (optional [B, 5120] f16 clamped [-65504,65504]+NaN->0; 0 = skip)
 ; ----------------------------------------------------------------------------
 align 256
 k_df2_ar_conv_res_norm_f32_sm70:
@@ -2074,20 +2108,36 @@ k_df2_ar_conv_res_norm_f32_sm70:
 
 .dfar_out:
     S_WARPSYNC_ALL      CTRL_WAIT(32, 6)
-    ; 7a. Optional FP32 norm_out store (needed for conv_prepare & final output_norm!)
+    ; 7a. Optional FP32 norm_out store (needed for conv_prepare!)
     S_MOV_C0            R40, 0x170, CTRL_ALU(1)             ; out_f32_va
     S_MOV_C0            R41, 0x174, CTRL_ALU(6)
     S_LOP3_R            R42, R40, R41, LOP3_OR, CTRL_ALU(6)
     S_ISETP_U32_I       CMP_EQ, P0, R42, 0, CTRL_YLD(13)
-    S_BRA               .dfar_q81, PRED_P0, CTRL_ALU(5)
+    S_BRA               .dfar_f16, PRED_P0, CTRL_ALU(5)
     S_IMAD_WIDE_U32_I   R40, R55, 4, R40, CTRL_ALU(6)
     S_STG_E_128         R40, 0,  R0, CTRL_RD(5, 1)
     S_STG_E_128         R40, 16, R4, CTRL_RD(5, 2)
     S_NOP               CTRL_WAIT(32, 1)
 
+.dfar_f16:
+    S_WARPSYNC_ALL      CTRL_ALU(6)
+    ; 7b. Optional clamped FP16 norm_out store ([-65504, 65504] + NaN->0; preserves R0..R7!)
+    S_MOV_C0            R40, 0x1d0, CTRL_ALU(1)             ; out_f16_va
+    S_MOV_C0            R41, 0x1d4, CTRL_ALU(6)
+    S_LOP3_R            R42, R40, R41, LOP3_OR, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_EQ, P0, R42, 0, CTRL_YLD(13)
+    S_BRA               .dfar_q81, PRED_P0, CTRL_ALU(5)
+    S_MOV_I             R32, TD_F32_F16_MAX, CTRL_ALU(1)
+    S_MOV_I             R33, TD_F32_F16_MIN, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R40, R55, 2, R40, CTRL_ALU(6)       ; &out_f16[t, tid*8]
+    TD_CLAMP_PACK4_F16_COPY R0, R1, R2, R3, R24, R25, R26, R27, R16, R17, R32, R33
+    TD_CLAMP_PACK4_F16_COPY R4, R5, R6, R7, R28, R29, R30, R31, R18, R19, R32, R33
+    S_STG_E_128         R40, 0, R16, CTRL_RD(5, 2)
+    S_NOP               CTRL_WAIT(32, 1)
+
 .dfar_q81:
     S_WARPSYNC_ALL      CTRL_ALU(6)
-    ; 7b. Optional fused Q8_1_F32 Quantization (4 threads x 8 floats = 32-elem block!)
+    ; 7c. Optional fused Q8_1_F32 Quantization (4 threads x 8 floats = 32-elem block!)
     S_MOV_C0            R40, 0x160, CTRL_ALU(1)             ; out_qs_va
     S_MOV_C0            R41, 0x164, CTRL_ALU(1)
     S_MOV_C0            R42, 0x168, CTRL_ALU(1)             ; out_d_va
@@ -2155,6 +2205,8 @@ k_df2_ar_conv_res_norm_f32_sm70:
 ;     c0[0x190] u64 dyn_finish_va   ([B, 640] f32 saved dyn[:, 1]; 0 = skip copy)
 ;     c0[0x198] u64 state_va        ([+16]=B; if 0 -> c0[0x1a0]=B_imm)
 ;     c0[0x1a0] u32 B_imm
+;     c0[0x1a4] u32 dyn_sk          (optional split-K count on dyn_raw_va [sk, B, 1280]; 0/1 = single-split)
+;     c0[0x1a8] u64 out_f16_va      (optional [B, 5120] f16 clamped [-65504,65504]+NaN->0; 0 = skip)
 ; ----------------------------------------------------------------------------
 align 256
 k_df2_conv_prepare_q8_sm70:
@@ -2172,6 +2224,10 @@ k_df2_conv_prepare_q8_sm70:
     S_ISETP_U32_R       CMP_GE, P0, R39, R40, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
 
+    ; Optional split-K metadata for dyn_raw_va: R44 = dyn_sk, R45 = B * 1280 * 4 bytes
+    S_MOV_C0            R44, 0x1a4, CTRL_ALU(1)             ; dyn_sk (0/1 = single-split)
+    S_IMAD_I            R45, R40, 5120, RZ, CTRL_ALU(6)     ; split byte stride = B * 1280 * 4
+
     ; Optional save dyn[t, 1, 0..1, 0..319] (640 floats = 1 float per thread tid 0..639!)
     S_MOV_C0            R30, 0x190, CTRL_ALU(1)             ; dyn_finish_va
     S_MOV_C0            R31, 0x194, CTRL_ALU(1)
@@ -2186,8 +2242,36 @@ k_df2_conv_prepare_q8_sm70:
     S_IADD3_I           R34, R34, 640,  RZ,  CTRL_ALU(6)    ; t*1280 + 640 + tid
     S_IMAD_WIDE_U32_I   R36, R34, 4, R32, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R30, R35, 4, R30, CTRL_ALU(6)
-    S_LDG_E             R28, R36, 0, CTRL_WR(0, 4)
-    S_STG_E             R30, 0, R28, CTRL_RD_WAIT(5, 1, 2)
+    S_LDG_E             R28, R36, 0, CTRL_WR(0, 2)
+    S_ISETP_U32_I       CMP_GT, P3, R44, 1, CTRL_YLD(13)
+    S_BRA               .dfcp_fin_st, PRED_NP3, CTRL_ALU(5)
+    S_MOV_I             R25, 1, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_EQ, P4, R44, 4, CTRL_YLD(13)
+    S_BRA               .dfcp_fin_sk_lp_init, PRED_NP4, CTRL_ALU(5)
+    ; Fast path dyn_sk == 4: issue splits 1..3 in parallel with split 0, tree-sum (s0+s1)+(s2+s3)
+    S_IMAD_WIDE_U32_R   R20, R25, R45, R36, CTRL_ALU(6)     ; s=1
+    S_IMAD_WIDE_U32_R   R22, R25, R45, R20, CTRL_ALU(6)     ; s=2
+    S_IMAD_WIDE_U32_R   R24, R25, R45, R22, CTRL_ALU(6)     ; s=3
+    S_LDG_E             R16, R20, 0, CTRL_WR(0, 1)
+    S_LDG_E             R17, R22, 0, CTRL_WR(0, 1)
+    S_LDG_E             R18, R24, 0, CTRL_WR(0, 2)
+    S_FADD_R            R28, R28, R16, CTRL_WAIT(1, 1)
+    S_FADD_R            R17, R17, R18, CTRL_ALU(6)
+    S_FADD_R            R28, R28, R17, CTRL_ALU(6)
+    S_BRA               .dfcp_fin_st, PRED_PT, CTRL_ALU(5)
+.dfcp_fin_sk_lp_init:
+    S_MOV_I             R24, 1, CTRL_WAIT(1, 6)
+.dfcp_fin_sk_lp:
+    S_ISETP_U32_R       CMP_GE, P4, R24, R44, CTRL_YLD(13)
+    S_BRA               .dfcp_fin_st, PRED_P4, CTRL_ALU(5)
+    S_IMAD_WIDE_U32_R   R36, R25, R45, R36, CTRL_ALU(6)
+    S_LDG_E             R26, R36, 0, CTRL_WR(0, 4)
+    S_FADD_R            R28, R28, R26, CTRL_WAIT(1, 6)
+    S_IADD3_I           R24, R24, 1, RZ, CTRL_ALU(6)
+    S_BRA               .dfcp_fin_sk_lp, PRED_PT, CTRL_ALU(5)
+.dfcp_fin_st:
+    S_WARPSYNC_ALL      CTRL_WAIT(1, 6)
+    S_STG_E             R30, 0, R28, CTRL_RD(5, 2)
     S_NOP               CTRL_WAIT(32, 1)
 
 .dfcp_load:
@@ -2221,7 +2305,39 @@ k_df2_conv_prepare_q8_sm70:
     S_LDG_E_128         R20, R28, 16,    CTRL_WR(2, 1), PRED_P2 ; x[t-1, 4..7]
     S_LDG_E             R43, R32, 1280,  CTRL_WR(2, 2), PRED_P2 ; dyn1
 
-    ; Compute tap 0: (base0 + dyn0) * x[t] (frees R8..R15 for base[0,1] -> max_R = R43 <= R45 @ regs=48!)
+    ; Optional split-K reduction for dyn0 (R42) when dyn_sk (R44) > 1
+    S_ISETP_U32_I       CMP_GT, P3, R44, 1, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_EQ, P4, R44, 4, CTRL_YLD(13)
+    S_BRA               .dfcp_tap0, PRED_NP3, CTRL_ALU(5)
+    S_MOV_I             R26, 1, CTRL_WAIT(1, 6)             ; drain bar 0 so R34:35 is free!
+    S_BRA               .dfcp_d0_lp_init, PRED_NP4, CTRL_ALU(5)
+    ; Fast path dyn_sk == 4: keep R24:25, R36:37, R34:35 live for tap-1 dyn1 (+1280B)!
+    S_IMAD_WIDE_U32_R   R24, R26, R45, R32, CTRL_ALU(6)     ; s=1
+    S_IMAD_WIDE_U32_R   R36, R26, R45, R24, CTRL_ALU(6)     ; s=2
+    S_IMAD_WIDE_U32_R   R34, R26, R45, R36, CTRL_ALU(6)     ; s=3
+    S_LDG_E             R27, R24, 0, CTRL_WR(1, 1)          ; d0[1]
+    S_LDG_E             R40, R36, 0, CTRL_WR(1, 1)          ; d0[2] (R40 dead after stride_b)
+    S_LDG_E             R26, R34, 0, CTRL_WR(1, 2)          ; d0[3]
+    S_FADD_R            R42, R42, R27, CTRL_WAIT(2, 1)      ; d0[0]+d0[1]
+    S_FADD_R            R40, R40, R26, CTRL_ALU(6)          ; d0[2]+d0[3]
+    S_FADD_R            R42, R42, R40, CTRL_ALU(6)
+    S_BRA               .dfcp_tap0, PRED_PT, CTRL_ALU(5)
+.dfcp_d0_lp_init:
+    S_MOV_R             R24, R32, CTRL_WAIT(2, 1)           ; wait d0[0] bar 1; preserve R32:33 for d1!
+    S_MOV_R             R25, R33, CTRL_ALU(1)
+    S_MOV_I             R40, 1,   CTRL_ALU(6)
+.dfcp_d0_lp:
+    S_ISETP_U32_R       CMP_GE, P1, R40, R44, CTRL_YLD(13)
+    S_BRA               .dfcp_tap0, PRED_P1, CTRL_ALU(5)
+    S_IMAD_WIDE_U32_R   R24, R26, R45, R24, CTRL_ALU(6)
+    S_LDG_E             R27, R24, 0, CTRL_WR(1, 4)
+    S_FADD_R            R42, R42, R27, CTRL_WAIT(2, 6)
+    S_IADD3_I           R40, R40, 1, RZ, CTRL_ALU(6)
+    S_BRA               .dfcp_d0_lp, PRED_PT, CTRL_ALU(5)
+
+.dfcp_tap0:
+    S_WARPSYNC_ALL      CTRL_ALU(6)
+    ; Compute tap 0: (base0 + dyn0) * x[t] (frees R8..R15 for base[0,1] -> max_R = R45 <= R45 @ regs=48!)
     S_FADD_R            R8,  R8,  R42, CTRL_WAIT(3, 1)
     S_FADD_R            R9,  R9,  R42, CTRL_ALU(1)
     S_FADD_R            R10, R10, R42, CTRL_ALU(1)
@@ -2243,6 +2359,31 @@ k_df2_conv_prepare_q8_sm70:
     S_BRA               .dfcp_out, PRED_NP2, CTRL_ALU(5)
     S_LDG_E_128         R8,  R30, 20480, CTRL_WR(3, 1)
     S_LDG_E_128         R12, R30, 20496, CTRL_WR(3, 2)
+    ; Optional split-K reduction for dyn1 (R43), overlapped with base[0,1] (bar 3)!
+    S_BRA               .dfcp_tap1, PRED_NP3, CTRL_ALU(5)
+    S_BRA               .dfcp_d1_lp_init, PRED_NP4, CTRL_ALU(5)
+    S_LDG_E             R27, R24, 1280, CTRL_WR(2, 1)       ; d1[1] (reuses R24:25!)
+    S_LDG_E             R40, R36, 1280, CTRL_WR(2, 1)       ; d1[2] (reuses R36:37!)
+    S_LDG_E             R26, R34, 1280, CTRL_WR(2, 2)       ; d1[3] (reuses R34:35!)
+    S_FADD_R            R43, R43, R27, CTRL_WAIT(4, 1)      ; d1[0]+d1[1]
+    S_FADD_R            R40, R40, R26, CTRL_ALU(6)          ; d1[2]+d1[3]
+    S_FADD_R            R43, R43, R40, CTRL_ALU(6)
+    S_BRA               .dfcp_tap1, PRED_PT, CTRL_ALU(5)
+.dfcp_d1_lp_init:
+    S_MOV_R             R24, R32, CTRL_WAIT(4, 1)           ; wait d1[0] bar 2
+    S_MOV_R             R25, R33, CTRL_ALU(1)
+    S_MOV_I             R40, 1,   CTRL_ALU(6)
+.dfcp_d1_lp:
+    S_ISETP_U32_R       CMP_GE, P1, R40, R44, CTRL_YLD(13)
+    S_BRA               .dfcp_tap1, PRED_P1, CTRL_ALU(5)
+    S_IMAD_WIDE_U32_R   R24, R26, R45, R24, CTRL_ALU(6)
+    S_LDG_E             R27, R24, 1280, CTRL_WR(2, 4)
+    S_FADD_R            R43, R43, R27, CTRL_WAIT(4, 6)
+    S_IADD3_I           R40, R40, 1, RZ, CTRL_ALU(6)
+    S_BRA               .dfcp_d1_lp, PRED_PT, CTRL_ALU(5)
+
+.dfcp_tap1:
+    S_WARPSYNC_ALL      CTRL_ALU(6)
     S_FADD_R            R8,  R8,  R43, CTRL_WAIT(12, 1)
     S_FADD_R            R9,  R9,  R43, CTRL_ALU(1)
     S_FADD_R            R10, R10, R43, CTRL_ALU(1)
@@ -2267,10 +2408,26 @@ k_df2_conv_prepare_q8_sm70:
     S_MOV_C0            R29, 0x174, CTRL_ALU(6)
     S_LOP3_R            R30, R28, R29, LOP3_OR, CTRL_ALU(6)
     S_ISETP_U32_I       CMP_EQ, P0, R30, 0, CTRL_YLD(13)
-    S_BRA               .dfcp_q81, PRED_P0, CTRL_ALU(5)
+    S_BRA               .dfcp_f16, PRED_P0, CTRL_ALU(5)
     S_IMAD_WIDE_U32_I   R28, R41, 4, R28, CTRL_ALU(6)
     S_STG_E_128         R28, 0,  R0, CTRL_RD(5, 1)
     S_STG_E_128         R28, 16, R4, CTRL_RD(5, 2)
+    S_NOP               CTRL_WAIT(32, 1)
+
+.dfcp_f16:
+    S_WARPSYNC_ALL      CTRL_ALU(6)
+    ; Optional clamped FP16 output store ([-65504, 65504] + NaN->0; preserves R0..R7!)
+    S_MOV_C0            R28, 0x1a8, CTRL_ALU(1)             ; out_f16_va
+    S_MOV_C0            R29, 0x1ac, CTRL_ALU(6)
+    S_LOP3_R            R30, R28, R29, LOP3_OR, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_EQ, P0, R30, 0, CTRL_YLD(13)
+    S_BRA               .dfcp_q81, PRED_P0, CTRL_ALU(5)
+    S_MOV_I             R24, TD_F32_F16_MAX, CTRL_ALU(1)
+    S_MOV_I             R25, TD_F32_F16_MIN, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R28, R41, 2, R28, CTRL_ALU(6)       ; &out_f16[t, tid*8]
+    TD_CLAMP_PACK4_F16_COPY R0, R1, R2, R3, R8,  R9,  R10, R11, R16, R17, R24, R25
+    TD_CLAMP_PACK4_F16_COPY R4, R5, R6, R7, R12, R13, R14, R15, R18, R19, R24, R25
+    S_STG_E_128         R28, 0, R16, CTRL_RD(5, 2)
     S_NOP               CTRL_WAIT(32, 1)
 
 .dfcp_q81:
