@@ -227,6 +227,9 @@ global st_perm_host_ptr
 global st_frspec_pre_sharded
 global g_vfp6_i8g64_v2
 global st_parse_kv_v_center_file
+global st_parse_dlsa_router_file
+global dlsa_compute_vram_layout
+global dlsa_plan_step
 
 section .rodata
 s_idx_file:     db "/model.safetensors.index.json", 0
@@ -241,6 +244,66 @@ s_k_dtype:      db "dtype", 0
 s_k_shape:      db "shape", 0
 s_k_offsets:    db "data_offsets", 0
 s_k_vcenter:    db "kv_v_center", 0
+s_dk_hbias:     db "head_bias", 0
+s_dk_logtau:    db "log_tau", 0
+s_dk_wsal:      db "w_sal", 0
+s_dk_wk:        db "W_k", 0
+s_dk_wq:        db "W_q", 0
+s_dm_bs:        db "block_size", 0
+s_dm_lw:        db "local_window", 0
+s_dm_topk:      db "far_topk_blocks", 0
+s_dm_nkvh:      db "n_kv_heads", 0
+s_dm_gqa:       db "gqa_groups", 0
+s_dm_agg:       db "gqa_agg", 0
+s_dm_stype:     db "sidecar_type", 0
+s_dm_dnope:     db "d_nope", 0
+s_dm_didx:      db "d_idx", 0
+s_dm_nl:        db "n_full_layers", 0
+s_dm_nqh:       db "n_q_heads", 0
+s_dv_16:        db "16", 0
+s_dv_1024:      db "1024", 0
+s_dv_256:       db "256", 0
+s_dv_4:         db "4", 0
+s_dv_6:         db "6", 0
+s_dv_lse:       db "logsumexp", 0
+s_dv_dlsartr:   db "dlsa_router", 0
+s_dv_192:       db "192", 0
+s_dv_64:        db "64", 0
+s_dv_24:        db "24", 0
+align 8
+; Compact descriptor table for the 5 published dlsa_router.safetensors tensors:
+;   {dq name, dq dtype_str, dd ndim, dd align_b, dd d0,d1,d2,d3,d4, dd pad, dq full_bytes, dq dst_off, dq half_layer_bytes}
+; Stride = 72 bytes per entry (5 entries = 360 bytes; 8-byte aligned).
+dlsa_tdesc:
+    dq s_dk_hbias,  s_dt_f32
+    dd 3, 4, 16, 4, 6, 0, 0, 0
+    dq 1536,    0,      48
+    dq s_dk_logtau, s_dt_f32
+    dd 2, 4, 16, 4, 0, 0, 0, 0
+    dq 256,     768,    8
+    dq s_dk_wsal,   s_dt_f32
+    dd 3, 4, 16, 4, 192, 0, 0, 0
+    dq 49152,   896,    1536
+    dq s_dk_wk,     s_dt_f16
+    dd 4, 2, 16, 4, 192, 64, 0, 0
+    dq 1572864, 25472,  49152
+    dq s_dk_wq,     s_dt_f16
+    dd 5, 2, 16, 4, 6, 192, 64, 0
+    dq 9437184, 811904, 294912
+; Metadata key/expected-value pairs (11 entries x 16 B, NULL-terminated)
+dlsa_meta_checks:
+    dq s_dm_bs,    s_dv_16
+    dq s_dm_lw,    s_dv_1024
+    dq s_dm_topk,  s_dv_256
+    dq s_dm_nkvh,  s_dv_4
+    dq s_dm_gqa,   s_dv_6
+    dq s_dm_agg,   s_dv_lse
+    dq s_dm_stype, s_dv_dlsartr
+    dq s_dm_dnope, s_dv_192
+    dq s_dm_didx,  s_dv_64
+    dq s_dm_nl,    s_dv_16
+    dq s_dm_nqh,   s_dv_24
+    dq 0, 0
 
 s_dt_f32:       db "F32", 0
 s_dt_f16:       db "F16", 0
@@ -6628,4 +6691,829 @@ st_parse_kv_v_center_file:
     pop     r12
     pop     rbp
     pop     rbx
+    ret
+
+; ============================================================================
+; st_parse_dlsa_router_file(path [rdi], out_r0 [rsi], out_r1 [rdx], out_hash [rcx])
+;   Strictly validates the published 5-tensor dlsa_router.safetensors sidecar:
+;     - Regular file, 11,061,002 <= size <= 32 MiB
+;     - Bounded JSON header (2 <= hdr_len <= 1 MiB), exact 11,060,992 B payload
+;     - Optional "__metadata__" (validates recognized schema keys if present)
+;     - Exact 5 tensors (any JSON key order, pairwise non-overlapping offsets):
+;         head_bias : F32 [16, 4, 6]          (1,536 B)
+;         log_tau   : F32 [16, 4]             (256 B)
+;         w_sal     : F32 [16, 4, 192]        (49,152 B)
+;         W_k       : F16 [16, 4, 192, 64]    (1,572,864 B)
+;         W_q       : F16 [16, 4, 6, 192, 64] (9,437,184 B)
+;     - Every F32 and F16 element must be finite (no NaN/Inf)
+;   On success: slices TP=2 rank 0 (kv_h 0..1) -> out_r0 (5,530,496 B) and
+;   rank 1 (kv_h 2..3) -> out_r1 (5,530,496 B) at canonical zero-transpose
+;   offsets {0, 768, 896, 25472, 811904}, writes non-zero canonical 64-bit
+;   FNV-1a hash (XOR "DLSARTR1") to *out_hash if non-NULL, returns 0.
+;   Evicts page cache via munmap -> fadvise64(DONTNEED) -> close on exit.
+;   Returns -2 on ENOENT, -1 on any validation/IO error (atomic: 0 output writes).
+; ============================================================================
+%define DLSA_PAYLOAD_BYTES      11060992
+%define DLSA_RANK_BYTES         5530496
+%define DLSA_FILE_MAX_BYTES     33554432
+
+_dlsa_u64:
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .du_err
+    movzx   ecx, byte [rbx]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .du_err
+    xor     eax, eax
+.du_lp:
+    cmp     rbx, r15
+    jae     .du_ok
+    movzx   ecx, byte [rbx]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .du_ok
+    cmp     rax, DLSA_FILE_MAX_BYTES
+    ja      .du_err
+    imul    rax, rax, 10
+    add     rax, rcx
+    inc     rbx
+    jmp     .du_lp
+.du_ok:
+    cmp     rax, DLSA_FILE_MAX_BYTES
+    ja      .du_err
+    xor     edx, edx
+    ret
+.du_err:
+    mov     rdx, -1
+    ret
+
+st_parse_dlsa_router_file:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    ; Stack layout (440 B; 440 + 56 = 496 = 31*16, 16B aligned!):
+    ;   [rsp+0]   = out_r0          [rsp+8]   = out_r1
+    ;   [rsp+16]  = out_hash        [rsp+24]  = mmap base
+    ;   [rsp+32]  = file_sz         [rsp+40]  = data_ptr
+    ;   [rsp+48]  = fd (d)          [rsp+52]  = found_mask (d)
+    ;   [rsp+56]  = fmask (d)       [rsp+60]  = cur_tid (d)
+    ;   [rsp+64]  = meta_seen (d)   [rsp+68]  = pad
+    ;   [rsp+72]  = t_start[5] (40B)[rsp+112] = t_end[5] (40B)
+    ;   [rsp+152] = key_buf[64]     [rsp+216] = val_buf[64]
+    ;   [rsp+280] = stat_buf[144]   (ends at 424 <= 440)
+    sub     rsp, 440
+
+    mov     [rsp + 0], rsi
+    mov     [rsp + 8], rdx
+    mov     [rsp + 16], rcx
+    mov     qword [rsp + 24], 0
+    mov     qword [rsp + 32], 0
+    mov     dword [rsp + 48], -1
+    mov     dword [rsp + 52], 0
+    mov     dword [rsp + 64], 0
+
+    test    rdi, rdi
+    jz      .dr_err
+    cmp     byte [rdi], 0
+    je      .dr_err
+    test    rsi, rsi
+    jz      .dr_err
+    test    rdx, rdx
+    jz      .dr_err
+
+    call    _st_open_ro
+    cmp     rax, -2                     ; -ENOENT
+    je      .dr_enoent
+    test    rax, rax
+    js      .dr_err
+    mov     [rsp + 48], eax
+
+    mov     edi, eax
+    lea     rsi, [rsp + 280]
+    mov     eax, ST_SYS_fstat
+    syscall
+    test    rax, rax
+    js      .dr_close_err
+
+    mov     eax, [rsp + 280 + 24]       ; st_mode
+    and     eax, 0xF000
+    cmp     eax, 0x8000                 ; S_IFREG
+    jne     .dr_close_err
+
+    mov     rsi, [rsp + 280 + ST_STAT_ST_SIZE]
+    cmp     rsi, (8 + 2 + DLSA_PAYLOAD_BYTES)
+    jb      .dr_close_err
+    cmp     rsi, DLSA_FILE_MAX_BYTES
+    ja      .dr_close_err
+    mov     [rsp + 32], rsi
+
+    xor     edi, edi
+    mov     edx, ST_PROT_READ
+    mov     r10d, ST_MAP_PRIVATE
+    mov     r8d, [rsp + 48]
+    xor     r9d, r9d
+    mov     eax, ST_SYS_mmap
+    syscall
+    cmp     rax, -4095
+    jae     .dr_close_err
+    mov     [rsp + 24], rax
+
+    ; Validate 8-byte LE header length and exact 11,060,992 B payload
+    mov     rcx, [rax]
+    cmp     rcx, 2
+    jb      .dr_unmap_err
+    cmp     rcx, 0x100000               ; 1 MiB header cap
+    ja      .dr_unmap_err
+    mov     rdx, [rsp + 32]
+    sub     rdx, 8
+    cmp     rcx, rdx
+    ja      .dr_unmap_err
+    sub     rdx, rcx
+    cmp     rdx, DLSA_PAYLOAD_BYTES
+    jne     .dr_unmap_err
+
+    lea     rbx, [rax + 8]              ; JSON header start
+    lea     r15, [rbx + rcx]            ; JSON header end == data_ptr
+    mov     [rsp + 40], r15
+
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .dr_unmap_err
+    cmp     byte [rbx], '{'
+    jne     .dr_unmap_err
+    inc     rbx
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .dr_unmap_err
+    cmp     byte [rbx], '}'
+    je      .dr_unmap_err
+
+.dr_top_lp:
+    lea     rdi, [rsp + 152]
+    mov     esi, 64
+    call    _json_str
+    test    rax, rax
+    js      .dr_unmap_err
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .dr_unmap_err
+    cmp     byte [rbx], ':'
+    jne     .dr_unmap_err
+    inc     rbx
+
+    ; Optional "__metadata__" object (validate any recognized schema keys)
+    lea     rdi, [rsp + 152]
+    lea     rsi, [rel s_metadata]
+    call    _st_streq
+    test    eax, eax
+    jz      .dr_match_tensor
+    cmp     dword [rsp + 64], 0
+    jne     .dr_unmap_err               ; reject duplicate __metadata__
+    mov     dword [rsp + 64], 1
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .dr_unmap_err
+    cmp     byte [rbx], '{'
+    jne     .dr_unmap_err
+    inc     rbx
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .dr_unmap_err
+    cmp     byte [rbx], '}'
+    jne     .dr_meta_lp
+    inc     rbx
+    jmp     .dr_top_sep
+.dr_meta_lp:
+    lea     rdi, [rsp + 152]
+    mov     esi, 64
+    call    _json_str
+    test    rax, rax
+    js      .dr_unmap_err
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .dr_unmap_err
+    cmp     byte [rbx], ':'
+    jne     .dr_unmap_err
+    inc     rbx
+    ; Check key against dlsa_meta_checks
+    lea     r12, [rel dlsa_meta_checks]
+.dr_mchk_lp:
+    mov     rsi, [r12]
+    test    rsi, rsi
+    jz      .dr_meta_skip
+    lea     rdi, [rsp + 152]
+    call    _st_streq
+    test    eax, eax
+    jnz     .dr_meta_verify
+    add     r12, 16
+    jmp     .dr_mchk_lp
+.dr_meta_verify:
+    lea     rdi, [rsp + 216]
+    mov     esi, 64
+    call    _json_str
+    test    rax, rax
+    js      .dr_unmap_err
+    lea     rdi, [rsp + 216]
+    mov     rsi, [r12 + 8]
+    call    _st_streq
+    test    eax, eax
+    jz      .dr_unmap_err
+    jmp     .dr_meta_sep
+.dr_meta_skip:
+    call    _json_skip_val
+    test    rax, rax
+    js      .dr_unmap_err
+.dr_meta_sep:
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .dr_unmap_err
+    movzx   eax, byte [rbx]
+    cmp     al, ','
+    je      .dr_meta_nxt
+    cmp     al, '}'
+    jne     .dr_unmap_err
+    inc     rbx
+    jmp     .dr_top_sep
+.dr_meta_nxt:
+    inc     rbx
+    jmp     .dr_meta_lp
+
+.dr_match_tensor:
+    xor     ebp, ebp
+    lea     r12, [rel dlsa_tdesc]
+.dr_mt_lp:
+    lea     rdi, [rsp + 152]
+    mov     rsi, [r12]
+    call    _st_streq
+    test    eax, eax
+    jnz     .dr_mt_hit
+    add     r12, 72
+    inc     ebp
+    cmp     ebp, 5
+    jb      .dr_mt_lp
+    jmp     .dr_unmap_err               ; reject unexpected tensor key
+.dr_mt_hit:
+    mov     eax, 1
+    mov     ecx, ebp
+    shl     eax, cl
+    test    [rsp + 52], eax
+    jnz     .dr_unmap_err               ; reject duplicate tensor key
+    or      [rsp + 52], eax
+    mov     [rsp + 60], ebp
+    mov     dword [rsp + 56], 0         ; fmask = 0
+
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .dr_unmap_err
+    cmp     byte [rbx], '{'
+    jne     .dr_unmap_err
+    inc     rbx
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .dr_unmap_err
+    cmp     byte [rbx], '}'
+    je      .dr_unmap_err
+
+.dr_fld_lp:
+    lea     rdi, [rsp + 216]
+    mov     esi, 64
+    call    _json_str
+    test    rax, rax
+    js      .dr_unmap_err
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .dr_unmap_err
+    cmp     byte [rbx], ':'
+    jne     .dr_unmap_err
+    inc     rbx
+
+    ; "dtype"
+    lea     rdi, [rsp + 216]
+    lea     rsi, [rel s_k_dtype]
+    call    _st_streq
+    test    eax, eax
+    jz      .dr_fld_shape
+    test    dword [rsp + 56], 1
+    jnz     .dr_unmap_err
+    lea     rdi, [rsp + 216]
+    mov     esi, 64
+    call    _json_str
+    test    rax, rax
+    js      .dr_unmap_err
+    lea     rdi, [rsp + 216]
+    mov     rsi, [r12 + 8]              ; expected dtype str
+    call    _st_streq
+    test    eax, eax
+    jz      .dr_unmap_err
+    or      dword [rsp + 56], 1
+    jmp     .dr_fld_sep
+
+.dr_fld_shape:
+    lea     rdi, [rsp + 216]
+    lea     rsi, [rel s_k_shape]
+    call    _st_streq
+    test    eax, eax
+    jz      .dr_fld_offs
+    test    dword [rsp + 56], 2
+    jnz     .dr_unmap_err
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .dr_unmap_err
+    cmp     byte [rbx], '['
+    jne     .dr_unmap_err
+    inc     rbx
+    xor     r13d, r13d                  ; dim index 0..ndim-1
+    mov     r14d, [r12 + 16]            ; expected ndim
+.dr_sh_lp:
+    call    _dlsa_u64
+    test    rdx, rdx
+    js      .dr_unmap_err
+    mov     ecx, [r12 + 24 + r13*4]     ; expected dim
+    cmp     rax, rcx
+    jne     .dr_unmap_err
+    inc     r13d
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .dr_unmap_err
+    cmp     r13d, r14d
+    je      .dr_sh_end
+    cmp     byte [rbx], ','
+    jne     .dr_unmap_err
+    inc     rbx
+    jmp     .dr_sh_lp
+.dr_sh_end:
+    cmp     byte [rbx], ']'
+    jne     .dr_unmap_err
+    inc     rbx
+    or      dword [rsp + 56], 2
+    jmp     .dr_fld_sep
+
+.dr_fld_offs:
+    lea     rdi, [rsp + 216]
+    lea     rsi, [rel s_k_offsets]
+    call    _st_streq
+    test    eax, eax
+    jz      .dr_fld_skip
+    test    dword [rsp + 56], 4
+    jnz     .dr_unmap_err
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .dr_unmap_err
+    cmp     byte [rbx], '['
+    jne     .dr_unmap_err
+    inc     rbx
+    call    _dlsa_u64
+    test    rdx, rdx
+    js      .dr_unmap_err
+    mov     r13, rax                    ; start
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .dr_unmap_err
+    cmp     byte [rbx], ','
+    jne     .dr_unmap_err
+    inc     rbx
+    call    _dlsa_u64
+    test    rdx, rdx
+    js      .dr_unmap_err
+    mov     r14, rax                    ; end
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .dr_unmap_err
+    cmp     byte [rbx], ']'
+    jne     .dr_unmap_err
+    inc     rbx
+    ; Validate alignment, ordering, exact byte length, and payload bound
+    mov     ecx, [r12 + 20]             ; align_b (2 or 4)
+    dec     ecx
+    test    r13, rcx
+    jnz     .dr_unmap_err
+    cmp     r14, r13
+    jb      .dr_unmap_err
+    cmp     r14, DLSA_PAYLOAD_BYTES
+    ja      .dr_unmap_err
+    mov     rax, r14
+    sub     rax, r13
+    cmp     rax, [r12 + 48]             ; expected full_bytes
+    jne     .dr_unmap_err
+    mov     eax, [rsp + 60]             ; cur_tid
+    mov     [rsp + 72 + rax*8], r13
+    mov     [rsp + 112 + rax*8], r14
+    or      dword [rsp + 56], 4
+    jmp     .dr_fld_sep
+
+.dr_fld_skip:
+    call    _json_skip_val
+    test    rax, rax
+    js      .dr_unmap_err
+
+.dr_fld_sep:
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .dr_unmap_err
+    movzx   eax, byte [rbx]
+    cmp     al, ','
+    je      .dr_fld_nxt
+    cmp     al, '}'
+    jne     .dr_unmap_err
+    inc     rbx
+    cmp     dword [rsp + 56], 7
+    jne     .dr_unmap_err
+    jmp     .dr_top_sep
+.dr_fld_nxt:
+    inc     rbx
+    jmp     .dr_fld_lp
+
+.dr_top_sep:
+    call    _json_ws
+    cmp     rbx, r15
+    jae     .dr_unmap_err
+    movzx   eax, byte [rbx]
+    cmp     al, ','
+    je      .dr_top_nxt
+    cmp     al, '}'
+    jne     .dr_unmap_err
+    inc     rbx
+    jmp     .dr_top_done
+.dr_top_nxt:
+    inc     rbx
+    jmp     .dr_top_lp
+
+.dr_top_done:
+    call    _json_ws
+    cmp     rbx, r15
+    jne     .dr_unmap_err               ; trailing non-whitespace bytes
+    cmp     dword [rsp + 52], 0x1F      ; all 5 required tensors present
+    jne     .dr_unmap_err
+
+    ; Pairwise non-overlapping offset check (sum of exact sizes == DLSA_PAYLOAD_BYTES)
+    xor     r12d, r12d
+.dr_ov_i:
+    lea     r13d, [r12d + 1]
+.dr_ov_j:
+    cmp     r13d, 5
+    jae     .dr_ov_ni
+    mov     rax, [rsp + 112 + r12*8]    ; end[i]
+    cmp     rax, [rsp + 72 + r13*8]     ; <= start[j]?
+    jbe     .dr_ov_ok
+    mov     rax, [rsp + 112 + r13*8]    ; end[j]
+    cmp     rax, [rsp + 72 + r12*8]     ; <= start[i]?
+    ja      .dr_unmap_err
+.dr_ov_ok:
+    inc     r13d
+    jmp     .dr_ov_j
+.dr_ov_ni:
+    inc     r12d
+    cmp     r12d, 4
+    jb      .dr_ov_i
+
+    ; Validate finiteness of ALL elements across all 5 tensors (before writing outputs!)
+    ; Tensors 0,1,2 are F32; tensors 3,4 are F16.
+    xor     ebp, ebp
+    lea     r12, [rel dlsa_tdesc]
+.dr_fin_t:
+    mov     rsi, [rsp + 40]
+    add     rsi, [rsp + 72 + rbp*8]
+    mov     rcx, [r12 + 48]             ; full_bytes
+    cmp     ebp, 3
+    jae     .dr_fin_f16
+    shr     rcx, 2                      ; num F32
+.dr_fin_f32_lp:
+    mov     eax, [rsi]
+    and     eax, 0x7F800000
+    cmp     eax, 0x7F800000
+    je      .dr_unmap_err
+    add     rsi, 4
+    dec     rcx
+    jnz     .dr_fin_f32_lp
+    jmp     .dr_fin_nxt
+.dr_fin_f16:
+    shr     rcx, 1                      ; num F16
+.dr_fin_f16_lp:
+    movzx   eax, word [rsi]
+    and     eax, 0x7C00
+    cmp     eax, 0x7C00
+    je      .dr_unmap_err
+    add     rsi, 2
+    dec     rcx
+    jnz     .dr_fin_f16_lp
+.dr_fin_nxt:
+    add     r12, 72
+    inc     ebp
+    cmp     ebp, 5
+    jb      .dr_fin_t
+
+    ; Canonical 64-bit FNV-1a payload hash across tensors 0..4 in canonical order
+    mov     rax, 0xcbf29ce484222325
+    mov     r8,  0x00000100000001b3
+    xor     ebp, ebp
+    lea     r12, [rel dlsa_tdesc]
+.dr_hash_t:
+    mov     rsi, [rsp + 40]
+    add     rsi, [rsp + 72 + rbp*8]
+    mov     rcx, [r12 + 48]
+.dr_hash_lp:
+    movzx   edx, byte [rsi]
+    xor     rax, rdx
+    imul    rax, r8
+    inc     rsi
+    dec     rcx
+    jnz     .dr_hash_lp
+    add     r12, 72
+    inc     ebp
+    cmp     ebp, 5
+    jb      .dr_hash_t
+    mov     rdx, 0x444C534152545231     ; "DLSARTR1"
+    xor     rax, rdx
+    mov     rdx, 1
+    test    rax, rax
+    cmovz   rax, rdx
+    mov     rcx, [rsp + 16]
+    test    rcx, rcx
+    jz      .dr_slice
+    mov     [rcx], rax
+
+.dr_slice:
+    ; Slice [16, 4, ...] -> out_r0[16, 2, ...] (kv_h 0..1) + out_r1[16, 2, ...] (kv_h 2..3)
+    ; Tensors 0..3: zero-transpose rep movsq.
+    ; Tensor 4 (W_q): transpose each [192, 64] F16 head matrix -> [64, 192] F16 so every
+    ; output row is 128B-aligned (384 B = 3 x 8 x LDG.E.128) with 0 B extra VRAM.
+    cld
+    xor     ebp, ebp
+    lea     r12, [rel dlsa_tdesc]
+.dr_sl_t:
+    mov     rsi, [rsp + 40]
+    add     rsi, [rsp + 72 + rbp*8]     ; src start for tensor ebp
+    mov     r13, [rsp + 0]
+    add     r13, [r12 + 56]             ; out_r0 + dst_off
+    mov     r14, [rsp + 8]
+    add     r14, [r12 + 56]             ; out_r1 + dst_off
+    cmp     ebp, 4
+    je      .dr_sl_wq_t
+    mov     r8,  [r12 + 64]             ; half_layer_bytes (always multiple of 8)
+    shr     r8,  3                      ; qwords per half layer
+    mov     r9d, 16                     ; 16 full-attention layers
+.dr_sl_l:
+    mov     rdi, r13
+    mov     rcx, r8
+    rep     movsq
+    mov     r13, rdi
+    mov     rdi, r14
+    mov     rcx, r8
+    rep     movsq
+    mov     r14, rdi
+    dec     r9d
+    jnz     .dr_sl_l
+    jmp     .dr_sl_nxt
+
+.dr_sl_wq_t:
+    ; 16 layers x {rank0: 12 heads [192,64]->[64,192], rank1: 12 heads [192,64]->[64,192]}
+    ; Each head matrix is 192 * 64 * 2 = 24,576 B; src row stride = 128 B; dst row stride = 384 B.
+    mov     r9d, 16
+.dr_wq_l:
+    xor     r15d, r15d                  ; half_idx = 0 (out_r0), 1 (out_r1)
+.dr_wq_h:
+    mov     rdi, r13
+    test    r15d, r15d
+    jz      .dr_wq_gotd
+    mov     rdi, r14
+.dr_wq_gotd:
+    mov     r10d, 12                    ; 2 kv_heads * 6 gqa_groups = 12 matrices per rank/layer
+.dr_wq_m:
+    xor     ecx, ecx                    ; k = 0..191
+.dr_wq_k:
+    xor     edx, edx                    ; r = 0..63
+    lea     r8, [rdi + rcx*2]           ; &dst[0, k]
+.dr_wq_r:
+    movzx   eax, word [rsi + rdx*2]     ; src[k, r]
+    mov     [r8], ax                    ; dst[r, k]
+    add     r8, 384                     ; +192 * 2 B (next dst row)
+    inc     edx
+    cmp     edx, 64
+    jb      .dr_wq_r
+    add     rsi, 128                    ; +64 * 2 B (next src row)
+    inc     ecx
+    cmp     ecx, 192
+    jb      .dr_wq_k
+    add     rdi, 24576                  ; next dst [64, 192] F16 matrix
+    dec     r10d
+    jnz     .dr_wq_m
+    test    r15d, r15d
+    jnz     .dr_wq_sr1
+    mov     r13, rdi
+    inc     r15d
+    jmp     .dr_wq_h
+.dr_wq_sr1:
+    mov     r14, rdi
+    dec     r9d
+    jnz     .dr_wq_l
+
+.dr_sl_nxt:
+    add     r12, 72
+    inc     ebp
+    cmp     ebp, 5
+    jb      .dr_sl_t
+
+    ; PR #41 eviction order: munmap -> fadvise64(DONTNEED) -> close
+    mov     rdi, [rsp + 24]
+    mov     rsi, [rsp + 32]
+    mov     eax, ST_SYS_munmap
+    syscall
+    mov     edi, [rsp + 48]
+    xor     esi, esi
+    xor     edx, edx
+    mov     r10d, ST_POSIX_FADV_DONTNEED
+    mov     eax, ST_SYS_fadvise64
+    syscall
+    mov     edi, [rsp + 48]
+    mov     eax, ST_SYS_close
+    syscall
+    xor     eax, eax
+    jmp     .dr_ret
+
+.dr_unmap_err:
+    mov     rdi, [rsp + 24]
+    mov     rsi, [rsp + 32]
+    mov     eax, ST_SYS_munmap
+    syscall
+    mov     edi, [rsp + 48]
+    xor     esi, esi
+    xor     edx, edx
+    mov     r10d, ST_POSIX_FADV_DONTNEED
+    mov     eax, ST_SYS_fadvise64
+    syscall
+.dr_close_err:
+    mov     edi, [rsp + 48]
+    mov     eax, ST_SYS_close
+    syscall
+.dr_err:
+    mov     rax, -1
+    jmp     .dr_ret
+.dr_enoent:
+    mov     rax, -2
+.dr_ret:
+    add     rsp, 440
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ============================================================================
+; dlsa_compute_vram_layout(max_seq [edi], key_is_int8 [esi], out_lay [rdx]) -> rax
+;   Computes 256B-aligned single-slab per-GPU VRAM sub-offsets for --attn-dlsa.
+;   Returns total_bytes per GPU (or 0 if max_seq == 0 or > 262144 or !out_lay).
+;   out_lay[0..79] (10 x u64):
+;     +0:  max_chunks         +8:  stride_c_max
+;     +16: ckey_layer_bytes   +24: csc_layer_bytes
+;     +32: off_ckey           +40: off_csc (0 if fp16)
+;     +48: off_scores         +56: off_topidx
+;     +64: off_nfar           +72: total_bytes
+; ============================================================================
+dlsa_compute_vram_layout:
+    test    edi, edi
+    jz      .dvl_zero
+    cmp     edi, 262144
+    ja      .dvl_zero
+    test    rdx, rdx
+    jz      .dvl_zero
+    mov     eax, edi
+    add     eax, 15
+    shr     eax, 4                      ; max_chunks
+    mov     [rdx + 0], rax
+    lea     rcx, [rax + 3]
+    and     rcx, ~3                     ; stride_c_max (multiple of 4)
+    mov     [rdx + 8], rcx
+    ; ckey_layer_bytes = max_chunks * (int8 ? 128 : 256)
+    mov     r8, rax
+    shl     r8, 8                       ; fp16: 2 kv_h * 64 d_idx * 2 B = 256 B/chunk
+    xor     r9d, r9d                    ; csc_layer_bytes = 0 (fp16)
+    test    esi, esi
+    jz      .dvl_fp16
+    shr     r8, 1                       ; int8: 2 kv_h * 64 d_idx * 1 B = 128 B/chunk
+    mov     r9, rax
+    shl     r9, 3                       ; int8 scales: 2 kv_h * 4 B = 8 B/chunk
+.dvl_fp16:
+    mov     [rdx + 16], r8
+    mov     [rdx + 24], r9
+    mov     r10, 0x546400               ; align256(5,530,496) router weights
+    mov     [rdx + 32], r10             ; off_ckey
+    mov     rax, r8
+    shl     rax, 4                      ; * 16 FA layers
+    add     rax, 255
+    and     rax, ~255
+    add     r10, rax
+    xor     r11d, r11d
+    test    r9, r9
+    jz      .dvl_nocsc
+    mov     r11, r10                    ; off_csc
+    mov     rax, r9
+    shl     rax, 4
+    add     rax, 255
+    and     rax, ~255
+    add     r10, rax
+.dvl_nocsc:
+    mov     [rdx + 40], r11
+    mov     [rdx + 48], r10             ; off_scores: [2, 1, stride_c_max] f32
+    mov     rax, rcx
+    shl     rax, 3                      ; 2 * 4 * stride_c_max
+    add     rax, 255
+    and     rax, ~255
+    add     r10, rax
+    mov     [rdx + 56], r10             ; off_topidx: [2, 256] i32 = 2048 B
+    add     r10, 0x800
+    mov     [rdx + 64], r10             ; off_nfar: [2] u32 (padded 256 B)
+    add     r10, 0x100
+    mov     [rdx + 72], r10             ; total_bytes
+    mov     rax, r10
+    ret
+.dvl_zero:
+    xor     eax, eax
+    ret
+
+; ============================================================================
+; dlsa_plan_step(start_pos [edi], B [esi], min_seq [edx],
+;                p_valid_chunks [rcx], p_last_end_pos [r8], out_plan [r9]) -> eax
+;   Pure deterministic D-LSA sparse/dense dispatch & chunk-key watermark planner.
+;   Enforces hard dense fallback whenever n_far <= 256 (incl. all kv_len <= 5120)
+;   or start_pos < max(min_seq, 5120).
+;   Handles speculative reject rollback (clamps *p_valid_chunks to start_pos>>4,
+;   preserving all far chunks >= 1024 toks behind!) and unexpected forward jumps
+;   (resets *p_valid_chunks to 0 so warm URC restores rebuild cleanly).
+;   Does NOT advance *p_valid_chunks or *p_last_end_pos (caller commits post-GPU).
+;   out_plan[0..23] (6 x u32):
+;     +0: sparse_active (0/1)  +4: n_far          +8:  score_grid_y
+;     +12: sync_c_start        +16: sync_n_chunks +20: inv_flags (b0=rewind, b1=jump)
+;   Returns eax = sparse_active (0=dense exact bypass, 1=sparse).
+; ============================================================================
+dlsa_plan_step:
+    xor     r10d, r10d                  ; inv_flags = 0
+    mov     r11d, [rcx]                 ; valid_chunks
+    mov     eax, [r8]                   ; last_end_pos
+    cmp     edi, eax
+    je      .dps_wm_ok
+    ja      .dps_jump
+    ; Rewind / rollback / overwrite: clamp valid_chunks <= start_pos >> 4
+    mov     eax, edi
+    shr     eax, 4
+    cmp     r11d, eax
+    jbe     .dps_wm_ok
+    mov     r11d, eax
+    mov     [rcx], r11d
+    or      r10d, 1
+    jmp     .dps_wm_ok
+.dps_jump:
+    ; External forward jump (e.g. URC prefix restore without intervening reset)
+    test    r11d, r11d
+    jz      .dps_wm_ok
+    xor     r11d, r11d
+    mov     [rcx], r11d
+    or      r10d, 2
+.dps_wm_ok:
+    ; n_far = (start_pos >= 1024) ? ((start_pos - 1024) >> 4) : 0
+    xor     eax, eax
+    cmp     edi, 1024
+    jb      .dps_nf_ok
+    lea     eax, [edi - 1024]
+    shr     eax, 4
+.dps_nf_ok:
+    mov     [r9 + 4], eax               ; n_far
+    mov     [r9 + 20], r10d             ; inv_flags
+    mov     dword [r9 + 0], 0
+    mov     dword [r9 + 8], 0
+    mov     dword [r9 + 12], 0
+    mov     dword [r9 + 16], 0
+
+    ; eff_min = max(min_seq, 5120)
+    cmp     edx, 5120
+    jae     .dps_min_ok
+    mov     edx, 5120
+.dps_min_ok:
+    cmp     edi, edx
+    jb      .dps_dense
+    cmp     eax, 256                    ; n_far <= 256 -> all far blocks fit in dense!
+    jbe     .dps_dense
+
+    ; Sparse active!
+    mov     dword [r9 + 0], 1
+    lea     edx, [eax + 3]
+    and     edx, ~3                     ; ceil4(n_far)
+    add     edx, 127
+    shr     edx, 7                      ; score_grid_y = ceil(ceil4(n_far) / 128)
+    mov     [r9 + 8], edx
+    cmp     r11d, eax
+    jae     .dps_no_sync
+    mov     [r9 + 12], r11d             ; sync_c_start = valid_chunks
+    sub     eax, r11d
+    mov     [r9 + 16], eax              ; sync_n_chunks = n_far - valid_chunks
+.dps_no_sync:
+    mov     eax, 1
+    ret
+.dps_dense:
+    xor     eax, eax
     ret

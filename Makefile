@@ -42,7 +42,8 @@ KERNEL_SRCS := \
 	engine/kernels/kernels_df2_swa_hmma_sm70.asm \
 	engine/kernels/kernels_b1_fused_sm70.asm \
 	engine/kernels/kernels_bn16_fused_sm70.asm \
-	engine/kernels/kernels_attn_multislot_sm70.asm
+	engine/kernels/kernels_attn_multislot_sm70.asm \
+	engine/kernels/kernels_dlsa_sm70.asm
 
 COMMON_OBJS := \
 	$(BUILD)/nvrm.o \
@@ -82,10 +83,10 @@ $(BUILD)/gguf_dflash2.o: engine/qwen38/gguf_dflash2.asm engine/qwen38/df2_safete
 $(BUILD)/safetensors_vfp6.o: engine/qwen38/safetensors_vfp6.asm | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/qwen38_engine.o: engine/qwen38/qwen38_engine.asm engine/qwen38/frspec_special_pin.inc engine/qwen38/spec_ctrl_runtime.inc engine/qwen38/sampler_x86.inc engine/qwen38/ev_tau_runtime.inc engine/qwen38/fast_divmod_x86.inc engine/qwen38/sam_cpu_x86.inc engine/qwen38/dflash2_runtime.inc engine/qwen38/vision_runtime.inc engine/qwen38/vision_engine.inc engine/qwen38/prefix_cache_x86.inc engine/qwen38/urc_df2_ring.inc engine/qwen38/serve_async_ttft.inc engine/qwen38/hgca_avx2.inc engine/qwen38/parallel_batch_runtime.inc engine/qwen38/serving_safety.inc engine/qwen38/serve_scale_runtime.inc engine/qwen38/joint_spec_runtime.inc engine/runtime/loop_runtime.inc engine/qwen38/loop_engine.inc engine/driver/async_ce_nvrm.inc engine/driver/nvrm_consts.inc | $(BUILD)
+$(BUILD)/qwen38_engine.o: engine/qwen38/qwen38_engine.asm engine/qwen38/frspec_special_pin.inc engine/qwen38/spec_ctrl_runtime.inc engine/qwen38/sampler_x86.inc engine/qwen38/ev_tau_runtime.inc engine/qwen38/fast_divmod_x86.inc engine/qwen38/sam_cpu_x86.inc engine/qwen38/dflash2_runtime.inc engine/qwen38/dlsa_runtime.inc engine/qwen38/vision_runtime.inc engine/qwen38/vision_engine.inc engine/qwen38/prefix_cache_x86.inc engine/qwen38/urc_df2_ring.inc engine/qwen38/serve_async_ttft.inc engine/qwen38/hgca_avx2.inc engine/qwen38/parallel_batch_runtime.inc engine/qwen38/serving_safety.inc engine/qwen38/serve_scale_runtime.inc engine/qwen38/joint_spec_runtime.inc engine/runtime/loop_runtime.inc engine/qwen38/loop_engine.inc engine/driver/async_ce_nvrm.inc engine/driver/nvrm_consts.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/qwen38_engine_prof.o: engine/qwen38/qwen38_engine.asm engine/qwen38/frspec_special_pin.inc engine/qwen38/spec_ctrl_runtime.inc engine/qwen38/sampler_x86.inc engine/qwen38/ev_tau_runtime.inc engine/qwen38/fast_divmod_x86.inc engine/qwen38/sam_cpu_x86.inc engine/qwen38/dflash2_runtime.inc engine/qwen38/vision_runtime.inc engine/qwen38/vision_engine.inc engine/qwen38/prefix_cache_x86.inc engine/qwen38/urc_df2_ring.inc engine/qwen38/serve_async_ttft.inc engine/qwen38/hgca_avx2.inc engine/qwen38/parallel_batch_runtime.inc engine/qwen38/serving_safety.inc engine/qwen38/serve_scale_runtime.inc engine/qwen38/joint_spec_runtime.inc engine/runtime/loop_runtime.inc engine/qwen38/loop_engine.inc engine/driver/async_ce_nvrm.inc engine/driver/nvrm_consts.inc | $(BUILD)
+$(BUILD)/qwen38_engine_prof.o: engine/qwen38/qwen38_engine.asm engine/qwen38/frspec_special_pin.inc engine/qwen38/spec_ctrl_runtime.inc engine/qwen38/sampler_x86.inc engine/qwen38/ev_tau_runtime.inc engine/qwen38/fast_divmod_x86.inc engine/qwen38/sam_cpu_x86.inc engine/qwen38/dflash2_runtime.inc engine/qwen38/dlsa_runtime.inc engine/qwen38/vision_runtime.inc engine/qwen38/vision_engine.inc engine/qwen38/prefix_cache_x86.inc engine/qwen38/urc_df2_ring.inc engine/qwen38/serve_async_ttft.inc engine/qwen38/hgca_avx2.inc engine/qwen38/parallel_batch_runtime.inc engine/qwen38/serving_safety.inc engine/qwen38/serve_scale_runtime.inc engine/qwen38/joint_spec_runtime.inc engine/runtime/loop_runtime.inc engine/qwen38/loop_engine.inc engine/driver/async_ce_nvrm.inc engine/driver/nvrm_consts.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -DPROFILE_QMD -o $@ $<
 
 $(BUILD)/main.o: engine/qwen38/main.asm engine/qwen38/hf_tokenizer.inc engine/qwen38/http_openai.inc engine/qwen38/serve_runtime.inc engine/qwen38/serve_concurrent.inc engine/runtime/constants.inc | $(BUILD)
@@ -174,7 +175,9 @@ emu-ci: $(BUILD)/kernels_all_q38.o
 		tests/test_bn16_fused.py \
 		tests/test_gdn_multislot_sm70.py \
 		tests/test_attn_multislot_sm70.py \
-		tests/test_nvlink_watchdog.py
+		tests/test_nvlink_watchdog.py \
+		tests/test_dlsa_sm70.py \
+		tests/test_dlsa_host_runtime.py
 
 audit-cpu: $(BUILD)/kernels_all_q38.o voltasm
 	$(PYTHON) -B toolchain/sass.py verify --arch SM70 $(BUILD)/kernels_all_q38.o

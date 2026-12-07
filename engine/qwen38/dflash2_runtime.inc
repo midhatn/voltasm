@@ -2338,6 +2338,15 @@ q38_df2_step:
 .sp_stock_ver:
     mov     edi, [rel g_sampling_active]
     call    q38_sync_lmh_t20_mode
+    cmp     dword [rel g_dlsa_enabled], 0
+    je      .sp_dlsa_ready
+    mov     edi, ebp
+    mov     esi, r15d
+    mov     edx, 1
+    call    q38_dlsa_prepare_step
+    test    rax, rax
+    js      .step_ret
+.sp_dlsa_ready:
     cmp     r15d, [rel g_last_spec_patched_B]
     je      .sp_skip_pre
     lea     r9d, [r15d + 3]
@@ -2459,6 +2468,11 @@ q38_df2_step:
     call    submit_and_wait_dual
     test    rax, rax
     js      .step_ret
+    cmp     dword [rel g_dlsa_enabled], 0
+    je      .sp_dlsa_post
+    lea     eax, [ebp + r15d]
+    mov     [rel g_dlsa_last_end_pos], eax
+.sp_dlsa_post:
 %ifdef PROFILE_QMD
     mov     rax, [rel g_dev + G_CTRL_VA]
     mov     rax, [rax + CTRL_SEM_OFF + 8]
@@ -2549,6 +2563,13 @@ q38_df2_commit_meta:
     lea     eax, [esi + edi]
     mov     [rel g_df2_ctx_len], eax
     mov     [rel g_df2_anchor_tok], edx
+    cmp     dword [rel g_dlsa_enabled], 0
+    je      .dcm_dlsa_ok
+    push    rdi
+    mov     edi, eax
+    call    q38_dlsa_note_rollback
+    pop     rdi
+.dcm_dlsa_ok:
     inc     qword [rel g_df2_steps]
     mov     eax, edi
     add     [rel g_df2_acc_total], rax
@@ -3097,6 +3118,10 @@ q38_df2_far_init:
 ; q38_df2_far_reset() - Set far_pos[C] & far_cpos[NC] = -1 and ws_far_nfar[4] = 0
 ;   on BOTH GPUs. Preserves zeroed invariant of g_zero_stage! No-op when off.
 q38_df2_far_reset:
+    ; Always invalidate D-LSA chunk-key watermark on warm URC prefix cache restores
+    ; (serve_scale_runtime.inc invokes q38_df2_far_reset unconditionally on restore).
+    mov     dword [rel g_dlsa_valid_chunks], 0
+    mov     dword [rel g_dlsa_last_end_pos], 0
     cmp     dword [rel g_df2_ret_cap], 0
     je      .dfr_noop
     cmp     qword [rel g_df2_far_va], 0
