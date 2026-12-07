@@ -2543,11 +2543,13 @@ q38_async_kv_poll_hook:
     jne     .akp_ret
     cmp     dword [rel g_async_kv_st + AKVS_ACTIVE], 0
     je      .akp_disarm
+    sub     rsp, 8                          ; 16B System V ABI stack alignment before call
     mov     dword [rel g_akv_in_poll], 1
     lea     rdi, [rel g_async_kv_st]
     lea     rsi, [rel g_async_kv_ops]
     call    pr7_async_kv_poll
     mov     dword [rel g_akv_in_poll], 0
+    add     rsp, 8
     test    eax, eax
     jg      .akp_ret
 .akp_disarm:
@@ -2559,11 +2561,13 @@ q38_pfx_async_fence:
     mov     qword [rel g_gpu_wait_poll_fn], 0
     cmp     dword [rel g_async_kv_st + AKVS_ACTIVE], 0
     je      .akf_ok
+    sub     rsp, 8                          ; 16B System V ABI stack alignment before call
     mov     dword [rel g_akv_in_poll], 1
     lea     rdi, [rel g_async_kv_st]
     lea     rsi, [rel g_async_kv_ops]
     call    pr7_async_kv_fence
     mov     dword [rel g_akv_in_poll], 0
+    add     rsp, 8
     ret
 .akf_ok:
     xor     eax, eax
