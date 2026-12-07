@@ -29,7 +29,7 @@ extern g_vfp6_dir, g_tok_gguf_path, g_prompt_ids_str
 %define SCFG_SEED               16
 %define SCFG_FLAGS              24
 extern g_kv_q8, g_kv_fp16_force, g_max_seq, g_rope_fp64, g_kv_fp16_valid_end
-extern g_kv_fp16q, g_kv_fp4_nope, g_bench_pr7, q38_run_bench_pr7
+extern g_kv_fp16q, g_kv_fp4_nope, g_kv_k8v4, g_bench_pr7, q38_run_bench_pr7
 extern g_no_b1_qmd_trim
 extern g_kv_v_center_path, g_no_kv_v_center, g_kv_v_center_hash
 extern g_dlsa_enabled, g_dlsa_router_path, g_dlsa_min_seq
@@ -73,7 +73,7 @@ extern q38_dump_gdn_state
 %endif
 
 section .rodata
-m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--serve-slots 1..4] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--attn-dlsa [path.safetensors]] [--attn-dlsa-min-seq N] [--attn-dlsa-key-fmt fp16|int8] [--dlsa-sal-scale F] [--no-b1-qmd-trim] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--ev-tau|--no-ev-tau] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
+m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--serve-slots 1..4] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-k8v4|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--attn-dlsa [path.safetensors]] [--attn-dlsa-min-seq N] [--attn-dlsa-key-fmt fp16|int8] [--dlsa-sal-scale F] [--no-b1-qmd-trim] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--ev-tau|--no-ev-tau] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
 m_fl_help:  db "--help", 0
 m_fl_h:     db "-h", 0
 m_def_p:    db "The capital of France is", 0
@@ -158,6 +158,16 @@ m_fl_ppen:  db "--presence-penalty", 0
 m_fl_seed:  db "--seed", 0
 m_fl_kv16q: db "--kv-fp16q", 0
 m_fl_kvfp4: db "--kv-fp4-nope", 0
+m_fl_kvk8v4: db "--kv-k8v4", 0
+m_err_k8v4_kv:   db "[ERR] --kv-k8v4 is mutually exclusive with --kv-q8, --kv-fp16q, --kv-fp4-nope, and --kv-fp16", 10, 0
+m_err_k8v4_loop: db "[ERR] --kv-k8v4 is incompatible with --loop-adapter", 10, 0
+m_err_k8v4_ss:   db "[ERR] --kv-k8v4 does not yet support multi-slot serving (--serve-slots >= 2); use single-slot --serve-slots 1", 10, 0
+m_err_k8v4_bmax: db "[ERR] --kv-k8v4 does not yet support --batch-max >= 2 (single-stream B=1..8 only)", 10, 0
+m_err_k8v4_bbat: db "[ERR] --kv-k8v4 is incompatible with --bench-batch", 10, 0
+m_err_k8v4_bjsp: db "[ERR] --kv-k8v4 is incompatible with --bench-joint-spec", 10, 0
+m_err_k8v4_hgca: db "[ERR] --kv-k8v4 is incompatible with --hgca / --bench-hgca", 10, 0
+m_err_k8v4_ret:  db "[ERR] --kv-k8v4 is incompatible with --df2-retrieve", 10, 0
+m_err_k8v4_pfx:  db "[ERR] --kv-k8v4 is incompatible with --prefix-cache (URC kv_mode=3 pending follow-up)", 10, 0
 m_fl_kvvc:  db "--kv-v-center", 0
 m_fl_nokvvc: db "--no-kv-v-center", 0
 m_fl_adlsa: db "--attn-dlsa", 0
@@ -266,6 +276,7 @@ g_decode_raw:   resd 1
 global g_decode_compact
 g_decode_compact: resd 1
 cfg_serve_slots: resd 1
+cfg_kv_q8_explicit: resd 1
 %ifdef DUMP_DF2_TAPS
 cfg_dump_path:  resq 1
 cfg_dump_fd:    resq 1
@@ -309,9 +320,11 @@ _start:
     mov     qword [rel g_tok_gguf_path], 0
     mov     qword [rel g_prompt_ids_str], 0
     mov     dword [rel g_kv_q8], 0
+    mov     dword [rel cfg_kv_q8_explicit], 0
     mov     dword [rel g_kv_fp16_force], 0
     mov     dword [rel g_kv_fp16q], 0
     mov     dword [rel g_kv_fp4_nope], 0
+    mov     dword [rel g_kv_k8v4], 0
     mov     dword [rel g_no_kv_v_center], 0
     mov     dword [rel g_no_b1_qmd_trim], 0
     mov     qword [rel g_kv_v_center_path], 0
@@ -646,7 +659,17 @@ _start:
     lea     rsi, [rel m_fl_kvq8]
     call    str_eq
     test    rax, rax
+    jz      .chk_kvk8v4
+    mov     dword [rel g_kv_q8], 1
+    mov     dword [rel cfg_kv_q8_explicit], 1
+    jmp     .arg_next
+.chk_kvk8v4:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_kvk8v4]
+    call    str_eq
+    test    rax, rax
     jz      .chk_kv16
+    mov     dword [rel g_kv_k8v4], 1
     mov     dword [rel g_kv_q8], 1
     jmp     .arg_next
 .chk_kv16:
@@ -1615,6 +1638,67 @@ _start:
     call    sys_write_str
     jmp     .die
 .fp4_loop_ok:
+    ; Early fail-closed validation for opt-in --kv-k8v4 (0 B VRAM allocated on error!)
+    cmp     dword [rel g_kv_k8v4], 0
+    je      .k8v4_cfg_ok
+    mov     eax, [rel g_kv_fp4_nope]
+    or      eax, [rel g_kv_fp16_force]
+    or      eax, [rel g_kv_fp16q]
+    or      eax, [rel cfg_kv_q8_explicit]
+    jz      .k8v4_chk_loop
+    lea     rdi, [rel m_err_k8v4_kv]
+    call    sys_write_str
+    jmp     .die
+.k8v4_chk_loop:
+    cmp     qword [rel g_loop_path], 0
+    je      .k8v4_chk_ss
+    lea     rdi, [rel m_err_k8v4_loop]
+    call    sys_write_str
+    jmp     .die
+.k8v4_chk_ss:
+    cmp     dword [rel cfg_serve_slots], 2
+    jb      .k8v4_chk_bmax
+    lea     rdi, [rel m_err_k8v4_ss]
+    call    sys_write_str
+    jmp     .die
+.k8v4_chk_bmax:
+    cmp     dword [rel g_batch_max], 2
+    jb      .k8v4_chk_bbat
+    lea     rdi, [rel m_err_k8v4_bmax]
+    call    sys_write_str
+    jmp     .die
+.k8v4_chk_bbat:
+    cmp     dword [rel g_bench_batch], 0
+    je      .k8v4_chk_bjsp
+    lea     rdi, [rel m_err_k8v4_bbat]
+    call    sys_write_str
+    jmp     .die
+.k8v4_chk_bjsp:
+    cmp     dword [rel g_bench_jspec], 0
+    je      .k8v4_chk_hgca
+    lea     rdi, [rel m_err_k8v4_bjsp]
+    call    sys_write_str
+    jmp     .die
+.k8v4_chk_hgca:
+    mov     eax, [rel g_bench_hgca]
+    or      eax, [rel g_hgca_enabled]
+    jz      .k8v4_chk_ret
+    lea     rdi, [rel m_err_k8v4_hgca]
+    call    sys_write_str
+    jmp     .die
+.k8v4_chk_ret:
+    cmp     dword [rel g_df2_ret_cap], 0
+    je      .k8v4_chk_pfx
+    lea     rdi, [rel m_err_k8v4_ret]
+    call    sys_write_str
+    jmp     .die
+.k8v4_chk_pfx:
+    cmp     dword [rel g_pfx_budget_mib], 0
+    je      .k8v4_cfg_ok
+    lea     rdi, [rel m_err_k8v4_pfx]
+    call    sys_write_str
+    jmp     .die
+.k8v4_cfg_ok:
     ; Reject incompatible --bench-joint-spec + --df2-retrieve cleanly before loading weights
     cmp     dword [rel g_bench_jspec], 0
     je      .js_ret_ok

@@ -53,6 +53,8 @@ extern k_fa_verify_hmma_q8_0_64_sm70
 extern k_fa_verify_hmma_fp4_nope_sm70
 extern k_dlsa_chunk_update_sm70, k_dlsa_chunk_score_sm70
 extern k_dlsa_radix_topk_256_sm70, k_dlsa_sparse_attn_q8_sm70
+extern k_kv_write_k8v4_sm70, k_attn_gate_256_fa2_k8v4_32_sm70
+extern k_fa_verify_hmma_k8v4_sm70, k_dlsa_sparse_attn_k8v4_sm70
 extern k_qk_norm_rope_kv_write_q8_0_64_sm70, k_nvlink_ar_f32_res_rmsnorm_b8_sm70
 extern k_qk_norm_rope_kv_write_q8_0_64_ms_sm70, k_fa_verify_hmma_q8_0_64_ms_sm70, k_flash_decode_q8_0_64_red_ms_sm70
 extern k_df2_ms_gather_f16_sm70, k_df2_qk_norm_rope_ring_ms_sm70
@@ -2395,9 +2397,13 @@ fill_kv_q8_ptrs:
     add     r8, r9
     mov     [rdx + rsi + 8],  r8                ; kv_k_sc_va
     add     r8, r10
-    mov     [rdx + rsi + 16], r8                ; kv_v_q8_va
+    mov     [rdx + rsi + 16], r8                ; kv_v_q8_va (or kv_v_fp4_va under --kv-k8v4)
+    cmp     dword [rel g_kv_k8v4], 0
+    je      .fkq_v_q8
+    shr     r9, 1                               ; max_seq * 256 (V FP4-E2M1 packed bytes)
+.fkq_v_q8:
     add     r8, r9
-    mov     [rdx + rsi + 24], r8                ; kv_v_sc_va
+    mov     [rdx + rsi + 24], r8                ; kv_v_sc_va (f32 g=64 or f16 g=32: max_seq*32)
     ret
 
 ; Precompute exact FP32 rope_cos[4096, 32] & rope_sin[4096, 32] into [g_zero_stage]
@@ -3145,7 +3151,13 @@ q38_engine_init:
     shl     rcx, 1
     mov     [rel g_rope_invf_off], rcx
     mov     r8, rax
+    cmp     dword [rel g_kv_k8v4], 0
+    jne     .ms_kv_k8v4
     imul    rax, 1088                           ; 2*(2*256 + 2*4*4) = 1088 B/tok/layer
+    jmp     .ms_kv_lb_st
+.ms_kv_k8v4:
+    imul    rax, 832                            ; (512+32) K_q8 + (256+32) V_fp4_g32 = 832 B/tok/L
+.ms_kv_lb_st:
     mov     [rel g_kv_q8_layer_bytes], rax
     ; Compute 256B-aligned asymmetric FP4-NoPE KV layer sub-offsets (640 B/tok/layer = -41.18% vs Q8!)
     xor     rdx, rdx
@@ -3183,6 +3195,12 @@ q38_engine_init:
     add     rdx, rcx
     mov     [rel g_kv_fp4_layer_bytes], rdx
     mov     dword [rel g_kv_fp16_valid_end], 0
+
+    cmp     dword [rel g_kv_k8v4], 0
+    je      .ms_no_k8v4_log
+    lea     rdi, [rel m_kv_k8v4_ok]
+    call    sys_write_str
+.ms_no_k8v4_log:
 
     ; Host-RAM admission for explicit --embed-host + VRAM-overflow auto --embed-host check
     call    q38_check_host_ram_and_auto_embed
@@ -4249,7 +4267,13 @@ q38_engine_init:
     call    add_patch
     jmp     .pf_kv_wr_done
 .pf_do_kvq8:
+    cmp     dword [rel g_kv_k8v4], 0
+    jne     .pf_do_kvk8v4_emit
     EMIT_Q  k_kv_write_q8_0_64_sm70, 2, 1, 128, 48, 0x400
+    jmp     .pf_do_kvq8_args
+.pf_do_kvk8v4_emit:
+    EMIT_Q  k_kv_write_k8v4_sm70, 2, 1, 128, 48, 0x400
+.pf_do_kvq8_args:
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_BUFC_OFF]
     mov     [rdx + 0x160], r8                   ; k_in_f32_va
@@ -4268,6 +4292,11 @@ q38_engine_init:
     mov     [rdx + 0x1a8], r8                   ; state_va
     mov     dword [rdx + 0x1b0], 0
     mov     dword [rdx + 0x1b4], 0
+    cmp     dword [rel g_kv_k8v4], 0
+    je      .pf_do_kvq8_patch
+    call    get_kv_v_center_layer_va
+    mov     [rdx + 0x1b8], r8                   ; v_center_va ([2, 256] f32; 0 -> uncentered)
+.pf_do_kvq8_patch:
     mov     rdi, rax
     mov     esi, PT_GRID_Y_B
     call    add_patch
@@ -4334,7 +4363,13 @@ q38_engine_init:
     mov     [rdx + 0x198], r8                   ; rope_sin_va
     jmp     .pf_fa2_patch
 .pf_fa2_q8:
+    cmp     dword [rel g_kv_k8v4], 0
+    jne     .pf_fa2_k8v4_emit
     EMIT_Q  k_attn_gate_256_fa2_q8_32_sm70, 12, 1, 128, 128, 0x8000
+    jmp     .pf_fa2_q8_args
+.pf_fa2_k8v4_emit:
+    EMIT_Q  k_attn_gate_256_fa2_k8v4_32_sm70, 12, 1, 128, 128, 0x8000
+.pf_fa2_q8_args:
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_XF16_OFF]
     mov     [rdx + 0x160], r8                   ; out_f16_va ([B, 12, 256] f16)
@@ -4344,7 +4379,7 @@ q38_engine_init:
     mov     r8, [r9 + SL_ATT_QNORM*GSLOT_SIZE + GSLOT_VA]
     mov     [rdx + 0x170], r8                   ; q_norm_va ([256] f32)
     mov     esi, 0x178
-    call    fill_kv_q8_ptrs                     ; 0x178..0x190: k_q8, k_sc, v_q8, v_sc
+    call    fill_kv_q8_ptrs                     ; 0x178..0x190: k_q8, k_sc, v_q8/fp4, v_sc
     lea     r8, [rcx + ACT_STATE_OFF]
     mov     [rdx + 0x198], r8                   ; state_va
     mov     r8, [r12 + G_ROPE_VA]
@@ -4352,6 +4387,10 @@ q38_engine_init:
     add     r8, [rel g_rope_sin_off]
     mov     [rdx + 0x1a8], r8                   ; rope_sin_va
     mov     dword [rdx + 0x1b0], 0              ; kv_start_imm = 0 (full causal attention)
+    cmp     dword [rel g_kv_k8v4], 0
+    je      .pf_fa2_patch
+    call    get_kv_v_center_layer_va
+    mov     [rdx + 0x1b8], r8                   ; v_mu_va ([2, 256] f32; 0 -> uncentered)
     jmp     .pf_fa2_patch
 .pf_fa2_fp4:
     EMIT_Q  k_attn_gate_256_fa2_fp4_nope_32_sm70, 12, 1, 128, 128, 0x8000
@@ -5707,6 +5746,8 @@ q38_engine_init:
     ; DIAMOND Q8_0_64 KV: default 1-QMD fused Q-RMSNorm+RoPE64 (ctaid.x=0..11) +
     ; K-RMSNorm+RoPE64+Q8_0_64 KV write (ctaid.x=12..13) [-16 QMDs, 0 ULP drift].
     ; --no-b1-qmd-trim restores legacy 2-QMD unfused path for single-binary A/B.
+    cmp     dword [rel g_kv_k8v4], 0
+    jne     .b8_attn_kvq8_unfused
     cmp     dword [rel g_no_b1_qmd_trim], 0
     jne     .b8_attn_kvq8_unfused
     EMIT_Q  k_qk_norm_rope_kv_write_q8_0_64_sm70, 14, 1, 128, 48, 0x400
@@ -5768,8 +5809,14 @@ q38_engine_init:
     mov     esi, PT_GRID_Y_B
     call    add_patch
 
-    ; 2. Fused K-RMSNorm + RoPE64 + Q8_0_64 KV Write (grid=(2, B, 1))
+    ; 2. Fused K-RMSNorm + RoPE64 + Q8_0_64 (or K8V4) KV Write (grid=(2, B, 1))
+    cmp     dword [rel g_kv_k8v4], 0
+    jne     .b8_kvk8v4_emit
     EMIT_Q  k_kv_write_q8_0_64_sm70, 2, 1, 128, 48, 0x400
+    jmp     .b8_kvq8_wr_args
+.b8_kvk8v4_emit:
+    EMIT_Q  k_kv_write_k8v4_sm70, 2, 1, 128, 48, 0x400
+.b8_kvq8_wr_args:
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_BUFC_OFF]
     mov     [rdx + 0x160], r8
@@ -5788,6 +5835,11 @@ q38_engine_init:
     mov     [rdx + 0x1a8], r8
     mov     dword [rdx + 0x1b0], 0
     mov     dword [rdx + 0x1b4], 0
+    cmp     dword [rel g_kv_k8v4], 0
+    je      .b8_kvq8_wr_patch
+    call    get_kv_v_center_layer_va
+    mov     [rdx + 0x1b8], r8                   ; v_center_va ([2, 256] f32; 0 -> uncentered)
+.b8_kvq8_wr_patch:
     mov     rdi, rax
     mov     esi, PT_GRID_Y_B
     call    add_patch
@@ -5809,8 +5861,14 @@ q38_engine_init:
 .b8_fd_nodlsa:
     cmp     dword [rel g_kv_fp16q], 0
     jne     .b8_fd_fp16q
+    cmp     dword [rel g_kv_k8v4], 0
+    jne     .b8_fd_k8v4
     EMIT_Q  k_fa_verify_hmma_q8_0_64_sm70, 2, 40, 384, 96, 0xFB00
     mov     dword [rdx + 0x198], 40             ; split_k = 40 (static T14-Bc32, uniform 0x11 carveout)
+    jmp     .b8_fd_args
+.b8_fd_k8v4:
+    EMIT_Q  k_fa_verify_hmma_k8v4_sm70, 2, 40, 384, 96, 0xFB00
+    mov     dword [rdx + 0x198], 40             ; split_k = 40 (K8V4 T14-Bc32, uniform 0x11 carveout)
     jmp     .b8_fd_args
 .b8_fd_fp16q:
     EMIT_Q  k_pr7_flash_decode_fp16q_q8kv_sm70, 4, 40, 128, 64, 0x9F00
@@ -5856,7 +5914,12 @@ q38_engine_init:
     mov     dword [rdx + 0x184], 0
     mov     dword [rdx + 0x188], 0
     mov     dword [rdx + 0x18c], 0
-    mov     qword [rdx + 0x190], 0
+    xor     r8d, r8d
+    cmp     dword [rel g_kv_k8v4], 0
+    je      .b8_fd_red_nomu
+    call    get_kv_v_center_layer_va
+.b8_fd_red_nomu:
+    mov     [rdx + 0x190], r8                   ; v_mu_va ([2, 256] f32 when --kv-k8v4; else 0)
     mov     rdi, rax
     mov     esi, PT_GRID_Y_B
     call    add_patch
@@ -8055,8 +8118,9 @@ q38_kv_v_center_init:
     ; [rsp+0..143]=stat_buf[144], [rsp+144..655]=path_buf[512]
     sub     rsp, 664
 
-    cmp     dword [rel g_kv_fp4_nope], 0
-    je      .kvci_ok
+    mov     eax, [rel g_kv_fp4_nope]
+    or      eax, [rel g_kv_k8v4]
+    jz      .kvci_ok
     cmp     dword [rel g_no_kv_v_center], 0
     jne     .kvci_ok
 
@@ -8125,6 +8189,10 @@ q38_kv_v_center_init:
     test    ebp, ebp
     jnz     .kvci_err_msg
     mov     qword [rel g_kv_v_center_hash], 0
+    cmp     dword [rel g_kv_k8v4], 0
+    je      .kvci_ok
+    lea     rdi, [rel m_kv_vc_k8v4_miss]
+    call    sys_write_str
     jmp     .kvci_ok
 
 .kvci_upload:
@@ -8167,6 +8235,10 @@ q38_kv_v_center_init:
     sfence
 
     lea     rdi, [rel m_kv_vc_ok1]
+    cmp     dword [rel g_kv_k8v4], 0
+    je      .kvci_ok_hdr
+    lea     rdi, [rel m_kv_vc_k8v4_ok1]
+.kvci_ok_hdr:
     call    sys_write_str
     mov     rdi, r12
     call    sys_write_str
@@ -9241,6 +9313,9 @@ m_bpr7_t6_p:    db "  [PASS] 6/6 k_pr7_kv_pack_fp4_nope_sm70 + k_pr7_flash_decod
 m_bpr7_t6_f:    db "  [FAIL] 6/6 k_pr7_kv_pack_fp4_nope_sm70 + k_pr7_flash_decode_q8rope_fp4nope_sm70", 10, 0
 s_kv_vc_sfx:    db "/kv_v_center.safetensors", 0
 m_kv_vc_ok1:    db "[KV-FP4] V-centering active (16x4x256 F32, 32 KiB/GPU): ", 0
+m_kv_vc_k8v4_ok1: db "[KV-K8V4] V-centering active (16x4x256 F32, 32 KiB/GPU): ", 0
+m_kv_vc_k8v4_miss: db "[INFO] --kv-k8v4: kv_v_center.safetensors not found; using uncentered V (pass --kv-v-center <path> or --no-kv-v-center)", 10, 0
+m_kv_k8v4_ok:   db "[OK] KV cache: K8V4 (Q8_0_64 K + FP4-E2M1 g=32 V, 832 B/tok/L/GPU, -23.53% vs Q8_0_64)", 10, 0
 m_kv_vc_ok2:    db 10, 0
 m_kv_vc_err1:   db "[ERR] invalid or missing kv_v_center safetensors: ", 0
 m_kv_vc_err2:   db " (expected single F32 [16,4,256] tensor 'kv_v_center', 65536 B finite payload)", 10, 0

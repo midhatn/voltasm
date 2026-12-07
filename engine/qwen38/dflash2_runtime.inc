@@ -3458,6 +3458,8 @@ df2_maybe_apply_ev_tau:
     jne     .ev_chk
     cmp     dword [rel g_kv_fp4_nope], 0
     jne     .ev_chk
+    cmp     dword [rel g_kv_k8v4], 0
+    jne     .ev_chk
     cmp     dword [rel g_loop_active], 0
     jne     .ev_chk
     mov     esi, 1

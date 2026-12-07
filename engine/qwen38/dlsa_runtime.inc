@@ -359,8 +359,14 @@ q38_dlsa_emit_b8_attn:
 .deb_sv_kv:
     mov     [rcx + r14*8], r15
 
-    ; 1. Emit Q_dense (exact existing dense k_fa_verify_hmma_q8_0_64_sm70, sk=40)
+    ; 1. Emit Q_dense (dense k_fa_verify_hmma_q8_0_64_sm70 or k_fa_verify_hmma_k8v4_sm70, sk=40)
+    cmp     dword [rel g_kv_k8v4], 0
+    jne     .deb_dn_k8v4
     EMIT_Q  k_fa_verify_hmma_q8_0_64_sm70, 2, 40, 384, 96, 0xFB00
+    jmp     .deb_dn_done
+.deb_dn_k8v4:
+    EMIT_Q  k_fa_verify_hmma_k8v4_sm70, 2, 40, 384, 96, 0xFB00
+.deb_dn_done:
     lea     rcx, [rel g_dlsa_b8_dn_qmd]
     cmp     dword [rel g_building_b8], 2
     jne     .deb_sv_dn
@@ -462,8 +468,14 @@ q38_dlsa_emit_b8_attn:
     mov     dword [rdx + 0x19c], 0              ; min_seq
     mov     dword [rdx + 0x1a0], 0              ; flags (shared route)
 
-    ; 4. Emit Q_sparse (k_dlsa_sparse_attn_q8_sm70, grid=(2, 40, 1), block=384, 96r, 0xFB00)
+    ; 4. Emit Q_sparse (k_dlsa_sparse_attn_q8_sm70 or k_dlsa_sparse_attn_k8v4_sm70, sk=40)
+    cmp     dword [rel g_kv_k8v4], 0
+    jne     .deb_sp_k8v4
     EMIT_Q  k_dlsa_sparse_attn_q8_sm70, 2, 40, 384, 96, 0xFB00
+    jmp     .deb_sp_done
+.deb_sp_k8v4:
+    EMIT_Q  k_dlsa_sparse_attn_k8v4_sm70, 2, 40, 384, 96, 0xFB00
+.deb_sp_done:
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_SK_OFF]
     mov     [rdx + 0x160], r8                   ; sk_buf_va (drop-in for red kernel)
