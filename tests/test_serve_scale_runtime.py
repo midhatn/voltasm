@@ -1239,6 +1239,524 @@ class PR4RuntimeUnitTests(unittest.TestCase):
                     proc.wait()
             self.assertEqual(proc.returncode, 0, f"expected clean SIGTERM rc=0, got {proc.returncode}")
 
+    @unittest.skipUnless(
+        shutil.which("nasm") and shutil.which("ld"),
+        "requires nasm and ld",
+    )
+    def test_http_openai_enable_thinking_prefill_and_dfa(self):
+        """Verify enable_thinking false/true/omitted, start_in_think, --no-prefill-think, --no-think-dfa."""
+        import http.client
+
+        # Confirm exact byte-for-byte parity with tokenizer_gguf.asm empty think block.
+        tok_gguf_src = (REPO_ROOT / "engine/runtime/tokenizer_gguf.asm").read_text(encoding="utf-8")
+        http_src = (REPO_ROOT / "engine/qwen38/http_openai.inc").read_text(encoding="utf-8")
+        self.assertIn('think: db "<think>",10,10,"</think>",10,10,0', tok_gguf_src)
+        self.assertIn('s_think_empty:          db "<think>", 10, 10, "</think>", 10, 10, 0', http_src)
+
+        think_asm = r"""
+bits 64
+default rel
+%include "http_openai.inc"
+
+section .rodata
+s_model_id: db "voltasm-test-27b", 0
+tok_100:    db "plan"
+tok_101:    db "Answer: 42"
+tok_open:   db "<think>"
+tok_close:  db "</think>"
+
+section .bss
+align 16
+g_cfg:      resb HCFG_SIZE
+g_srv:      resb HSRV_SIZE
+g_req:      resb HREQ_SIZE
+g_ev:       resb HTOK_SIZE
+g_port_buf: resb 32
+g_hdr_rec:  resd 3
+
+section .text
+global _start
+
+my_detok:
+    cmp     edi, 100
+    je      .t100
+    cmp     edi, 101
+    je      .t101
+    cmp     edi, HTTP_TOK_THINK_OPEN_DEF
+    je      .top
+    cmp     edi, HTTP_TOK_THINK_CLOSE_DEF
+    je      .tcl
+    xor     eax, eax
+    ret
+.t100:
+    lea     r8, [rel tok_100]
+    mov     r9d, 4
+    jmp     .cp
+.t101:
+    lea     r8, [rel tok_101]
+    mov     r9d, 10
+    jmp     .cp
+.top:
+    lea     r8, [rel tok_open]
+    mov     r9d, 7
+    jmp     .cp
+.tcl:
+    lea     r8, [rel tok_close]
+    mov     r9d, 8
+.cp:
+    cmp     r9d, edx
+    jbe     .cp_ok
+    mov     r9d, edx
+.cp_ok:
+    xor     eax, eax
+.cp_lp:
+    cmp     eax, r9d
+    jae     .cp_dn
+    mov     r10b, [r8 + rax]
+    mov     [rsi + rax], r10b
+    inc     eax
+    jmp     .cp_lp
+.cp_dn:
+    ret
+
+push_tok:
+    lea     rax, [rel g_ev]
+    mov     r8d, [rel g_req + HREQ_CONN_IDX]
+    mov     [rax + HTOK_CONN_IDX], r8d
+    mov     r8d, [rel g_req + HREQ_CONN_GEN]
+    mov     [rax + HTOK_CONN_GEN], r8d
+    mov     [rax + HTOK_TOKEN_ID], edi
+    mov     [rax + HTOK_FLAGS], esi
+    mov     dword [rax + HTOK_PROMPT_TOKS], 16
+    mov     dword [rax + HTOK_COMPL_TOKS], 3
+    mov     dword [rax + HTOK_CACHED_TOKS], 0
+    mov     dword [rax + HTOK_TEXT_LEN], 0
+    lea     rdi, [rel g_srv]
+    mov     rsi, rax
+    jmp     http_server_push_token
+
+has_spont:
+    cmp     rsi, 5
+    jb      .no
+    sub     rsi, 4
+    xor     ecx, ecx
+.lp:
+    cmp     rcx, rsi
+    jae     .no
+    cmp     dword [rdi + rcx], 0x4e4f5053   ; "SPON"
+    jne     .nx
+    cmp     byte [rdi + rcx + 4], 'T'
+    je      .yes
+.nx:
+    inc     rcx
+    jmp     .lp
+.yes:
+    mov     eax, 1
+    ret
+.no:
+    xor     eax, eax
+    ret
+
+write_fd2:
+    ; rdi = buf, rsi = len
+    mov     r12, rdi
+    mov     r13, rsi
+.wl:
+    test    r13, r13
+    jz      .wd
+    mov     eax, SYS_write
+    mov     edi, 2
+    mov     rsi, r12
+    mov     rdx, r13
+    syscall
+    test    rax, rax
+    jle     .wd
+    add     r12, rax
+    sub     r13, rax
+    jmp     .wl
+.wd:
+    ret
+
+_start:
+    mov     r14d, HTTP_CFG_INSTALL_SIGNALS
+    cmp     qword [rsp], 2
+    jb      .cfg_done
+    mov     rax, [rsp + 16]
+    movzx   ecx, byte [rax]
+    test    cl, 1                           ; '1' or '3' enables prefill_think
+    jz      .chk_ndfa
+    or      r14d, HTTP_CFG_PREFILL_THINK
+.chk_ndfa:
+    test    cl, 2                           ; '2' or '3' disables think DFA
+    jz      .cfg_done
+    or      r14d, HTTP_CFG_DISABLE_THINK_DFA
+.cfg_done:
+    and     rsp, -16
+
+    lea     rbx, [rel g_cfg]
+    mov     dword [rbx + HCFG_BIND_IPV4_BE], HTTP_LOOPBACK_BE
+    mov     word  [rbx + HCFG_PORT], 0
+    mov     word  [rbx + HCFG_MAX_CONNS], 16
+    mov     qword [rbx + HCFG_MAX_BODY_BYTES], 1048576
+    mov     dword [rbx + HCFG_HDR_TIMEOUT_MS], 5000
+    mov     dword [rbx + HCFG_BODY_TIMEOUT_MS], 5000
+    lea     rax, [rel s_model_id]
+    mov     [rbx + HCFG_MODEL_ID_PTR], rax
+    mov     dword [rbx + HCFG_MODEL_ID_LEN], 16
+    mov     [rbx + HCFG_FLAGS], r14d
+    lea     rax, [rel my_detok]
+    mov     [rbx + HCFG_ON_DETOKENIZE], rax
+    mov     dword [rbx + HCFG_TOK_THINK_OPEN],  HTTP_TOK_THINK_OPEN_DEF
+    mov     dword [rbx + HCFG_TOK_THINK_CLOSE], HTTP_TOK_THINK_CLOSE_DEF
+    mov     dword [rbx + HCFG_TOK_TOOL_OPEN],   HTTP_TOK_TOOL_OPEN_DEF
+    mov     dword [rbx + HCFG_TOK_TOOL_CLOSE],  HTTP_TOK_TOOL_CLOSE_DEF
+
+    lea     rdi, [rel g_srv]
+    mov     rsi, rbx
+    call    http_server_init
+    test    rax, rax
+    js      .die
+
+    ; Print ephemeral bound port + '\n' to stdout
+    movzx   eax, word [rel g_srv + HSRV_BOUND_PORT]
+    lea     rdi, [rel g_port_buf + 24]
+    mov     byte [rdi], 10
+    mov     r8d, 10
+.pd:
+    dec     rdi
+    xor     edx, edx
+    div     r8d
+    add     dl, '0'
+    mov     [rdi], dl
+    test    eax, eax
+    jnz     .pd
+    lea     rdx, [rel g_port_buf + 25]
+    sub     rdx, rdi
+    mov     rsi, rdi
+    mov     edi, 1
+    mov     eax, SYS_write
+    syscall
+
+.loop:
+    cmp     dword [rel g_srv + HSRV_STOP_FLAG], 0
+    jne     .done
+    cmp     qword [rel http_sig_stop_flag], 0
+    jne     .done
+    lea     rdi, [rel g_srv]
+    mov     esi, 10
+    call    http_server_poll_once
+
+    lea     rdi, [rel g_srv]
+    lea     rsi, [rel g_req]
+    call    http_server_pop_request
+    cmp     eax, 1
+    jne     .loop
+
+    ; Record (hreq_flags, prompt_len, trailing_nul_byte) + exact prompt bytes to stderr
+    mov     r15, [rel g_req + HREQ_PROMPT_PTR]
+    mov     rbp, [rel g_req + HREQ_PROMPT_LEN]
+    mov     eax, [rel g_req + HREQ_FLAGS]
+    mov     [rel g_hdr_rec + 0], eax
+    mov     [rel g_hdr_rec + 4], ebp
+    movzx   eax, byte [r15 + rbp]
+    mov     [rel g_hdr_rec + 8], eax
+    lea     rdi, [rel g_hdr_rec]
+    mov     esi, 12
+    call    write_fd2
+    mov     rdi, r15
+    mov     rsi, rbp
+    call    write_fd2
+
+    mov     rdi, r15
+    mov     rsi, rbp
+    call    has_spont
+    test    eax, eax
+    jz      .emit_std
+    mov     edi, HTTP_TOK_THINK_OPEN_DEF
+    xor     esi, esi
+    call    push_tok
+.emit_std:
+    mov     edi, 100
+    xor     esi, esi
+    call    push_tok
+    mov     edi, HTTP_TOK_THINK_CLOSE_DEF
+    xor     esi, esi
+    call    push_tok
+    mov     edi, 101
+    xor     esi, esi
+    call    push_tok
+    xor     edi, edi
+    mov     esi, (HTTP_TOK_DONE | HTTP_TOK_FINISH_STOP)
+    call    push_tok
+    jmp     .loop
+
+.done:
+    lea     rdi, [rel g_srv]
+    call    http_server_destroy
+    xor     edi, edi
+    mov     eax, 231
+    syscall
+.die:
+    mov     edi, 1
+    mov     eax, 231
+    syscall
+"""
+
+        def _read_exact(stream, n):
+            buf = bytearray()
+            while len(buf) < n:
+                chunk = stream.read(n - len(buf))
+                if not chunk:
+                    raise EOFError(f"short stderr read: got {len(buf)}/{n}")
+                buf.extend(chunk)
+            return bytes(buf)
+
+        def _read_rec(proc):
+            flags, plen, nul = struct.unpack("<III", _read_exact(proc.stderr, 12))
+            prompt = _read_exact(proc.stderr, plen).decode("utf-8")
+            self.assertEqual(nul, 0, "rendered prompt must be NUL-terminated")
+            return flags, prompt
+
+        def _parse_sse_bytes(raw):
+            reas, cont, fin = [], [], None
+            saw_done = False
+            for line in raw.decode("utf-8").splitlines():
+                line = line.strip()
+                if line == "data: [DONE]":
+                    saw_done = True
+                    break
+                if line.startswith("data: "):
+                    obj = json.loads(line[6:])
+                    for ch in obj.get("choices") or []:
+                        d = ch.get("delta") or {}
+                        if d.get("reasoning_content"):
+                            reas.append(d["reasoning_content"])
+                        if d.get("content"):
+                            cont.append(d["content"])
+                        if ch.get("finish_reason") is not None:
+                            fin = ch["finish_reason"]
+            self.assertTrue(saw_done, f"missing [DONE] in SSE: {raw!r}")
+            return "".join(reas), "".join(cont), fin
+
+        def _post(conn, path, payload):
+            raw_body = json.dumps(payload).encode("utf-8")
+            conn.request("POST", path, body=raw_body, headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            data = resp.read()
+            self.assertEqual(resp.status, 200, f"{path} failed {resp.status}: {data!r}")
+            return data
+
+        pref_flag = 1 << 8  # HTTP_REQF_PREFILLED_THINK
+        base_hi = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+        want_open = base_hi + "<think>\n"
+        want_empty = base_hi + "<think>\n\n</think>\n\n"
+
+        with tempfile.TemporaryDirectory() as td:
+            _, exe = _build_nasm_exe(Path(td), "test_http_think", think_asm)
+
+            def _run_mode(mode_char, fn):
+                proc = subprocess.Popen(
+                    [str(exe), mode_char],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                try:
+                    port_line = proc.stdout.readline().decode("ascii").strip()
+                    self.assertTrue(port_line.isdigit(), f"bad bound port: {port_line!r}")
+                    fn(int(port_line), proc)
+                finally:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                    proc.stdout.close()
+                    proc.stderr.close()
+                self.assertEqual(proc.returncode, 0, f"mode {mode_char} rc={proc.returncode}")
+
+            # Mode 1: default --prefill-think, think DFA enabled
+            def _check_prefill_on(port, proc):
+                def _one(path, payload):
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        return _post(c, path, payload), _read_rec(proc)
+                    finally:
+                        c.close()
+
+                # Top-level enable_thinking: false (SSE streaming) -> empty closed block + HDFA_CONTENT
+                raw, (flags, prompt) = _one(
+                    "/v1/chat/completions",
+                    {"stream": True, "enable_thinking": False, "messages": [{"role": "user", "content": "hi"}]},
+                )
+                self.assertEqual(prompt, want_empty)
+                self.assertEqual(flags & pref_flag, 0)
+                reas, cont, fin = _parse_sse_bytes(raw)
+                self.assertEqual(reas, "")
+                self.assertEqual(cont, "planAnswer: 42")
+                self.assertEqual(fin, "stop")
+
+                # Nested chat_template_kwargs.enable_thinking: false (non-streaming JSON)
+                raw, (flags, prompt) = _one(
+                    "/v1/chat/completions",
+                    {
+                        "stream": False,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                        "messages": [{"role": "user", "content": "hi"}],
+                    },
+                )
+                self.assertEqual(prompt, want_empty)
+                self.assertEqual(flags & pref_flag, 0)
+                msg = json.loads(raw.decode("utf-8"))["choices"][0]["message"]
+                self.assertNotIn("reasoning_content", msg)
+                self.assertEqual(msg["content"], "planAnswer: 42")
+
+                # Shared alias start_in_think: false
+                raw, (flags, prompt) = _one(
+                    "/v1/chat/completions",
+                    {"stream": True, "start_in_think": False, "messages": [{"role": "user", "content": "hi"}]},
+                )
+                self.assertEqual(prompt, want_empty)
+                self.assertEqual(flags & pref_flag, 0)
+                reas, cont, _ = _parse_sse_bytes(raw)
+                self.assertEqual((reas, cont), ("", "planAnswer: 42"))
+
+                # Stop sequence triggers immediately in HDFA_CONTENT when enable_thinking: false
+                raw, (flags, prompt) = _one(
+                    "/v1/chat/completions",
+                    {
+                        "stream": True,
+                        "enable_thinking": False,
+                        "stop": [":"],
+                        "messages": [{"role": "user", "content": "hi"}],
+                    },
+                )
+                self.assertEqual(prompt, want_empty)
+                self.assertEqual(flags & pref_flag, 0)
+                reas, cont, fin = _parse_sse_bytes(raw)
+                self.assertEqual((reas, cont, fin), ("", "planAnswer", "stop"))
+
+                # Spontaneous <think> emitted after empty block still splits via DFA cleanly
+                raw, (flags, prompt) = _one(
+                    "/v1/chat/completions",
+                    {"stream": True, "enable_thinking": False, "messages": [{"role": "user", "content": "SPONT"}]},
+                )
+                self.assertTrue(prompt.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n"))
+                self.assertEqual(flags & pref_flag, 0)
+                reas, cont, _ = _parse_sse_bytes(raw)
+                self.assertEqual((reas, cont), ("plan", "Answer: 42"))
+
+                # enable_thinking: true / nested true / omitted / null -> open <think>\n + HDFA_THINK
+                for extra in (
+                    {"enable_thinking": True},
+                    {"chat_template_kwargs": {"enable_thinking": True}},
+                    {},
+                    {"enable_thinking": None},
+                ):
+                    body = {"stream": True, "messages": [{"role": "user", "content": "hi"}], **extra}
+                    raw, (flags, prompt) = _one("/v1/chat/completions", body)
+                    self.assertEqual(prompt, want_open, f"extra={extra}")
+                    self.assertEqual(flags & pref_flag, pref_flag, f"extra={extra}")
+                    reas, cont, _ = _parse_sse_bytes(raw)
+                    self.assertEqual((reas, cont), ("plan", "Answer: 42"), f"extra={extra}")
+
+                # POST /v1/completions with enable_thinking: false must NEVER mutate raw prompt
+                for raw_prompt in ("raw text", "hi <think>\n"):
+                    _, (flags, prompt) = _one(
+                        "/v1/completions",
+                        {"stream": False, "enable_thinking": False, "prompt": raw_prompt},
+                    )
+                    self.assertEqual(prompt, raw_prompt)
+                    self.assertEqual(flags & pref_flag, 0)
+
+                # Keep-alive socket: true -> false resets HC_THINK_STATE back to HDFA_CONTENT
+                ka = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    r1 = _post(
+                        ka,
+                        "/v1/chat/completions",
+                        {"stream": False, "enable_thinking": True, "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                    f1, p1 = _read_rec(proc)
+                    self.assertEqual(p1, want_open)
+                    self.assertEqual(f1 & pref_flag, pref_flag)
+                    m1 = json.loads(r1.decode("utf-8"))["choices"][0]["message"]
+                    self.assertEqual((m1.get("reasoning_content"), m1["content"]), ("plan", "Answer: 42"))
+
+                    r2 = _post(
+                        ka,
+                        "/v1/chat/completions",
+                        {"stream": True, "enable_thinking": False, "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                    f2, p2 = _read_rec(proc)
+                    self.assertEqual(p2, want_empty)
+                    self.assertEqual(f2 & pref_flag, 0)
+                    self.assertEqual(_parse_sse_bytes(r2)[:2], ("", "planAnswer: 42"))
+                finally:
+                    ka.close()
+
+            # Mode 0: --no-prefill-think
+            def _check_prefill_off(port, proc):
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    raw = _post(c, "/v1/chat/completions", {"stream": True, "messages": [{"role": "user", "content": "hi"}]})
+                    flags, prompt = _read_rec(proc)
+                    self.assertEqual(prompt, base_hi)
+                    self.assertEqual(flags & pref_flag, 0)
+                    self.assertEqual(_parse_sse_bytes(raw)[:2], ("", "planAnswer: 42"))
+
+                    raw = _post(
+                        c,
+                        "/v1/chat/completions",
+                        {"stream": True, "enable_thinking": False, "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                    flags, prompt = _read_rec(proc)
+                    self.assertEqual(prompt, want_empty)
+                    self.assertEqual(flags & pref_flag, 0)
+                    self.assertEqual(_parse_sse_bytes(raw)[:2], ("", "planAnswer: 42"))
+
+                    raw = _post(
+                        c,
+                        "/v1/chat/completions",
+                        {"stream": True, "enable_thinking": True, "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                    flags, prompt = _read_rec(proc)
+                    self.assertEqual(prompt, want_open)
+                    self.assertEqual(flags & pref_flag, pref_flag)
+                    self.assertEqual(_parse_sse_bytes(raw)[:2], ("plan", "Answer: 42"))
+                finally:
+                    c.close()
+
+            # Mode 3: --prefill-think --no-think-dfa
+            def _check_no_think_dfa(port, proc):
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    raw = _post(
+                        c,
+                        "/v1/chat/completions",
+                        {"stream": True, "enable_thinking": False, "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                    flags, prompt = _read_rec(proc)
+                    self.assertEqual(prompt, want_empty)
+                    self.assertEqual(flags & pref_flag, 0)
+                    self.assertEqual(_parse_sse_bytes(raw)[:2], ("", "plan</think>Answer: 42"))
+
+                    raw = _post(
+                        c,
+                        "/v1/chat/completions",
+                        {"stream": True, "enable_thinking": True, "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                    flags, prompt = _read_rec(proc)
+                    self.assertEqual(prompt, want_open)
+                    self.assertEqual(flags & pref_flag, pref_flag)
+                    self.assertEqual(_parse_sse_bytes(raw)[:2], ("", "plan</think>Answer: 42"))
+                finally:
+                    c.close()
+
+            _run_mode("1", _check_prefill_on)
+            _run_mode("0", _check_prefill_off)
+            _run_mode("3", _check_no_think_dfa)
+
     @unittest.skipUnless(shutil.which("nasm") and shutil.which("ld"), "requires nasm and ld")
     def test_prefix_cache_cow_salt_rope_delta_and_dma_inflight_guard(self):
         with tempfile.TemporaryDirectory() as td:

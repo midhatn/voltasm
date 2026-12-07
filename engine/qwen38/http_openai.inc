@@ -532,6 +532,7 @@ http_f32_one:           dd 0x3f800000           ; 1.0f
 %define SID_K_IMAGE_URL             86
 %define SID_IMG_TAG                 87
 %define SID_ERR_503_POISON          88
+%define SID_THINK_EMPTY             89
 
 ; Static NUL-terminated HTTP responses (exact Content-Length verified!)
 http_str_base:
@@ -628,6 +629,7 @@ s_im_start_sys:         db "<|im_start|>system", 10, 0
 s_im_start_usr:         db "<|im_start|>user", 10, 0
 s_im_start_asst:        db "<|im_start|>assistant", 10, 0
 s_think_open_nl:        db "<think>", 10, 0
+s_think_empty:          db "<think>", 10, 10, "</think>", 10, 10, 0
 s_im_end_nl:            db "<|im_end|>", 10, 0
 s_tools_hdr:            db 10, 10, "# Tools", 10, "<tools>", 10, 0
 s_tools_ftr:            db 10, "</tools>", 10, 10, 'For each function call, return a json object within <tool_call></tool_call> tags:', 10, '<tool_call>', 10, '{"name": "<function-name>", "arguments": {<args-json-object>}}', 10, "</tool_call>", 0
@@ -721,7 +723,7 @@ http_str_offs:
     dw t_methods - http_str_base, t_paths - http_str_base, t_hdrs - http_str_base
     dw t_top_keys - http_str_base, t_roles - http_str_base, t_msg_keys - http_str_base
     dw t_conn_vals - http_str_base, s_k_image_url - http_str_base, s_img_tag - http_str_base
-    dw http_err_503_poison - http_str_base
+    dw http_err_503_poison - http_str_base, s_think_empty - http_str_base
 
 ; ============================================================================
 ; Code Section (Compact Pure x86-64 NASM, < 16 KiB .text)
@@ -3322,13 +3324,15 @@ section .text
     call    _http_prompt_append_json_str
 
 .por_fin:
-    ; Addendum P0-2 (llama.cpp #31380, vllm #20662/#28330): Prefilled <think>\n support
+    ; Addendum P0-2 (llama.cpp #31380, vllm #20662/#28330): Prefilled <think>\n support;
+    ; explicit enable_thinking: false prefills empty closed <think>\n\n</think>\n\n
+    ; (matching Qwen3.8 Jinja chat template and tokenizer_gguf.asm) in HDFA_CONTENT.
     mov     eax, [rsp + 92]             ; think_override (-1 unset, 0 off, 1 on)
-    test    eax, eax
-    jz      .por_think_dn
     mov     r13, [rsp + 56]             ; srv
     cmp     dword [rbx + HC_ENDPOINT], HTTP_EP_CHAT
     sete    r14b                        ; r14b = is_chat
+    test    eax, eax
+    jz      .por_no_think
     cmp     eax, 1
     je      .por_want_think
     test    r14b, r14b
@@ -3346,6 +3350,14 @@ section .text
     pop     rsi
     call    _http_pr_s
     jmp     .por_set_pf
+.por_no_think:
+    test    r14b, r14b
+    jz      .por_think_dn
+    mov     rdi, rbx
+    push    byte SID_THINK_EMPTY
+    pop     rsi
+    call    _http_pr_s
+    jmp     .por_think_dn
 .por_chk_suf:
     call    .por_ends_think
     test    eax, eax
