@@ -2446,13 +2446,14 @@ serve_handle_one_request:
     push    r13
     push    r14
     push    r15
-    ; Stack (136 B -> 6 pushes + ret + 136 = 192B, 16B aligned!):
+    ; Stack (152 B -> 6 pushes + ret + 152 = 208B, 16B aligned!):
     ;   [0]=conn_idx, [4]=conn_gen, [8]=n_prompt, [12]=restored_len, [16]=max_gen,
     ;   [20]=n_gen, [24]=ns_salt, [32]=t_req_start, [40]=ttft_ns, [48]=sem_ckpt_pos,
     ;   [52]=parent_slot, [56]=finish_flags, [60]=use_df2, [64]=vis_ns,
     ;   [104]=need_df2_flush, [108]=need_pe_save, [112]=req_wants_sampling,
-    ;   [116]=live_commit_ok, [120]=final_pos, [124]=err400_max_ctx, [128]=err400_prompt_toks
-    sub     rsp, 136
+    ;   [116]=live_commit_ok, [120]=final_pos, [124]=err400_max_ctx, [128]=err400_prompt_toks,
+    ;   [136]=prev_sem_ckpt_next (deferred last <|im_end|>+1 while penultimate fires first)
+    sub     rsp, 152
 
     mov     eax, [rel g_http_req + HREQ_CONN_IDX]
     mov     [rsp + 0], eax
@@ -2746,11 +2747,15 @@ serve_handle_one_request:
     test    rax, rax
     js      .sho_err503
 
-    ; --- Step C: Plan Semantic <|im_end|> Checkpoint Position (enables Turn 2+ multi-turn hits!) ---
+    ; --- Step C: Plan Semantic <|im_end|> Checkpoint Positions (penultimate + last turn boundary!) ---
 .sho_find_sem_ckpt:
-    ; Scan backwards from (n_prompt - 1) down to (restored_len + 1) for the LAST <|im_end|> token!
-    ; Saving at (idx + 1) captures the exact prefix ending at <|im_end|> before "<|im_start|>assistant\n<think>\n"!
-    mov     dword [rsp + 48], 0             ; sem_ckpt_pos = 0 (none)
+    ; Scan backwards from (n_prompt - 1) down to restored_len for the LAST and PENULTIMATE <|im_end|>!
+    ; - Last (idx + 1): captures prefix before "<|im_start|>assistant\n<think>\n" (Turn 2+ continuation hits).
+    ; - Penultimate (idx + 1, >= 64, distinct from last, < n_prompt): captures prior turn boundary so
+    ;   editing/regenerating the final user turn hits warm COW-shared KV instead of cold full re-prefill.
+    ; Stored as an ascending 2-slot queue: [rsp+48] fires first, then promotes [rsp+136] into [rsp+48].
+    mov     dword [rsp + 48], 0             ; sem_ckpt_pos (next to fire) = 0 (none)
+    mov     dword [rsp + 136], 0            ; prev_sem_ckpt_next (deferred last) = 0 (none)
     cmp     dword [rel g_pfx_active], 0
     je      .sho_prefill_go
     mov     edi, [rel g_pc_evict_only]
@@ -2765,17 +2770,37 @@ serve_handle_one_request:
     mov     ecx, r12d
     dec     ecx                             ; start at n_prompt - 1
 .sho_sc_im:
-    cmp     ecx, [rsp + 12]                 ; must be > restored_len
+    cmp     ecx, [rsp + 12]                 ; must be >= restored_len (so idx + 1 > restored_len)
     jl      .sho_prefill_go
     cmp     [prompt_buf + rcx*4], edx
     je      .sho_found_im
     dec     ecx
     jmp     .sho_sc_im
 .sho_found_im:
-    inc     ecx                             ; include <|im_end|> token in checkpoint!
+    lea     eax, [ecx + 1]                  ; include <|im_end|> token in checkpoint!
+    cmp     eax, r12d
+    jae     .sho_sc_im_prev                 ; if <|im_end|> is very last token, prompt-end covers it; still check penultimate
+    mov     [rsp + 48], eax
+.sho_sc_im_prev:
+    dec     ecx
+.sho_sc_im2:
+    cmp     ecx, [rsp + 12]                 ; must be >= restored_len (so idx + 1 > restored_len)
+    jl      .sho_prefill_go
+    cmp     [prompt_buf + rcx*4], edx
+    je      .sho_found_im2
+    dec     ecx
+    jmp     .sho_sc_im2
+.sho_found_im2:
+    inc     ecx                             ; prev_sem_ckpt_pos = idx + 1
+    cmp     ecx, 64                         ; require >= 64 tokens (at least 1 full KV block)
+    jb      .sho_prefill_go
     cmp     ecx, r12d
-    jae     .sho_prefill_go                 ; if <|im_end|> is already the very last token, prompt-end covers it!
-    mov     [rsp + 48], ecx
+    jae     .sho_prefill_go
+    cmp     ecx, [rsp + 48]                 ; distinct from last_sem_ckpt_pos
+    je      .sho_prefill_go
+    mov     eax, [rsp + 48]
+    mov     [rsp + 48], ecx                 ; penultimate fires first (strictly < last)
+    mov     [rsp + 136], eax                ; defer last_sem_ckpt_pos (COW-chained onto penultimate!)
 
     ; --- Step D: Suffix Prefill (pos = restored_len .. n_prompt - 1) ---
 .sho_prefill_go:
@@ -2961,7 +2986,9 @@ serve_handle_one_request:
     cmp     ebx, [rsp + 48]
     jne     .sho_pp_lp
     mov     dword [rsp + 72], ebx           ; remember last saved semantic ckpt pos
-    mov     dword [rsp + 48], 0             ; only save once
+    mov     eax, [rsp + 136]                ; promote deferred last <|im_end|>+1 (or 0)
+    mov     [rsp + 48], eax
+    mov     dword [rsp + 136], 0
     lea     rdi, [rel prompt_buf]
     mov     esi, ebx
     mov     rdx, [rsp + 24]                 ; ns_salt
@@ -2986,7 +3013,9 @@ serve_handle_one_request:
     cmp     ebx, [rsp + 48]
     jne     .sho_coal_save
     or      r8d, PFX_SLF_SEMANTIC
-    mov     dword [rsp + 48], 0
+    mov     eax, [rsp + 136]
+    mov     [rsp + 48], eax
+    mov     dword [rsp + 136], 0
 .sho_coal_save:
     mov     dword [rsp + 72], ebx
     lea     rdi, [rel prompt_buf]
@@ -3547,7 +3576,7 @@ serve_handle_one_request:
     mov     dword [rel g_df2_ring_synced], 0
     mov     dword [rel g_loop_req_t_override], 0
     call    srv_free_req_imgs
-    add     rsp, 136
+    add     rsp, 152
     pop     r15
     pop     r14
     pop     r13
