@@ -165,7 +165,8 @@ emu-ci: $(BUILD)/kernels_all_q38.o
 		tests/test_serve_concurrent.py \
 		tests/test_fa2_q8_prefill.py \
 		tests/test_fa2_fp4_prefill.py \
-		tests/test_fa_verify_hmma_fp4.py
+		tests/test_fa_verify_hmma_fp4.py \
+		tests/test_df2_qmd_prune.py
 
 audit-cpu: $(BUILD)/kernels_all_q38.o voltasm
 	$(PYTHON) -B toolchain/sass.py verify --arch SM70 $(BUILD)/kernels_all_q38.o

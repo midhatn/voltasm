@@ -321,9 +321,18 @@ emit_df2_f32_to_f16:
     mov     dword [rdx + 0x170], 0              ; default FMNMX [-65504, 65504] + NaN->0 clamp
     ret
 
+%ifndef DF2_CPROJ_SK
+%define DF2_CPROJ_SK        4   ; 40 x 4 = 160 CTAs (2.0 CTAs/SM = 16w/SM, exact 20/4 = 5 SBs/CTA)
+%endif
+%ifndef DF2_SELH_SK
+%define DF2_SELH_SK         10  ; 8 x 10 = 80 CTAs (1.0 CTA/SM, exact 20/10 = 2 SBs/CTA)
+%endif
+
 emit_df2_rd32_gemm:
+    mov     eax, 1                              ; default split_k = 1
+emit_df2_rd32_gemm_sk:
     ; Native V100-FP6 (df2_mode==1) or FP8-E4M3 (df2_mode==2) BN=8 HMMA GEMV
-    ;   rdi=out_va, rsi=w_va, rdx=sc_va, rcx=x_f16_va, r8=state_va, r9d=M
+    ;   eax=split_k (>= 1), rdi=out_va, rsi=w_va, rdx=sc_va, rcx=x_f16_va, r8=state_va, r9d=M
     ;   stack before call: [rsp+0]=K, [rsp+8]=B_imm, [rsp+16]=sysmembar
     push    rbx
     sub     rsp, 64
@@ -333,6 +342,7 @@ emit_df2_rd32_gemm:
     mov     [rsp + 24], rcx                     ; x_f16_va
     mov     [rsp + 32], r8                      ; state_va
     mov     [rsp + 40], r9d                     ; M
+    mov     [rsp + 44], eax                     ; split_k
 
     lea     rsi, [rel k_gemv_bn8_hmma_vfp6_db_sm70]
     cmp     dword [rel df2_mode], 2
@@ -341,7 +351,7 @@ emit_df2_rd32_gemm:
 .df2g_k_ok:
     mov     edx, [rsp + 40]
     shr     edx, 5                              ; grid_x = M / 32
-    mov     ecx, 1                              ; split_k = 1
+    mov     ecx, [rsp + 44]                     ; grid_y = split_k
     mov     r8d, 256
     mov     r9d, 64
     push    qword 0x2400
@@ -353,7 +363,7 @@ emit_df2_rd32_gemm:
     mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
 .df2g_nosmb:
     mov     rcx, [rsp + 0]
-    mov     [rdx + 0x160], rcx                  ; out_va (FP32)
+    mov     [rdx + 0x160], rcx                  ; out_va (FP32, or [sk, B, M] if sk>1)
     mov     rcx, [rsp + 8]
     mov     [rdx + 0x168], rcx                  ; w_va
     mov     rcx, [rsp + 24]
@@ -373,7 +383,8 @@ emit_df2_rd32_gemm:
     mov     ecx, 4                              ; bit 2: FP16 S_eff
 .df2g_fl_ok:
     mov     [rdx + 0x18c], ecx                  ; out_flag (FP32 out)
-    mov     dword [rdx + 0x190], 1              ; split_k = 1
+    mov     ecx, [rsp + 44]
+    mov     [rdx + 0x190], ecx                  ; split_k
     mov     dword [rdx + 0x194], 0              ; M_active = 0
     mov     ecx, [rsp + 88]
     mov     [rdx + 0x198], ecx                  ; B_imm
@@ -474,12 +485,14 @@ emit_df2_phase2a:
     lea     r8, [rcx + DF2_CTX_D_OFF]
     mov     [rdx + 0x168], r8
     mov     qword [rdx + 0x170], 0
+    mov     qword [rdx + 0x1d0], 0
     jmp     .p2a_ar_common
 .p2a_ar_f32:
     mov     qword [rdx + 0x160], 0
     mov     qword [rdx + 0x168], 0
-    lea     r8, [rcx + ACT_X_OFF]
-    mov     [rdx + 0x170], r8
+    mov     qword [rdx + 0x170], 0              ; skip unused ACT_X_OFF FP32 store
+    lea     r8, [rcx + ACT_XF16_OFF]
+    mov     [rdx + 0x1d0], r8                   ; direct clamped FP16 output for 5l_kv!
 .p2a_ar_common:
     mov     qword [rdx + 0x178], 0
     mov     r8, [r12 + G_PEER_VA]
@@ -505,6 +518,7 @@ emit_df2_phase2a:
     mov     dword [rdx + 0x1c0], 1
     mov     dword [rdx + 0x1c4], 2
     mov     dword [rdx + 0x1c8], 8
+    mov     dword [rdx + 0x1cc], 0
 
     cmp     dword [rel df2_mode], 0
     jne     .p2a_kv_rd32
@@ -530,12 +544,7 @@ emit_df2_phase2a:
     jmp     .p2a_qkr
 
 .p2a_kv_rd32:
-    mov     edi, 8
-    mov     rcx, [r12 + G_ACT_VA]
-    lea     rsi, [rcx + ACT_XF16_OFF]
-    lea     rdx, [rcx + ACT_X_OFF]
-    call    emit_df2_f32_to_f16
-
+    ; ACT_XF16_OFF already populated directly by k_df2_ar_conv_res_norm_f32_sm70 (c0[0x1d0])!
     push    qword 0                             ; sysmembar
     push    qword 8                             ; B_imm
     push    qword 5120                          ; K
@@ -673,10 +682,13 @@ build_df2_graphs:
     mov     [rdx + 0x160], r8
     lea     r8, [rcx + DF2_NORM_D_OFF]
     mov     [rdx + 0x168], r8
+    mov     qword [rdx + 0x1d0], 0
     jmp     .df2_l0n_c
 .df2_l0n_f32:
     mov     qword [rdx + 0x160], 0
     mov     qword [rdx + 0x168], 0
+    lea     r8, [rcx + ACT_XF16_OFF]
+    mov     [rdx + 0x1d0], r8                   ; direct clamped FP16 for L0 attn_conv_proj!
 .df2_l0n_c:
     lea     r8, [rcx + DF2_NORM_F32_OFF]
     mov     [rdx + 0x170], r8
@@ -698,14 +710,7 @@ build_df2_graphs:
     mov     dword [rdx + 0x1c0], 0
     mov     dword [rdx + 0x1c4], 0
     mov     dword [rdx + 0x1c8], 8
-    cmp     dword [rel df2_mode], 0
-    je      .df2_l0n_done
-    mov     edi, 8
-    mov     rcx, [r12 + G_ACT_VA]
-    lea     rsi, [rcx + ACT_XF16_OFF]
-    lea     rdx, [rcx + DF2_NORM_F32_OFF]
-    call    emit_df2_f32_to_f16
-.df2_l0n_done:
+    mov     dword [rdx + 0x1cc], 0
 %ifdef PROFILE_QMD
     mov     edi, 1
     call    mark_prof
@@ -748,51 +753,58 @@ build_df2_graphs:
     push    qword 8
     push    qword 5120
     mov     rcx, [r12 + G_ACT_VA]
+%if DF2_CPROJ_SK > 1
+    lea     rdi, [rcx + ACT_SK_OFF]             ; [DF2_CPROJ_SK, 8, 1280] f32 partials (160 KiB <= 10 MiB)
+%else
     lea     rdi, [rcx + DF2_DYN_RAW_OFF]
+%endif
     mov     rsi, [r15 + DF2_G_ATTN_CPROJ*8]
     mov     rdx, [rbx + DF2_G_ATTN_CPROJ*8]
     add     rcx, ACT_XF16_OFF
     xor     r8d, r8d
     mov     r9d, 1280
-    call    emit_df2_rd32_gemm
+    mov     eax, DF2_CPROJ_SK
+    call    emit_df2_rd32_gemm_sk
     add     rsp, 24
 .df2_acp_done:
 
-    ; 2. attn_conv.prepare -> Q8_1 (GGUF) or FP32->FP16 (VFP6/FP8) + DF2_DYN_FIN
+    ; 2. attn_conv.prepare -> Q8_1 (GGUF) or fused split-K red + direct clamped FP16 (VFP6/FP8) + DF2_DYN_FIN
     EMIT_Q  k_df2_conv_prepare_q8_sm70, 8, 1, 640, 48, 0x400
     mov     rcx, [r12 + G_ACT_VA]
     cmp     dword [rel df2_mode], 0
-    jne     .df2_acpr_f32
+    jne     .df2_acpr_f16
     lea     r8, [rcx + DF2_XPREP_QS_OFF]
     mov     [rdx + 0x160], r8
     lea     r8, [rcx + DF2_XPREP_D_OFF]
     mov     [rdx + 0x168], r8
     mov     qword [rdx + 0x170], 0
+    lea     r8, [rcx + DF2_DYN_RAW_OFF]
+    mov     [rdx + 0x188], r8
+    mov     dword [rdx + 0x1a4], 1
+    mov     qword [rdx + 0x1a8], 0
     jmp     .df2_acpr_c
-.df2_acpr_f32:
+.df2_acpr_f16:
     mov     qword [rdx + 0x160], 0
     mov     qword [rdx + 0x168], 0
-    lea     r8, [rcx + ACT_X_OFF]
-    mov     [rdx + 0x170], r8
+    mov     qword [rdx + 0x170], 0              ; skip unused ACT_X_OFF FP32 store
+%if DF2_CPROJ_SK > 1
+    lea     r8, [rcx + ACT_SK_OFF]
+%else
+    lea     r8, [rcx + DF2_DYN_RAW_OFF]
+%endif
+    mov     [rdx + 0x188], r8
+    mov     dword [rdx + 0x1a4], DF2_CPROJ_SK
+    lea     r8, [rcx + ACT_XF16_OFF]
+    mov     [rdx + 0x1a8], r8                   ; direct clamped FP16 output for qkv_fused!
 .df2_acpr_c:
     lea     r8, [rcx + DF2_NORM_F32_OFF]
     mov     [rdx + 0x178], r8
     mov     r8, [r15 + DF2_G_ATTN_CBASE*8]
     mov     [rdx + 0x180], r8
-    lea     r8, [rcx + DF2_DYN_RAW_OFF]
-    mov     [rdx + 0x188], r8
     lea     r8, [rcx + DF2_DYN_FIN_OFF]
     mov     [rdx + 0x190], r8
     mov     qword [rdx + 0x198], 0
     mov     dword [rdx + 0x1a0], 8
-    cmp     dword [rel df2_mode], 0
-    je      .df2_acpr_done
-    mov     edi, 8
-    mov     rcx, [r12 + G_ACT_VA]
-    lea     rsi, [rcx + ACT_XF16_OFF]
-    lea     rdx, [rcx + ACT_X_OFF]
-    call    emit_df2_f32_to_f16
-.df2_acpr_done:
 %ifdef PROFILE_QMD
     test    r14d, r14d
     jnz     .df2_pm2
@@ -925,7 +937,39 @@ build_df2_graphs:
     mov     dword [rdx + 0x1bc], DF2_SWA_SPLITK ; split_k
     mov     dword [rdx + 0x1c0], 0              ; flags = 0 -> bidirectional block (is_causal=0)
 
-    ; 5b. GQA-4 HMMA Split-K FlashDecoding SWA Stage 2 Reduce
+%if DF2_SWA_SPLITK == 16
+    ; 5b. Split-K=16 SWA Stage 2 Reduce with fused direct clamped FP16 output (c0[0x1a0]).
+    ;     Drop-in byte-identical to k_df2_swa_attn_b8_hmma_red_sm70 at W=2048, split_k=16
+    ;     (both stock and Far-KV visit identical splits: ceil(2047/16)==ceil(2048/16)==128,
+    ;     15*128=1920 < 2047), pruning the 5 standalone emit_df2_f32_to_f16 QMDs.
+    EMIT_Q  k_df2_swa_attn_b8_splitk_red_sm70, 16, 8, 32, 48, 0x400
+    mov     rcx, [r12 + G_ACT_VA]
+    cmp     dword [rel df2_mode], 0
+    jne     .df2_swar_f16
+    mov     qword [rdx + 0x160], 0              ; out_f32_va = 0 (Q8_1 only)
+    lea     r8, [rcx + DF2_ATTN_QS_OFF]
+    mov     [rdx + 0x168], r8                   ; out_qs_va
+    lea     r8, [rcx + DF2_ATTN_D_OFF]
+    mov     [rdx + 0x170], r8                   ; out_d_va
+    mov     qword [rdx + 0x1a0], 0              ; out_f16_va = 0
+    jmp     .df2_swar_c
+.df2_swar_f16:
+    mov     qword [rdx + 0x160], 0              ; skip unused ACT_X_OFF FP32 store
+    mov     qword [rdx + 0x168], 0
+    mov     qword [rdx + 0x170], 0
+    lea     r8, [rcx + ACT_XF16_OFF]
+    mov     [rdx + 0x1a0], r8                   ; direct clamped FP16 [8, 2048] for o_proj!
+.df2_swar_c:
+    lea     r8, [rcx + ACT_SK_OFF]
+    mov     [rdx + 0x178], r8                   ; sk_buf_va
+    lea     r8, [rcx + ACT_STATE_OFF]
+    mov     [rdx + 0x180], r8                   ; state_va
+    mov     dword [rdx + 0x188], 0              ; s_imm
+    mov     dword [rdx + 0x18c], 0              ; reserved (HMMA red ring_cap)
+    mov     qword [rdx + 0x190], 0              ; reserved (HMMA red split_k)
+    mov     qword [rdx + 0x198], 0              ; reserved (HMMA red ws_far_nfar_va)
+%else
+    ; 5b. Generalized GQA-4 HMMA Split-K FlashDecoding SWA Stage 2 Reduce (non-default split_k)
     EMIT_Q  k_df2_swa_attn_b8_hmma_red_sm70, 16, 8, 32, 48, 0x400
     mov     rcx, [r12 + G_ACT_VA]
     cmp     dword [rel df2_mode], 0
@@ -938,7 +982,7 @@ build_df2_graphs:
     jmp     .df2_swar_c
 .df2_swar_f32:
     lea     r8, [rcx + ACT_X_OFF]
-    mov     [rdx + 0x160], r8                   ; out_f32_va [8, 2048]
+    mov     [rdx + 0x160], r8                   ; out_f32_va = [8, 2048] FP32
     mov     qword [rdx + 0x168], 0
     mov     qword [rdx + 0x170], 0
 .df2_swar_c:
@@ -969,6 +1013,7 @@ build_df2_graphs:
     lea     rdx, [rcx + ACT_X_OFF]
     call    emit_df2_f32_to_f16
 .df2_swar_done:
+%endif
 %ifdef PROFILE_QMD
     test    r14d, r14d
     jnz     .df2_pm4
@@ -1025,10 +1070,13 @@ build_df2_graphs:
     mov     [rdx + 0x160], r8
     lea     r8, [rcx + DF2_NORM_D_OFF]
     mov     [rdx + 0x168], r8
+    mov     qword [rdx + 0x1d0], 0
     jmp     .df2_ar1_c
 .df2_ar1_f32:
     mov     qword [rdx + 0x160], 0
     mov     qword [rdx + 0x168], 0
+    lea     r8, [rcx + ACT_XF16_OFF]
+    mov     [rdx + 0x1d0], r8                   ; direct clamped FP16 for ffn_conv_proj!
 .df2_ar1_c:
     lea     r8, [rcx + DF2_NORM_F32_OFF]
     mov     [rdx + 0x170], r8
@@ -1059,14 +1107,7 @@ build_df2_graphs:
     mov     [rdx + 0x1c0], ecx
     mov     dword [rdx + 0x1c4], 5
     mov     dword [rdx + 0x1c8], 8
-    cmp     dword [rel df2_mode], 0
-    je      .df2_ar1_done
-    mov     edi, 8
-    mov     rcx, [r12 + G_ACT_VA]
-    lea     rsi, [rcx + ACT_XF16_OFF]
-    lea     rdx, [rcx + DF2_NORM_F32_OFF]
-    call    emit_df2_f32_to_f16
-.df2_ar1_done:
+    mov     dword [rdx + 0x1cc], 0
 %ifdef PROFILE_QMD
     test    r14d, r14d
     jnz     .df2_pm5
@@ -1100,51 +1141,58 @@ build_df2_graphs:
     push    qword 8
     push    qword 5120
     mov     rcx, [r12 + G_ACT_VA]
+%if DF2_CPROJ_SK > 1
+    lea     rdi, [rcx + ACT_SK_OFF]             ; [DF2_CPROJ_SK, 8, 1280] f32 partials (160 KiB <= 10 MiB)
+%else
     lea     rdi, [rcx + DF2_DYN_RAW_OFF]
+%endif
     mov     rsi, [r15 + DF2_G_FFN_CPROJ*8]
     mov     rdx, [rbx + DF2_G_FFN_CPROJ*8]
     add     rcx, ACT_XF16_OFF
     xor     r8d, r8d
     mov     r9d, 1280
-    call    emit_df2_rd32_gemm
+    mov     eax, DF2_CPROJ_SK
+    call    emit_df2_rd32_gemm_sk
     add     rsp, 24
 .df2_fcp_done:
 
-    ; 9. ffn_conv.prepare
+    ; 9. ffn_conv.prepare -> Q8_1 (GGUF) or fused split-K red + direct clamped FP16 (VFP6/FP8) + DF2_DYN_FIN
     EMIT_Q  k_df2_conv_prepare_q8_sm70, 8, 1, 640, 48, 0x400
     mov     rcx, [r12 + G_ACT_VA]
     cmp     dword [rel df2_mode], 0
-    jne     .df2_fcpr_f32
+    jne     .df2_fcpr_f16
     lea     r8, [rcx + DF2_XPREP_QS_OFF]
     mov     [rdx + 0x160], r8
     lea     r8, [rcx + DF2_XPREP_D_OFF]
     mov     [rdx + 0x168], r8
     mov     qword [rdx + 0x170], 0
+    lea     r8, [rcx + DF2_DYN_RAW_OFF]
+    mov     [rdx + 0x188], r8
+    mov     dword [rdx + 0x1a4], 1
+    mov     qword [rdx + 0x1a8], 0
     jmp     .df2_fcpr_c
-.df2_fcpr_f32:
+.df2_fcpr_f16:
     mov     qword [rdx + 0x160], 0
     mov     qword [rdx + 0x168], 0
-    lea     r8, [rcx + ACT_X_OFF]
-    mov     [rdx + 0x170], r8
+    mov     qword [rdx + 0x170], 0              ; skip unused ACT_X_OFF FP32 store
+%if DF2_CPROJ_SK > 1
+    lea     r8, [rcx + ACT_SK_OFF]
+%else
+    lea     r8, [rcx + DF2_DYN_RAW_OFF]
+%endif
+    mov     [rdx + 0x188], r8
+    mov     dword [rdx + 0x1a4], DF2_CPROJ_SK
+    lea     r8, [rcx + ACT_XF16_OFF]
+    mov     [rdx + 0x1a8], r8                   ; direct clamped FP16 output for ffn_gate/up!
 .df2_fcpr_c:
     lea     r8, [rcx + DF2_NORM_F32_OFF]
     mov     [rdx + 0x178], r8
     mov     r8, [r15 + DF2_G_FFN_CBASE*8]
     mov     [rdx + 0x180], r8
-    lea     r8, [rcx + DF2_DYN_RAW_OFF]
-    mov     [rdx + 0x188], r8
     lea     r8, [rcx + DF2_DYN_FIN_OFF]
     mov     [rdx + 0x190], r8
     mov     qword [rdx + 0x198], 0
     mov     dword [rdx + 0x1a0], 8
-    cmp     dword [rel df2_mode], 0
-    je      .df2_fcpr_done
-    mov     edi, 8
-    mov     rcx, [r12 + G_ACT_VA]
-    lea     rsi, [rcx + ACT_XF16_OFF]
-    lea     rdx, [rcx + ACT_X_OFF]
-    call    emit_df2_f32_to_f16
-.df2_fcpr_done:
 %ifdef PROFILE_QMD
     test    r14d, r14d
     jnz     .df2_pm6
@@ -1336,12 +1384,21 @@ build_df2_graphs:
     mov     [rdx + 0x160], r8
     lea     r8, [rcx + DF2_NORM_D_OFF]
     mov     [rdx + 0x168], r8
+    mov     qword [rdx + 0x1d0], 0
     jmp     .df2_ar2_c
 .df2_ar2_f32:
     mov     qword [rdx + 0x160], 0
     mov     qword [rdx + 0x168], 0
+    lea     r8, [rcx + ACT_XF16_OFF]
+    mov     [rdx + 0x1d0], r8                   ; direct clamped FP16 for next layer / Phase 2C!
 .df2_ar2_c:
     lea     r8, [rcx + DF2_NORM_F32_OFF]
+    cmp     r14d, 4
+    jb      .df2_ar2_f32_ok
+    xor     r8d, r8d                            ; l==4: nothing reads DF2_NORM_F32_OFF in Phase 2C
+    lea     r9, [rcx + ACT_XF16_OFF]
+    mov     [rdx + 0x1d0], r9                   ; l==4: emit [0..7, 5120] clamped FP16 for all df2_mode!
+.df2_ar2_f32_ok:
     mov     [rdx + 0x170], r8
     lea     r8, [rcx + DF2_RES_F32_OFF]
     mov     [rdx + 0x178], r8
@@ -1377,16 +1434,7 @@ build_df2_graphs:
     mov     [rdx + 0x1c0], ecx
     mov     dword [rdx + 0x1c4], 5
     mov     dword [rdx + 0x1c8], 8
-    cmp     dword [rel df2_mode], 0
-    je      .df2_ar2_done
-    cmp     r14d, 4
-    jae     .df2_ar2_done
-    mov     edi, 8
-    mov     rcx, [r12 + G_ACT_VA]
-    lea     rsi, [rcx + ACT_XF16_OFF]
-    lea     rdx, [rcx + DF2_NORM_F32_OFF]
-    call    emit_df2_f32_to_f16
-.df2_ar2_done:
+    mov     dword [rdx + 0x1cc], 0
 %ifdef PROFILE_QMD
     test    r14d, r14d
     jnz     .df2_pm8
@@ -1431,37 +1479,30 @@ build_df2_graphs:
     call    mark_prof
 %endif
 .skip_sel_h:
-
-    ; Pre-convert [7, 5120] FP32 -> ACT_XF16_OFF FP16 once (~3 us) with FMNMX +-65504 clamp!
-    EMIT_Q  k_pr7_tap_f32_to_f16_clamped_sm70, 7, 1, 256, 40, 0x400
-    mov     rcx, [r12 + G_ACT_VA]
-    lea     r8, [rcx + ACT_XF16_OFF]
-    mov     [rdx + 0x160], r8                   ; dst_f16_va
-    lea     r8, [rcx + DF2_NORM_F32_OFF + 20480] ; src_f32_va[1..7]
-    mov     [rdx + 0x168], r8
-    mov     dword [rdx + 0x170], 0
+    ; [0..7, 5120] clamped FP16 already emitted by layer-4 AR2 into ACT_XF16_OFF;
+    ; Phase 2C reads rows [1..7] directly at ACT_XF16_OFF + 10240 (256B-aligned)!
     jmp     .p2c_lmh
 
 .p2c_rd32:
-    ; Convert [7, 5120] FP32 -> ACT_XF16_OFF once (reused by BOTH sel_hidden AND lm_head!)
-    mov     edi, 7
-    mov     rcx, [r12 + G_ACT_VA]
-    lea     rsi, [rcx + ACT_XF16_OFF]
-    lea     rdx, [rcx + DF2_NORM_F32_OFF + 20480]
-    call    emit_df2_f32_to_f16
+    ; Rows [1..7, 5120] clamped FP16 already at ACT_XF16_OFF + 10240 (reused by sel_hidden & lm_head!)
     test    r13d, r13d
     jnz     .p2c_lmh
     push    qword 0
     push    qword 7
     push    qword 5120
     mov     rcx, [r12 + G_ACT_VA]
+%if DF2_SELH_SK > 1
+    lea     rdi, [rcx + ACT_SK_OFF]             ; [DF2_SELH_SK, 7, 256] f32 partials (70 KiB <= 10 MiB)
+%else
     lea     rdi, [rcx + DF2_H_PROJ_OFF]
+%endif
     mov     rsi, [rel df2_gpu_sel_hid]
     mov     rdx, [rel df2_gpu_sel_hid_sc]
-    add     rcx, ACT_XF16_OFF
+    add     rcx, (ACT_XF16_OFF + 10240)         ; x_f16_va[1..7]
     xor     r8d, r8d
     mov     r9d, 256
-    call    emit_df2_rd32_gemm
+    mov     eax, DF2_SELH_SK
+    call    emit_df2_rd32_gemm_sk
     add     rsp, 24
 %ifdef PROFILE_QMD
     mov     edi, 10
@@ -1495,7 +1536,7 @@ build_df2_graphs:
     mov     r8, [r8 + r9 + GSLOT_VA]
     mov     [rdx + 0x168], r8                   ; w_planar_va
     mov     rcx, [r12 + G_ACT_VA]
-    lea     r8, [rcx + ACT_XF16_OFF]            ; x_f16_va[1..7]
+    lea     r8, [rcx + ACT_XF16_OFF + 10240]    ; x_f16_va[1..7] (256B-aligned)
     mov     [rdx + 0x170], r8
     mov     qword [rdx + 0x178], 0              ; norm_w_va = 0
     mov     qword [rdx + 0x180], 0              ; state_va = 0 -> B_imm = 7
@@ -1557,7 +1598,7 @@ build_df2_graphs:
     mov     r8, [r8 + r9 + GSLOT_VA]
     mov     [rdx + 0x168], r8
     mov     rcx, [r12 + G_ACT_VA]
-    lea     r8, [rcx + ACT_XF16_OFF]
+    lea     r8, [rcx + ACT_XF16_OFF + 10240]    ; x_f16_va[1..7]
     mov     [rdx + 0x170], r8
     mov     qword [rdx + 0x178], 0              ; state_va = 0 -> B_imm = 7
     mov     dword [rdx + 0x180], VOCAB_HALF
@@ -1581,8 +1622,8 @@ build_df2_graphs:
     mov     r8, [r8 + r9 + GSLOT_VA]
     mov     [rdx + 0x168], r8                   ; W_i8g64
     mov     rcx, [r12 + G_ACT_VA]
-    lea     r8, [rcx + ACT_XF16_OFF]
-    mov     [rdx + 0x170], r8                   ; X_f16 [7, 5120]
+    lea     r8, [rcx + ACT_XF16_OFF + 10240]
+    mov     [rdx + 0x170], r8                   ; X_f16 [7, 5120] (rows 1..7)
     mov     r8, [r12 + G_CTRL_VA]
     add     r8, CTRL_DF2_SUPP_ROWS_OFF
     mov     [rdx + 0x178], r8                   ; supp_rows_va [512] u32
@@ -1762,7 +1803,16 @@ build_df2_graphs:
     lea     r8, [rcx + DF2_LOGITS_OFF + 0x1000] ; GPU 0 local cand_id[7, 16]
     mov     [rdx + 0x170], r8
     lea     r8, [rcx + DF2_H_PROJ_OFF]          ; GPU 0 local h_proj[7, 256]
+    xor     r9d, r9d
+%if DF2_SELH_SK > 1
+    cmp     dword [rel df2_mode], 0
+    je      .df2_sw_hp_ok
+    lea     r8, [rcx + ACT_SK_OFF]              ; [DF2_SELH_SK, 7, 256] f32 split-K partials
+    mov     r9d, DF2_SELH_SK
+.df2_sw_hp_ok:
+%endif
     mov     [rdx + 0x178], r8
+    mov     [rdx + 0x1a0], r9d                  ; h_proj_sk (0/1 = single-split)
     mov     r8, [rel df2_gpu_sel_pred]          ; GPU 0 LOCAL planar Q8_0!
     mov     [rdx + 0x180], r8
     mov     r8, [r12 + G_PEER_VA]               ; GPU 0 LOCAL peer buffer!
