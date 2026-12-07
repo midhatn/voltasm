@@ -28,6 +28,7 @@ extern g_vfp6_dir, g_tok_gguf_path, g_prompt_ids_str
 %define SCFG_FLAGS              24
 extern g_kv_q8, g_kv_fp16_force, g_max_seq, g_rope_fp64, g_kv_fp16_valid_end
 extern g_kv_fp16q, g_kv_fp4_nope, g_bench_pr7, q38_run_bench_pr7
+extern g_no_b1_qmd_trim
 extern g_kv_v_center_path, g_no_kv_v_center, g_kv_v_center_hash
 extern g_sampling_active, g_sampler_cfg, g_req_rng, g_presence_bitset
 extern g_cli_temp, g_cli_top_p, g_cli_top_k, g_cli_pres_pen, g_cli_seed, g_cli_has_seed
@@ -68,7 +69,7 @@ extern q38_dump_gdn_state
 %endif
 
 section .rodata
-m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--serve-slots 1..4] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--ev-tau|--no-ev-tau] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
+m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--serve-slots 1..4] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--no-b1-qmd-trim] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--ev-tau|--no-ev-tau] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
 m_fl_help:  db "--help", 0
 m_fl_h:     db "-h", 0
 m_def_p:    db "The capital of France is", 0
@@ -157,6 +158,7 @@ m_fl_kvvc:  db "--kv-v-center", 0
 m_fl_nokvvc: db "--no-kv-v-center", 0
 m_fl_evtau:  db "--ev-tau", 0
 m_fl_noevtau: db "--no-ev-tau", 0
+m_fl_nob1qt: db "--no-b1-qmd-trim", 0
 m_fl_bv100: db "--bench-v100", 0
 m_fl_bpr7:  db "--bench-pr7", 0
 align 4
@@ -295,6 +297,7 @@ _start:
     mov     dword [rel g_kv_fp16q], 0
     mov     dword [rel g_kv_fp4_nope], 0
     mov     dword [rel g_no_kv_v_center], 0
+    mov     dword [rel g_no_b1_qmd_trim], 0
     mov     qword [rel g_kv_v_center_path], 0
     mov     qword [rel g_kv_v_center_hash], 0
     mov     dword [rel g_bench_pr7], 0
@@ -1360,6 +1363,14 @@ _start:
     mov     dword [rel g_cli_has_seed], 1
     jmp     .arg_next
 .chk_pr7_kv16q:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_nob1qt]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_pr7_kv16q_go
+    mov     dword [rel g_no_b1_qmd_trim], 1
+    jmp     .arg_next
+.chk_pr7_kv16q_go:
     mov     rdi, r14
     lea     rsi, [rel m_fl_kv16q]
     call    str_eq

@@ -50,12 +50,14 @@ extern k_frspec_remap_top16_sm70
 extern k_kv_write_q8_0_64_sm70, k_flash_decode_q8_0_64_idp4a_sm70, k_flash_decode_q8_0_64_red_sm70
 extern k_fa_verify_hmma_q8_0_64_sm70
 extern k_fa_verify_hmma_fp4_nope_sm70
+extern k_qk_norm_rope_kv_write_q8_0_64_sm70, k_nvlink_ar_f32_res_rmsnorm_b8_sm70
 extern k_pr7_tap_f32_to_f16_clamped_sm70, k_pr7_fast_divmod_u32_sm70
 extern k_pr7_i8g64_v2_unpack_test_sm70, k_pr7_top20_merge_sm70
 extern k_pr7_flash_decode_fp16q_q8kv_sm70
 extern k_pr7_kv_pack_fp4_nope_sm70, k_pr7_flash_decode_q8rope_fp4nope_sm70
 extern g_gpu_wait_poll_fn
 global q38_run_bench_pr7, q38_sync_lmh_t20_mode, q38_run_target_top20_merge
+global g_no_b1_qmd_trim
 extern k_embed_i8g64_batch_q38, k_embed_f16_batch_q38, k_argmax_p1_b8_sm70
 extern k_dflash_supp_score_i8g64_sm70, k_warp_bitonic_top16_merge_sm70
 extern k_gemv_bn8_hmma_fp8e4m3_sm70, k_rope64_mod_fp64_sm70
@@ -545,6 +547,11 @@ g_last_b8_patched_B: resd 1             ; cached B for B=1..8 BAR1 grid patch sk
 g_building_b8:  resd 1                  ; 0=building prefill graph, 1=building B=1..8 decode graph
 g_lmh_t20_patched: resd 1
 g_t20_last_B:   resd 1
+g_no_b1_qmd_trim:    resd 1             ; 1 = --no-b1-qmd-trim (keep unfused QK-norm/KV-write, L63 AR2+norm, GPU remap)
+g_b8_perm_lut_ready: resd 1             ; 1 = g_b8_perm_host_lut populated from st_perm_host_ptr
+g_b8_host_remap_active: resd 1          ; 1 = B<=8/SPEC graphs skip k_frspec_remap_top16_sm70 (CPU remaps via LUT)
+alignb 64
+g_b8_perm_host_lut: resd VOCAB_SIZE     ; resident host mirror of GPU-layout st_gpu_perm_lut (993,280 B)
 alignb 8
 g_pf_lmh_qmd:   resq 2
 g_b8_lmh_qmd:   resq 2
@@ -3050,6 +3057,8 @@ q38_engine_init:
     mov     qword [rel g_t20_first_qmd], 0
     mov     qword [rel g_t20_remap_qmd], 0
     mov     qword [rel g_t20_last_qmd], 0
+    mov     dword [rel g_b8_perm_lut_ready], 0
+    mov     dword [rel g_b8_host_remap_active], 0
     mov     dword [rel g_lmh_t20_patched], 0
     mov     dword [rel g_t20_last_B], 0
 
@@ -3444,10 +3453,14 @@ q38_engine_init:
     lea     rdi, [rel q38_gpu_layers]
     mov     ecx, (2 * 64 * GLAYER_STRIDE) / 8
     rep     movsq
-    ; If FR-Spec perm_to_vocab LUT is present, build inverse table for dflash_supp_ids[512]!
+    ; If FR-Spec perm_to_vocab LUT is present, mirror GPU-layout table into host .bss
+    ; (eliminates 1 GPU k_frspec_remap_top16_sm70 QMD on B<=8 decode & spec verify)
+    ; and build inverse table for dflash_supp_ids[512]!
     mov     rdi, [rel st_perm_host_ptr]
     test    rdi, rdi
     jz      .up_weights_done
+    mov     esi, [rel st_frspec_pre_sharded]
+    call    q38_b8_init_perm_host_lut
     mov     eax, [rel g_frspec_m]
     cmp     eax, -1
     je      .up_weights_done                    ; explicitly disabled via --frspec off
@@ -5177,6 +5190,20 @@ q38_engine_init:
     mov     eax, [rax + QMD_REL0_PAYLOAD_OFF]
     lfence
 
+    ; Symmetric B<=8/SPEC host perm_lut remap gate (both ranks & LM-head qtype checked)
+    mov     dword [rel g_b8_host_remap_active], 0
+    cmp     dword [rel g_no_b1_qmd_trim], 0
+    jne     .b8_remap_cfg_done
+    cmp     dword [rel g_b8_perm_lut_ready], 0
+    je      .b8_remap_cfg_done
+    cmp     dword [rel q38_gpu_lmhead + GSLOT_QTYPE], QT_I8G64_RD32
+    jne     .b8_remap_cfg_done
+    cmp     qword [rel st_gpu_perm_lut + GSLOT_VA], 0
+    je      .b8_remap_cfg_done
+    cmp     qword [rel st_gpu_perm_lut + GSLOT_SIZE + GSLOT_VA], 0
+    je      .b8_remap_cfg_done
+    mov     dword [rel g_b8_host_remap_active], 1
+.b8_remap_cfg_done:
     mov     dword [rel g_building_b8], 1
 .b8_mode_lp:
     mov     eax, [r12 + G_NQMD]
@@ -5612,7 +5639,42 @@ q38_engine_init:
     jmp     .b8_attn_kv_done
 
 .b8_attn_kvq8:
-    ; DIAMOND Q8_0_64 KV + Volta IDP4A Split-K=40 FlashDecoding (up to 256K context!):
+    ; DIAMOND Q8_0_64 KV: default 1-QMD fused Q-RMSNorm+RoPE64 (ctaid.x=0..11) +
+    ; K-RMSNorm+RoPE64+Q8_0_64 KV write (ctaid.x=12..13) [-16 QMDs, 0 ULP drift].
+    ; --no-b1-qmd-trim restores legacy 2-QMD unfused path for single-binary A/B.
+    cmp     dword [rel g_no_b1_qmd_trim], 0
+    jne     .b8_attn_kvq8_unfused
+    EMIT_Q  k_qk_norm_rope_kv_write_q8_0_64_sm70, 14, 1, 128, 48, 0x400
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_BUFC_OFF]
+    mov     [rdx + 0x160], r8
+    lea     r8, [rcx + ACT_BUFY_OFF]
+    mov     [rdx + 0x168], r8
+    mov     esi, 0x170
+    call    fill_kv_q8_ptrs
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     r9, [rsp + 8]
+    mov     r8, [r9 + SL_ATT_KNORM*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x190], r8
+    mov     r8, [r12 + G_ROPE_VA]
+    mov     [rdx + 0x198], r8
+    add     r8, [rel g_rope_sin_off]
+    mov     [rdx + 0x1a0], r8
+    mov     r8, [rel g_cur_state_va]
+    mov     [rdx + 0x1a8], r8
+    mov     dword [rdx + 0x1b0], 0
+    mov     dword [rdx + 0x1b4], 0
+    lea     r8, [rcx + ACT_BUFA_OFF]
+    mov     [rdx + 0x1b8], r8
+    lea     r8, [rcx + ACT_BUFB_OFF]
+    mov     [rdx + 0x1c0], r8
+    mov     r8, [r9 + SL_ATT_QNORM*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1c8], r8
+    mov     rdi, rax
+    mov     esi, PT_GRID_Y_B
+    call    add_patch
+    jmp     .b8_pa3_q8_prof
+.b8_attn_kvq8_unfused:
     ; 1. Q-only RMSNorm + RoPE64 (grid_x = 12 -> NEVER touches G_KV_VA!)
     EMIT_Q  k_qk_norm_rope_kv_256_batch_q38, 12, 1, 32, 48, 0x400
     mov     rcx, [r12 + G_ACT_VA]
@@ -5664,6 +5726,7 @@ q38_engine_init:
     mov     rdi, rax
     mov     esi, PT_GRID_Y_B
     call    add_patch
+.b8_pa3_q8_prof:
 %ifdef PROFILE_QMD
     cmp     r14d, 3
     jne     .b8_pa3_q8
@@ -6148,6 +6211,41 @@ q38_engine_init:
     call    add_patch
     jmp     .b8_ar2_done
 .b8_ar2_last:
+    ; Layer-63 ffn_down keeps full FP32 partials (r9d=0). Default fuses AR2 + out_norm
+    ; via bit-exact k_nvlink_ar_f32_res_rmsnorm_b8_sm70 (-1 QMD, -59 idle spin CTAs at B=1).
+    cmp     dword [rel g_no_b1_qmd_trim], 0
+    jne     .b8_ar2_last_unfused
+    EMIT_Q  k_nvlink_ar_f32_res_rmsnorm_b8_sm70, 1, 1, 256, 64, 0x400
+    mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_XF16_OFF]
+    mov     [rdx + 0x160], r8
+    mov     [rdx + 0x168], rcx
+    mov     r8, [r12 + G_PEER_VA]
+    add     r8, PEER_PART1_OFF
+    mov     [rdx + 0x170], r8
+    mov     r9, [rsp + 0]
+    mov     r9, [r9 + G_PEER_VA]
+    add     r9, PEER_PART1_OFF
+    mov     [rdx + 0x178], r9
+    mov     r9, r13
+    shl     r9, 4
+    lea     r8, [rel q38_gpu_out_norm]
+    mov     r8, [r8 + r9 + GSLOT_VA]
+    mov     [rdx + 0x180], r8
+    mov     r8, [rel g_cur_state_va]
+    mov     [rdx + 0x188], r8
+    mov     r8, [r12 + G_PEER_VA]
+    mov     [rdx + 0x190], r8
+    mov     r9, [rsp + 0]
+    mov     r9, [r9 + G_PEER_VA]
+    mov     [rdx + 0x198], r9
+    mov     dword [rdx + 0x1a0], 128
+    mov     rdi, rax
+    mov     esi, PT_GRID_X_B
+    call    add_patch
+    jmp     .b8_ar2_done
+.b8_ar2_last_unfused:
     EMIT_Q  k_nvlink_allreduce_batch_add_v2, 64, 1, 256, 40, 0x400
     mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
     mov     rcx, [r12 + G_ACT_VA]
@@ -6192,6 +6290,8 @@ q38_engine_init:
     jl      .b8_l_lp
 
     ; ===================== B<=8 TAIL: 1-pass FP16 output_norm + Pipelined HFMA2 LM-head + Argmax =====================
+    cmp     dword [rel g_no_b1_qmd_trim], 0
+    je      .b8_skip_out_norm
     EMIT_Q  k_rmsnorm_batch_f16_q38, 1, 1, 256, 48, 0x400
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_XF16_OFF]
@@ -6207,6 +6307,7 @@ q38_engine_init:
     mov     rdi, rax
     mov     esi, PT_GRID_X_B
     call    add_patch
+.b8_skip_out_norm:
 
     cmp     dword [rel q38_gpu_lmhead + GSLOT_QTYPE], QT_I8G64_RD32
     je      .b8_lmh_diamond
@@ -6326,6 +6427,9 @@ q38_engine_init:
     mov     esi, PT_GRID_X_B
     call    add_patch
     pop     rax
+    ; Host remaps winning greedy ID(s) via resident g_b8_perm_host_lut (-1 QMD, -1 SYSMEMBAR)
+    cmp     dword [rel g_b8_host_remap_active], 0
+    jne     .b8_tail_rel0
     mov     rcx, r13
     shl     rcx, 4
     lea     r8, [rel st_gpu_perm_lut]
@@ -7303,6 +7407,7 @@ q38_forward_batch:
     jbe     .b8_use_g0
     mov     edx, [r9 + rax + 4]
 .b8_use_g0:
+    call    q38_b8_remap_tok_edx
     mov     eax, edx
 
 .fb_ret:
@@ -8124,8 +8229,76 @@ q38_sync_lmh_t20_mode:
     mov     dword [rbx + 11*4], QMD_DW11_SYSMEMBAR
     ret
 .slt_po_clr:
-    mov     dword [rbx + 11*4], 0
+    mov     dword [rbx + 11*4], QMD_DW11_FLAGS
 .slt_po_ret:
+    ret
+
+; ----------------------------------------------------------------------------
+; q38_b8_init_perm_host_lut(rdi = raw perm_to_vocab ptr, esi = pre_sharded)
+; Mirrors exact GPU-layout st_gpu_perm_lut (matches safetensors_vfp6.asm TP=2
+; even/odd 32-entry block split when pre_sharded == 0) into resident .bss.
+; Preserves rdi so caller can immediately invoke df2_supp_build_inv.
+; ----------------------------------------------------------------------------
+q38_b8_init_perm_host_lut:
+    push    rbx
+    push    rcx
+    push    rsi
+    push    rdi
+    push    r8
+    push    r10
+    mov     dword [rel g_b8_perm_lut_ready], 0
+    test    rdi, rdi
+    jz      .bipl_ret
+    mov     ebx, esi
+    mov     rsi, rdi
+    lea     rdi, [rel g_b8_perm_host_lut]
+    cld
+    test    ebx, ebx
+    jnz     .bipl_direct
+    lea     rbx, [rdi + VOCAB_HALF * 4]
+    mov     r8d, VOCAB_SIZE / 64
+    xor     r10d, r10d
+.bipl_eo_lp:
+    cmp     r10d, r8d
+    jae     .bipl_ok
+    mov     ecx, 128 / 8
+    rep     movsq
+    xchg    rdi, rbx
+    mov     ecx, 128 / 8
+    rep     movsq
+    xchg    rdi, rbx
+    inc     r10d
+    jmp     .bipl_eo_lp
+.bipl_direct:
+    mov     ecx, (VOCAB_SIZE * 4) / 8
+    rep     movsq
+.bipl_ok:
+    mov     dword [rel g_b8_perm_lut_ready], 1
+.bipl_ret:
+    pop     r10
+    pop     r8
+    pop     rdi
+    pop     rsi
+    pop     rcx
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; q38_b8_remap_tok_edx(edx = perm_tok_id) -> edx = canonical_tok_id
+; Matches k_frspec_remap_top16_sm70 OOB guard (pid >= VOCAB_SIZE -> identity).
+; Preserves all registers except rdx and flags.
+; ----------------------------------------------------------------------------
+q38_b8_remap_tok_edx:
+    cmp     dword [rel g_b8_host_remap_active], 0
+    je      .brte_ret
+    cmp     edx, VOCAB_SIZE
+    jae     .brte_ret
+    push    rax
+    mov     edx, edx
+    lea     rax, [rel g_b8_perm_host_lut]
+    mov     edx, [rax + rdx*4]
+    pop     rax
+.brte_ret:
     ret
 
 ; q38_run_target_top20_merge(edi = B in 1..8) -> eax = 0 OK / -1 err
