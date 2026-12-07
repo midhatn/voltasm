@@ -84,9 +84,13 @@ global jspec_scan_qmd_ring_refs
 
 %ifndef JSPEC_PURE_ONLY
 global g_bench_jspec, g_jspec_inited, g_jspec_max_slots, g_jspec_build_mode
-global q38_jspec_init, q38_jspec_shutdown
+global q38_jspec_preflight_init, q38_jspec_init, q38_jspec_shutdown
 global q38_jspec_bind_df2_slot, q38_jspec_begin_slot, q38_jspec_flush_slot
 global q38_jspec_step, q38_run_bench_joint_spec
+global q38_jspec_get_slot_pos, q38_jspec_drain_all_taps, q38_jspec_deactivate_slot
+global q38_jspec_zero_slot_ring, q38_jspec_copy_ring_from_slot0
+global q38_jspec_finish_stage0_slot, q38_jspec_init_ragged_slot
+global q38_jspec_prefill_ragged_chunk
 extern gg_encode_prompt, gpu_free
 %endif
 
@@ -2309,6 +2313,398 @@ q38_run_bench_joint_spec:
     mov     eax, -1
 .rbj_ret:
     add     rsp, 120
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; Concurrent --serve-slots (U = 2..4) Engine-Side Slot Lifecycle Helpers
+; ----------------------------------------------------------------------------
+
+; q38_jspec_get_slot_pos(edi = slot_id) -> eax = g_pbt_slot_pos[slot_id] (or 0 if OOB)
+q38_jspec_get_slot_pos:
+    cmp     edi, JSPEC_MAX_SLOTS
+    jae     .jgsp_zero
+    mov     eax, edi
+    lea     rcx, [rel g_pbt_slot_pos]
+    mov     eax, [rcx + rax*4]
+    ret
+.jgsp_zero:
+    xor     eax, eax
+    ret
+
+; q38_jspec_drain_all_taps() -> eax = 0 OK / -1 err
+;   Ingests any pending accepted taps (JSPEC_META_N_CTX > 0) for active slots into
+;   each slot's private 5L DFlash2 KV ring BEFORE overwriting shared DF2_TAP_OFF.
+;   Zero GPU work when all active slots already have n_ctx == 0.
+q38_jspec_drain_all_taps:
+    push    rbx
+    push    r12
+    push    r13                             ; 3*8 + 8 = 32 (16B aligned)
+    cmp     dword [rel g_jspec_inited], 0
+    je      .jdat_ok
+    xor     r13d, r13d                      ; did_bind = 0
+    xor     ebx, ebx
+.jdat_lp:
+    cmp     ebx, [rel g_jspec_max_slots]
+    jae     .jdat_done
+    mov     eax, ebx
+    shl     eax, 5
+    lea     r12, [rel g_jspec_meta]
+    add     r12, rax
+    cmp     dword [r12 + JSPEC_META_ACTIVE], 0
+    je      .jdat_nx
+    mov     esi, [r12 + JSPEC_META_N_CTX]
+    test    esi, esi
+    jz      .jdat_nx
+    mov     edi, ebx
+    xor     esi, esi
+    call    q38_jspec_bind_df2_slot
+    mov     r13d, 1
+    mov     edi, [r12 + JSPEC_META_ROW_OFF]
+    mov     esi, [r12 + JSPEC_META_N_CTX]
+    mov     edx, [r12 + JSPEC_META_CTX_POS0]
+    call    q38_df2_ingest_tap_slice
+    test    rax, rax
+    js      .jdat_err
+    mov     dword [r12 + JSPEC_META_N_CTX], 0
+.jdat_nx:
+    inc     ebx
+    jmp     .jdat_lp
+.jdat_done:
+    test    r13d, r13d
+    jz      .jdat_ok
+    xor     edi, edi
+    xor     esi, esi
+    call    q38_jspec_bind_df2_slot
+.jdat_ok:
+    xor     eax, eax
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.jdat_err:
+    xor     edi, edi
+    xor     esi, esi
+    call    q38_jspec_bind_df2_slot
+    mov     eax, -1
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; q38_jspec_deactivate_slot(edi = slot_id) -> eax = 0 OK / -1 err
+;   Flushes pending Mechanism-D tail + tap slice (unless GPU poisoned) and clears meta.
+q38_jspec_deactivate_slot:
+    push    rbx
+    push    r12
+    push    r13                             ; 3*8 + 8 = 32 (16B aligned)
+    cmp     edi, JSPEC_MAX_SLOTS
+    jae     .jdas_bad
+    mov     ebx, edi
+    xor     r13d, r13d
+    mov     eax, ebx
+    shl     eax, 5
+    lea     r12, [rel g_jspec_meta]
+    add     r12, rax
+    cmp     dword [rel g_jspec_inited], 0
+    je      .jdas_clr
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .jdas_clr
+    cmp     dword [r12 + JSPEC_META_ACTIVE], 0
+    je      .jdas_clr
+    mov     edi, ebx
+    call    q38_jspec_flush_slot
+    mov     r13d, eax
+.jdas_clr:
+    xor     eax, eax
+    mov     [r12 + 0], rax
+    mov     [r12 + 8], rax
+    mov     [r12 + 16], rax
+    mov     [r12 + 24], rax
+    mov     eax, r13d
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.jdas_bad:
+    mov     eax, -1
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; q38_jspec_zero_slot_ring(edi = slot_id)
+;   Zeroes slot_id's private 20 MiB 5L DFlash2 KV ring on BOTH ranks.
+q38_jspec_zero_slot_ring:
+    push    rbx
+    push    r12
+    push    r13                             ; 3*8 + 8 = 32 (16B aligned)
+    cmp     dword [rel g_jspec_inited], 0
+    je      .jzsr_ret
+    cmp     edi, [rel g_jspec_max_slots]
+    jae     .jzsr_ret
+    mov     ebx, edi
+    cld
+    mov     rdi, [rel g_zero_stage]
+    xor     eax, eax
+    mov     rcx, (16 << 20) / 8
+    rep     stosq
+    sfence
+    xor     r12d, r12d
+.jzsr_rk:
+    mov     edi, r12d
+    call    gpu_set_active
+    mov     edi, r12d
+    mov     esi, ebx
+    call    jspec_slot_ring_va
+    mov     r13, rax
+    mov     rdi, r13
+    mov     rsi, [rel g_zero_stage]
+    mov     rdx, (16 << 20)
+    call    gpu_dma_copy
+    lea     rdi, [r13 + (16 << 20)]
+    mov     rsi, [rel g_zero_stage]
+    mov     rdx, (4 << 20)
+    call    gpu_dma_copy
+    inc     r12d
+    cmp     r12d, 2
+    jl      .jzsr_rk
+.jzsr_ret:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; q38_jspec_copy_ring_from_slot0(edi = dst_slot)
+;   Copies Slot 0's restored 20 MiB 5L DFlash2 KV ring D2D into dst_slot (s >= 1) on BOTH ranks.
+q38_jspec_copy_ring_from_slot0:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, 8                          ; 4*8 + 8 + 8 = 48 (16B aligned)
+    cmp     dword [rel g_jspec_inited], 0
+    je      .jcr0_ret
+    test    edi, edi
+    jz      .jcr0_ret
+    cmp     edi, [rel g_jspec_max_slots]
+    jae     .jcr0_ret
+    mov     ebx, edi
+    xor     r12d, r12d
+.jcr0_rk:
+    mov     edi, r12d
+    call    gpu_set_active
+    mov     edi, r12d
+    xor     esi, esi
+    call    jspec_slot_ring_va
+    mov     r13, rax                        ; src (slot 0)
+    mov     edi, r12d
+    mov     esi, ebx
+    call    jspec_slot_ring_va
+    mov     r14, rax                        ; dst (slot ebx)
+    mov     rdi, r14
+    mov     rsi, r13
+    mov     rdx, (16 << 20)
+    call    gpu_dma_copy
+    lea     rdi, [r14 + (16 << 20)]
+    lea     rsi, [r13 + (16 << 20)]
+    mov     rdx, (4 << 20)
+    call    gpu_dma_copy
+    inc     r12d
+    cmp     r12d, 2
+    jl      .jcr0_rk
+.jcr0_ret:
+    add     rsp, 8
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; q38_jspec_finish_stage0_slot(edi = slot_id, esi = pos, edx = anchor_tok) -> eax = 0 / -1
+;   Publishes a Slot-0-staged prefill (cold or warm-URC) into slot_id and begins joint-spec decode.
+q38_jspec_finish_stage0_slot:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, 8                          ; 4*8 + 8 + 8 = 48 (16B aligned)
+    cmp     dword [rel g_jspec_inited], 0
+    je      .jfs0_err
+    cmp     edi, [rel g_jspec_max_slots]
+    jae     .jfs0_err
+    mov     r12d, edi
+    mov     r13d, esi
+    mov     r14d, edx
+    mov     [rel g_pbt_slot_pos], r13d
+    mov     eax, [rel g_conv_parity]
+    mov     [rel g_pbt_slot_cpar], eax
+    mov     dword [rel g_pbt_slot_cseq], 0
+    test    r12d, r12d
+    jnz     .jfs0_clone
+    ; Zero Slot 0's 64 KiB private sync bank on both ranks (required after warm-URC restore!)
+    cld
+    mov     rdi, [rel g_zero_stage]
+    xor     eax, eax
+    mov     rcx, 8192
+    rep     stosq
+    sfence
+    xor     ebx, ebx
+.jfs0_z0:
+    mov     edi, ebx
+    call    gpu_set_active
+    mov     edi, ebx
+    xor     esi, esi
+    call    pbt_slot_st_va
+    lea     rdi, [rax + ST_SLOT_SYNC_OFF]
+    mov     rsi, [rel g_zero_stage]
+    mov     edx, 65536
+    call    gpu_dma_copy
+    inc     ebx
+    cmp     ebx, 2
+    jl      .jfs0_z0
+    jmp     .jfs0_beg
+.jfs0_clone:
+    mov     edi, r12d
+    call    jspec_clone_slot_safe
+    test    eax, eax
+    js      .jfs0_err
+.jfs0_beg:
+    mov     edi, r12d
+    mov     esi, r13d
+    mov     edx, r14d
+    call    q38_jspec_begin_slot
+    xor     eax, eax
+    jmp     .jfs0_ret
+.jfs0_err:
+    mov     eax, -1
+.jfs0_ret:
+    add     rsp, 8
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; q38_jspec_init_ragged_slot(edi = slot_id) -> eax = 0 / -1
+;   Prepares slot_id for in-place ragged prefill without touching Slot 0 GDN/KV/ring.
+q38_jspec_init_ragged_slot:
+    push    rbx                             ; 1*8 + 8 = 16 (16B aligned)
+    cmp     dword [rel g_jspec_inited], 0
+    je      .jirs_err
+    cmp     edi, [rel g_jspec_max_slots]
+    jae     .jirs_err
+    mov     ebx, edi
+    call    q38_batch_reset_slot
+    mov     edi, ebx
+    call    q38_jspec_zero_slot_ring
+    mov     eax, ebx
+    shl     eax, 5
+    lea     rcx, [rel g_jspec_meta]
+    add     rcx, rax
+    xor     eax, eax
+    mov     [rcx + 0], rax
+    mov     [rcx + 8], rax
+    mov     [rcx + 16], rax
+    mov     [rcx + 24], rax
+    mov     dword [rcx + JSPEC_META_ACTIVE], 1
+    pop     rbx
+    ret
+.jirs_err:
+    mov     eax, -1
+    pop     rbx
+    ret
+
+; q38_jspec_prefill_ragged_chunk(edi = slot_id, rsi = toks_ptr, edx = chunk_len_1_to_8,
+;                                ecx = ingest_ring) -> eax = last_next_tok / -1
+;   Advances slot_id in-place by chunk_len (1..8) tokens without disturbing Slot 0.
+;   Caller must have drained other active slots' pending taps via q38_jspec_drain_all_taps().
+q38_jspec_prefill_ragged_chunk:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 56                         ; 6*8 + 8 + 56 = 112 (16B aligned)
+    cmp     dword [rel g_jspec_inited], 0
+    je      .jprc_err
+    cmp     edi, [rel g_jspec_max_slots]
+    jae     .jprc_err
+    test    rsi, rsi
+    jz      .jprc_err
+    test    edx, edx
+    jle     .jprc_err
+    cmp     edx, JSPEC_MAX_DRAFT_R
+    ja      .jprc_err
+
+    mov     r12d, edi                       ; slot_id
+    mov     r13, rsi                        ; toks_ptr
+    mov     r14d, edx                       ; chunk_len (1..8)
+    mov     r15d, ecx                       ; ingest_ring
+    mov     [rsp + 0], r12d
+    mov     [rsp + 4], r14d
+    lea     rax, [rel g_pbt_slot_pos]
+    mov     ebp, [rax + r12*4]              ; old_pos
+    mov     [rsp + 8], ebp
+
+    mov     dword [rel g_jspec_build_mode], 1
+    lea     rdi, [rsp + 0]
+    mov     rsi, r13
+    lea     rdx, [rsp + 4]
+    mov     ecx, 1
+    lea     r8,  [rsp + 16]
+    call    q38_batch_forward_ragged
+    mov     dword [rel g_jspec_build_mode], 0
+    test    eax, eax
+    js      .jprc_err
+
+    lea     eax, [r14d - 1]
+    mov     ebx, [rsp + 16 + rax*4]         ; last_next_tok
+    mov     [rsp + 12], ebx
+
+    mov     eax, r12d
+    shl     eax, 5
+    lea     rdi, [rel g_jspec_meta]
+    add     rdi, rax
+    lea     rsi, [rel g_pbt_slot_pos]
+    lea     rsi, [rsi + r12*4]
+    mov     edx, r14d
+    mov     ecx, ebx
+    xor     r8d, r8d
+    call    jspec_commit_slot_meta
+
+    test    r15d, r15d
+    jz      .jprc_clr
+    mov     edi, r12d
+    xor     esi, esi
+    call    q38_jspec_bind_df2_slot
+    xor     edi, edi
+    mov     esi, r14d
+    mov     edx, [rsp + 8]
+    call    q38_df2_ingest_tap_slice
+    mov     rbx, rax
+    xor     edi, edi
+    xor     esi, esi
+    call    q38_jspec_bind_df2_slot
+    test    rbx, rbx
+    js      .jprc_err
+.jprc_clr:
+    mov     eax, r12d
+    shl     eax, 5
+    lea     rcx, [rel g_jspec_meta]
+    mov     dword [rcx + rax + JSPEC_META_N_CTX], 0
+    mov     eax, [rsp + 12]
+    jmp     .jprc_ret
+.jprc_err:
+    mov     eax, -1
+.jprc_ret:
+    add     rsp, 56
     pop     r15
     pop     r14
     pop     r13
