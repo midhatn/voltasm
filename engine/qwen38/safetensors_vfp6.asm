@@ -9,7 +9,9 @@
 ;     the fly into exact 6,400 B QT_VFP6_RD32 tiles, OR pre-packed *.vfp6!
 ;   - INT8 (g=64, FP16):     pair (*.q8 + *.scales) assembled on the fly into
 ;     exact 8,448 B QT_I8G64_RD32 tiles, OR pre-packed *.i8g64!
-;   - Batched 4 MiB H2D staging (<= 655 VFP6 or 496 I8G64 tiles / DMA call!)
+;   - Async multi-slot ping-pong H2D staging (up to 4 x 16 MiB, fallback 4 MiB)
+;     with sequential OS readahead, shard-ordered dual-GPU dispatch, SH_FULL
+;     single-pack broadcast, and parallel AVX2/SSE2 RD32 tile repacking!
 ;   - Exact Qwen3.8-27B TP=2 GDN V-head sharding matching gguf_qwen38.asm:
 ;       SH_ROW_VPERM (groups {0,2,4}/{1,3,5}), SH_COL_VPERM, SH_QKV_VPERM
 ;       ({0,2,4,6,8}/{1,3,5,7,9}), and SH_CONV_QKV_VPERM_T ([10240,4]->[4,5120])!
@@ -24,18 +26,50 @@ bits 64
 default rel
 
 ; --- Linux x86-64 raw syscall constants (self-contained, zero libc) ---
-%define ST_SYS_close        3
-%define ST_SYS_fstat        5
-%define ST_SYS_mmap         9
-%define ST_SYS_munmap       11
-%define ST_SYS_fadvise64    221
-%define ST_SYS_openat       257
-%define ST_POSIX_FADV_DONTNEED 4
-%define ST_AT_FDCWD         -100
-%define ST_O_RDONLY         0
-%define ST_PROT_READ        1
-%define ST_MAP_PRIVATE      2
-%define ST_STAT_ST_SIZE     48
+%define ST_SYS_close            3
+%define ST_SYS_fstat            5
+%define ST_SYS_mmap             9
+%define ST_SYS_munmap           11
+%define ST_SYS_madvise          28
+%define ST_SYS_clone            56
+%define ST_SYS_exit             60
+%define ST_SYS_futex            202
+%define ST_SYS_sched_getaffinity 204
+%define ST_SYS_fadvise64        221
+%define ST_SYS_openat           257
+%define ST_AT_FDCWD             -100
+%define ST_O_RDONLY             0
+%define ST_PROT_READ            1
+%define ST_PROT_RW              3
+%define ST_MAP_PRIVATE          2
+%define ST_MAP_PRIV_ANON        0x22
+%define ST_STAT_ST_SIZE         48
+%define ST_POSIX_FADV_SEQUENTIAL 2
+%define ST_POSIX_FADV_WILLNEED  3
+%define ST_POSIX_FADV_DONTNEED  4
+%define ST_MADV_SEQUENTIAL      2
+%define ST_FUTEX_WAIT           0
+%define ST_FUTEX_WAIT_PRIVATE   128
+%define ST_FUTEX_WAKE_PRIVATE   129
+%define ST_FUTEX_WAKE_ALL       0x7FFFFFFF
+; CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
+;   | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID
+%define ST_CLONE_FLAGS          (0x00000100 | 0x00000200 | 0x00000400 | 0x00000800 | 0x00010000 | 0x00200000 | 0x01000000)
+
+; --- Async NVC3B5 Copy Engine constants (exact mirror of nvrm.asm / nvrm_consts.inc) ---
+%define ST_GPU_INIT_PB_VA           152
+%define ST_GPU_SEM_SEQ              160
+%define ST_PB_RING_OFF              0x1000      ; 4 x 256B PB slots (+0x1000..+0x13ff)
+%define ST_PB_SLOT_STRIDE           0x100
+%define ST_PB_SEM_OFF               0x8000      ; monotonic 64-bit completion sem
+%define ST_NVM_HDR(subc, mthd, cnt) ((2 << 28) | ((cnt) << 16) | ((subc) << 13) | ((mthd) >> 2))
+%define ST_NVC3B5_OFFSET_IN_UPPER   0x0400
+%define ST_NVC3B5_LINE_LENGTH_IN    0x0418
+%define ST_NVC3B5_LAUNCH_DMA        0x0300
+%define ST_NVC3B5_DMA_COPY_PITCH_NP 0x00000182
+%define ST_NVC36F_NON_STALL_INTR    0x0020
+%define ST_NVC36F_SEM_ADDR_LO       0x005c
+%define ST_NVC36F_SEM_EXEC_REL64    0x01100001
 
 ; --- GPU alloc flags (matching nvrm.asm / gguf_qwen38.asm) ---
 %define ST_GPU_ALLOC_SYSMEM 1
@@ -111,7 +145,22 @@ default rel
 %define ST_SHARD_NAME_MAX   256
 %define ST_MAX_TENSORS      4096
 %define ST_MAX_HEADER_BYTES 0x10000000  ; 256 MiB header sanity cap
-%define ST_STAGE_BYTES      (4 << 20)   ; 4 MiB batched H2D staging buffer
+%define ST_STAGE_BYTES      (4 << 20)   ; minimum 4 MiB H2D staging slot (fallback)
+%define ST_STAGE_SLOT_MAX   (16 << 20)  ; preferred 16 MiB per ping-pong slot
+%define ST_MAX_STAGE_SLOTS  4           ; up to 4 x 16 MiB (2 slots/GPU for TP=2)
+%define ST_RA_MAX_BYTES     (16 << 20)  ; bounded async WILLNEED lookahead cap
+%define ST_RA_MIN_SHARD     (1 << 20)   ; only issue per-tensor WILLNEED on >=1 MiB shards
+%define ST_MAX_WORKERS      8           ; max total loader threads (main + 7 clone workers)
+%define ST_WORKER_STACK_SZ  (64 << 10)  ; 64 KiB private stack per worker (munmapped on exit)
+%define ST_POOL_MIN_BYTES   (1 << 20)   ; spawn worker pool only when upload >= 1 MiB
+%define ST_PAR_COPY_MIN     (512 << 10) ; parallel memcpy threshold (512 KiB)
+%define ST_PAR_TILE_MIN     32          ; parallel tile-pack threshold (32 tiles)
+%define ST_MAX_ORDER_SLOTS  (65 * 16)
+%define ST_ORDER_STRIDE     32
+%define ST_JOB_NONE         0
+%define ST_JOB_MEMCPY       1
+%define ST_JOB_P2D          2
+%define ST_JOB_PRETILED     3
 %define ST_SLAB_MAX_BYTES   0xE0000000  ; 3.5 GiB max per HBM2 slab
 %define ST_MAX_SLABS        8
 
@@ -138,6 +187,7 @@ default rel
 %define TREC_ROLE           240
 %define TREC_QTYPE          244
 %define TREC_FLAGS          248
+%define TREC_SHARD_IDX      252
 %define TREC_SIZE           256
 
 %define TFLAG_PLUS1         1
@@ -156,6 +206,12 @@ extern gpu_set_active
 extern gpu_alloc
 extern gpu_dma_copy
 extern g_embed_host
+; Optional async NVC3B5 hooks (weak: resolve to 0 in minimal standalone harnesses!)
+extern gpu_submit_copy:weak
+extern gpu_wait_u64:weak
+extern g_gpu:weak
+extern g_gpu1:weak
+extern g_gpu_poisoned:weak
 
 ; Public API
 global st_vfp6_load_dir
@@ -326,8 +382,26 @@ g_vfp6_i8g64_v2:    resd 1
 st_embd_host_va:    resq 1
 st_frspec_pre_sharded: resd 1
 
-; Per-GPU slab allocator state
-st_stage_va:        resq 1
+; Per-GPU slab allocator & async ping-pong staging ring state
+alignb 64
+st_stage_va:        resq 1              ; currently acquired (quiescent) staging slot VA
+st_stage_base_va:   resq 1              ; base VA returned by gpu_alloc
+st_stage_alloc_sz:  resq 1              ; total allocated staging bytes
+st_stage_slot_sz:   resq 1              ; bytes per staging slot (16/8/4 MiB)
+st_stage_slots:     resq ST_MAX_STAGE_SLOTS
+st_stage_pend_r0:   resq ST_MAX_STAGE_SLOTS
+st_stage_pend_r1:   resq ST_MAX_STAGE_SLOTS
+st_stage_nslots:    resd 1              ; 4, 2, or 1
+st_stage_mask:      resd 1              ; st_stage_nslots - 1
+st_stage_cur:       resd 1              ; active slot index (0..nslots-1)
+st_async_enabled:   resd 1              ; 1 if async NVC3B5 submit/wait active
+st_bcast_active:    resd 1              ; 1 during SH_FULL single-pack dual-rank upload
+st_dma_err:         resd 1              ; sticky 1 on timeout / poison / DMA error
+st_has_avx2:        resd 1              ; runtime CPUID AVX2+OSXSAVE flag
+st_cur_parse_shard: resd 1              ; shard index populated by _st_parse_shard
+st_bcast_delta:     resq 1              ; gslot[1].va - gslot[0].va during SH_FULL broadcast
+st_total_up_bytes:  resq 1              ; total bytes scheduled for upload (pool threshold)
+st_shard_ra_end:    resq ST_MAX_SHARDS  ; monotonic per-shard WILLNEED high-water mark
 st_slab_va:         resq (2 * ST_MAX_SLABS)
 st_slab_sz:         resq ST_MAX_SLABS
 st_slab_cnt:        resq 1
@@ -336,6 +410,48 @@ st_slab_off:        resq 2
 st_slab_total:      resq 2
 st_sim_cur:         resq 1
 st_sim_off:         resq 1
+
+; Shard- & file-offset-ordered upload schedule (32B/entry: shard_idx, lay, slot, file_off, pref_bytes)
+alignb 64
+st_order_cnt:       resd 1
+st_order_pad:       resd 1
+st_order_tab:       resb (ST_MAX_ORDER_SLOTS * ST_ORDER_STRIDE)
+
+; Zero-libc SYS_clone + SYS_futex transient loader worker pool (joined before return)
+alignb 64
+st_pool_nthreads:   resd 1              ; 1..ST_MAX_WORKERS (includes main thread 0)
+st_pool_gen:        resd 1              ; monotonic dispatch generation (futex word)
+st_pool_shutdown:   resd 1              ; 1 when tearing down pool
+st_pool_pending:    resd 1              ; in-flight worker count for active batch
+st_pool_ctid:       resd ST_MAX_WORKERS ; kernel CLONE_CHILD_CLEARTID futex words
+st_pool_stacks:     resq ST_MAX_WORKERS ; anon mmap bases for workers 1..N-1
+
+; Shared read-only parallel batch job descriptor (immutable during worker execution)
+alignb 64
+st_job_kind:        resd 1              ; ST_JOB_*
+st_job_tile_bytes:  resd 1
+st_job_count:       resq 1              ; byte count (MEMCPY) or tile count (P2D/PRETILED)
+st_job_base_tile:   resq 1
+st_job_dst_base:    resq 1
+st_job_src_a:       resq 1
+st_job_src_b:       resq 1
+st_job_src_c:       resq 1
+st_job_stride_a:    resq 1
+st_job_stride_b:    resq 1
+st_job_stride_c:    resq 1
+st_job_m_tiles_loc: resd 1
+st_job_n_sb_loc:    resd 1
+st_job_row_base:    resd 1
+st_job_is_i8:       resd 1
+st_job_is_i8_sgn:   resd 1
+st_job_shard_mode:  resd 1
+st_job_rank:        resd 1
+st_job_is_hf_vperm: resd 1
+st_job_m_div3:      resd 1
+st_job_m_div5:      resd 1
+st_job_sb_div3:     resd 1
+st_job_pt_kind:     resd 1              ; 1=vfp6 triplet, 2=i8 pair, 3=prepacked
+st_job_plan:        resd 10             ; TilePlan (40 bytes) for ST_JOB_PRETILED
 
 section .text
 
@@ -402,6 +518,23 @@ _st_mmap_file_ro:
     pop     r13
     pop     r12
     pop     rbx
+    ret
+
+; void _st_advise_shard_seq(int32 fd [edi], void *base [rsi], uint64 size [rdx])
+; Best-effort Linux sequential readahead hint on shard open (ignores errno).
+_st_advise_shard_seq:
+    mov     r8, rsi
+    mov     r9, rdx
+    xor     esi, esi                    ; offset = 0
+    xor     edx, edx                    ; len = 0 (entire file)
+    mov     r10d, ST_POSIX_FADV_SEQUENTIAL
+    mov     eax, ST_SYS_fadvise64
+    syscall
+    mov     rdi, r8
+    mov     rsi, r9
+    mov     edx, ST_MADV_SEQUENTIAL
+    mov     eax, ST_SYS_madvise
+    syscall
     ret
 
 ; int _st_streq(const char *a [rdi], const char *b [rsi]) -> eax=1 if equal else 0
@@ -1528,6 +1661,8 @@ _st_parse_shard:
     sub     rcx, rax                    ; nbytes
     mov     [r13 + TREC_DATA], rdx
     mov     [r13 + TREC_NBYTES], rcx
+    mov     eax, [rel st_cur_parse_shard]
+    mov     [r13 + TREC_SHARD_IDX], eax
 
     mov     rdi, r13
     call    _st_classify_record
@@ -1676,8 +1811,13 @@ st_vfp6_load_dir:
     mov     edx, [rsp + 0]
     mov     [rel st_shard_fd + 0], edx
     mov     dword [rel st_shard_cnt], 1
-    mov     rdi, rax
-    mov     rsi, rcx
+    mov     edi, edx
+    mov     rsi, rax
+    mov     rdx, rcx
+    call    _st_advise_shard_seq
+    mov     dword [rel st_cur_parse_shard], 0
+    mov     rdi, [rel st_shard_base + 0]
+    mov     rsi, [rel st_shard_size + 0]
     call    _st_parse_shard
     test    rax, rax
     js      .ld_fail_close
@@ -1727,8 +1867,16 @@ st_vfp6_load_dir:
     lea     r8, [rel st_shard_fd]
     mov     [r8 + r13*4], edx
 
-    mov     rdi, rax
-    mov     rsi, rcx
+    mov     edi, edx
+    mov     rsi, rax
+    mov     rdx, rcx
+    call    _st_advise_shard_seq
+
+    mov     [rel st_cur_parse_shard], r13d
+    lea     r8, [rel st_shard_base]
+    mov     rdi, [r8 + r13*8]
+    lea     r8, [rel st_shard_size]
+    mov     rsi, [r8 + r13*8]
     call    _st_parse_shard
     test    rax, rax
     js      .ld_fail_close
@@ -2402,41 +2550,1079 @@ _st_slab_ensure_room:
 .ser_ok:
     ret
 
-; Internal: stream raw host buffer [rsi..rsi+rdx) to GPU dst_va [rdi] via 4 MiB st_stage_va
-_st_dma_stream:
+; ============================================================================
+; 4b. Runtime AVX2 Detection, Fast Copy, Async NVC3B5 Ping-Pong Staging Ring,
+;     Bounded Lookahead Readahead, and Zero-Libc SYS_clone + futex Worker Pool
+; ============================================================================
+
+; Internal: detect OS-enabled AVX2 via CPUID/XGETBV -> st_has_avx2 (0 or 1)
+_st_detect_avx2:
+    push    rbx
+    mov     dword [rel st_has_avx2], 0
+    xor     eax, eax
+    cpuid
+    cmp     eax, 7
+    jb      .da_done
+    mov     eax, 1
+    cpuid
+    and     ecx, 0x18000000             ; OSXSAVE (bit 27) | AVX (bit 28)
+    cmp     ecx, 0x18000000
+    jne     .da_done
+    xor     ecx, ecx
+    xgetbv
+    and     eax, 6                      ; XMM (bit 1) | YMM (bit 2)
+    cmp     eax, 6
+    jne     .da_done
+    mov     eax, 7
+    xor     ecx, ecx
+    cpuid
+    test    ebx, (1 << 5)               ; AVX2 (bit 5)
+    jz      .da_done
+    mov     dword [rel st_has_avx2], 1
+.da_done:
+    pop     rbx
+    ret
+
+; Internal: fast bit-exact memcpy(dst [rdi], src [rsi], len [rdx])
+; Preserves all callee-saved GPRs plus r8..r11. Uses AVX2 if detected, else SSE2.
+_st_fast_copy:
+    test    rdx, rdx
+    jz      .fc_ret
+    cld
+    cmp     dword [rel st_has_avx2], 0
+    je      .fc_sse2
+    cmp     rdx, 128
+    jb      .fc_sse2
+.fc_avx128:
+    vmovdqu ymm0, [rsi + 0]
+    vmovdqu ymm1, [rsi + 32]
+    vmovdqu ymm2, [rsi + 64]
+    vmovdqu ymm3, [rsi + 96]
+    vmovdqu [rdi + 0], ymm0
+    vmovdqu [rdi + 32], ymm1
+    vmovdqu [rdi + 64], ymm2
+    vmovdqu [rdi + 96], ymm3
+    add     rsi, 128
+    add     rdi, 128
+    sub     rdx, 128
+    cmp     rdx, 128
+    jae     .fc_avx128
+.fc_avx32_chk:
+    cmp     rdx, 32
+    jb      .fc_avx_end
+    vmovdqu ymm0, [rsi]
+    vmovdqu [rdi], ymm0
+    add     rsi, 32
+    add     rdi, 32
+    sub     rdx, 32
+    jmp     .fc_avx32_chk
+.fc_avx_end:
+    vzeroupper
+    mov     rcx, rdx
+    rep     movsb
+    ret
+.fc_sse2:
+    cmp     rdx, 64
+    jb      .fc_sse16_chk
+.fc_sse64:
+    movdqu  xmm0, [rsi + 0]
+    movdqu  xmm1, [rsi + 16]
+    movdqu  xmm2, [rsi + 32]
+    movdqu  xmm3, [rsi + 48]
+    movdqu  [rdi + 0], xmm0
+    movdqu  [rdi + 16], xmm1
+    movdqu  [rdi + 32], xmm2
+    movdqu  [rdi + 48], xmm3
+    add     rsi, 64
+    add     rdi, 64
+    sub     rdx, 64
+    cmp     rdx, 64
+    jae     .fc_sse64
+.fc_sse16_chk:
+    cmp     rdx, 16
+    jb      .fc_tail
+    movdqu  xmm0, [rsi]
+    movdqu  [rdi], xmm0
+    add     rsi, 16
+    add     rdi, 16
+    sub     rdx, 16
+    jmp     .fc_sse16_chk
+.fc_tail:
+    mov     rcx, rdx
+    rep     movsb
+.fc_ret:
+    ret
+
+; Internal: probe weak NVRM async NVC3B5 symbols & GPU_INIT_PB_VA for n_ranks [edi]
+_st_detect_async_dma:
+    mov     dword [rel st_async_enabled], 0
+    mov     rax, gpu_submit_copy
+    test    rax, rax
+    jz      .dad_done
+    mov     rax, gpu_wait_u64
+    test    rax, rax
+    jz      .dad_done
+    mov     rax, g_gpu
+    test    rax, rax
+    jz      .dad_done
+    cmp     qword [rax + ST_GPU_INIT_PB_VA], 0
+    je      .dad_done
+    cmp     edi, 2
+    jb      .dad_on
+    mov     rax, g_gpu1
+    test    rax, rax
+    jz      .dad_done
+    cmp     qword [rax + ST_GPU_INIT_PB_VA], 0
+    je      .dad_done
+.dad_on:
+    mov     dword [rel st_async_enabled], 1
+.dad_done:
+    ret
+
+; Internal: try allocating pinned sysmem staging ring (total [rdi], nslots [esi], slot_sz [rdx])
+; Returns eax = 1 on success, 0 on failure.
+_st_try_alloc_stage:
     push    rbx
     push    r12
     push    r13
+    mov     r12, rdi
+    mov     ebx, esi
+    mov     r13, rdx
+    xor     edi, edi
+    call    gpu_set_active
+    mov     rdi, r12
+    mov     rsi, (ST_GPU_ALLOC_SYSMEM | ST_GPU_ALLOC_CPU | ST_GPU_ALLOC_LOW_VA | ST_GPU_ALLOC_CACHED)
+    call    gpu_alloc
+    test    rax, rax
+    jz      .tas_fail
+    mov     [rel st_stage_base_va], rax
+    mov     [rel st_stage_alloc_sz], r12
+    mov     [rel st_stage_slot_sz], r13
+    mov     [rel st_stage_nslots], ebx
+    lea     ecx, [ebx - 1]
+    mov     [rel st_stage_mask], ecx
+    mov     dword [rel st_stage_cur], 0
+    mov     [rel st_stage_va], rax
+    xor     ecx, ecx
+    mov     rdx, rax
+    lea     r8, [rel st_stage_slots]
+    lea     r9, [rel st_stage_pend_r0]
+    lea     r10, [rel st_stage_pend_r1]
+.tas_fill:
+    cmp     ecx, ST_MAX_STAGE_SLOTS
+    jae     .tas_ok
+    mov     qword [r9 + rcx*8], 0
+    mov     qword [r10 + rcx*8], 0
+    cmp     ecx, ebx
+    jae     .tas_zero_slot
+    mov     [r8 + rcx*8], rdx
+    add     rdx, r13
+    jmp     .tas_nxt
+.tas_zero_slot:
+    mov     qword [r8 + rcx*8], 0
+.tas_nxt:
+    inc     ecx
+    jmp     .tas_fill
+.tas_ok:
+    mov     eax, 1
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.tas_fail:
+    xor     eax, eax
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; Internal: allocate largest safe ping-pong staging ring with fallback down to 1 x 4 MiB.
+; Args: n_ranks [edi] -> rax = 0 OK, -1 OOM
+_st_alloc_stage_ring:
+    push    rbx
+    mov     ebx, edi
+    cmp     ebx, 2
+    jb      .asr_2x16
+    mov     rdi, (4 * ST_STAGE_SLOT_MAX)    ; 64 MiB: 4 x 16 MiB (2 slots/GPU)
+    mov     esi, 4
+    mov     rdx, ST_STAGE_SLOT_MAX
+    call    _st_try_alloc_stage
+    test    eax, eax
+    jnz     .asr_ok
+.asr_2x16:
+    mov     rdi, (2 * ST_STAGE_SLOT_MAX)    ; 32 MiB: 2 x 16 MiB
+    mov     esi, 2
+    mov     rdx, ST_STAGE_SLOT_MAX
+    call    _st_try_alloc_stage
+    test    eax, eax
+    jnz     .asr_ok
+    mov     rdi, (16 << 20)                 ; 16 MiB: 2 x 8 MiB
+    mov     esi, 2
+    mov     rdx, (8 << 20)
+    call    _st_try_alloc_stage
+    test    eax, eax
+    jnz     .asr_ok
+    mov     rdi, (8 << 20)                  ; 8 MiB: 2 x 4 MiB
+    mov     esi, 2
+    mov     rdx, ST_STAGE_BYTES
+    call    _st_try_alloc_stage
+    test    eax, eax
+    jnz     .asr_ok
+    mov     rdi, ST_STAGE_BYTES             ; 4 MiB: 1 x 4 MiB (legacy fallback)
+    mov     esi, 1
+    mov     rdx, ST_STAGE_BYTES
+    call    _st_try_alloc_stage
+    test    eax, eax
+    jnz     .asr_ok
+    mov     rax, -1
+    pop     rbx
+    ret
+.asr_ok:
+    xor     eax, eax
+    pop     rbx
+    ret
+
+; Internal: wait until staging slot [edi] has zero in-flight DMAs on both ranks -> 0 or -1
+_st_stage_wait_slot:
+    push    rbx
+    push    r12
+    push    r13
+    mov     ebx, edi
+    xor     r12d, r12d
+    mov     r13, gpu_wait_u64
+    lea     rcx, [rel st_stage_pend_r0]
+    mov     rsi, [rcx + rbx*8]
+    test    rsi, rsi
+    jz      .sws_r1
+    mov     qword [rcx + rbx*8], 0
+    test    r13, r13
+    jz      .sws_r1
+    mov     rax, g_gpu
+    mov     rdi, [rax + ST_GPU_INIT_PB_VA]
+    add     rdi, ST_PB_SEM_OFF
+    call    r13
+    test    rax, rax
+    jns     .sws_r1
+    mov     r12d, 1
+    mov     dword [rel st_dma_err], 1
+.sws_r1:
+    lea     rcx, [rel st_stage_pend_r1]
+    mov     rsi, [rcx + rbx*8]
+    test    rsi, rsi
+    jz      .sws_done
+    mov     qword [rcx + rbx*8], 0
+    test    r13, r13
+    jz      .sws_done
+    mov     rax, g_gpu1
+    mov     rdi, [rax + ST_GPU_INIT_PB_VA]
+    add     rdi, ST_PB_SEM_OFF
+    call    r13
+    test    rax, rax
+    jns     .sws_done
+    mov     r12d, 1
+    mov     dword [rel st_dma_err], 1
+.sws_done:
+    xor     eax, eax
+    test    r12d, r12d
+    jz      .sws_ret
+    mov     rax, -1
+.sws_ret:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; Internal: drain every staging slot across all ranks before returning -> 0 or -1
+_st_stage_drain_all:
+    push    rbx
+    push    r12
+    push    r13
+    xor     ebx, ebx
+    xor     r12d, r12d
+    mov     r13d, [rel st_stage_nslots]
+.sda_lp:
+    cmp     ebx, r13d
+    jae     .sda_done
+    mov     edi, ebx
+    call    _st_stage_wait_slot
+    test    rax, rax
+    jns     .sda_nxt
+    mov     r12d, 1
+.sda_nxt:
+    inc     ebx
+    jmp     .sda_lp
+.sda_done:
+    xor     eax, eax
+    test    r12d, r12d
+    jz      .sda_ret
+    mov     rax, -1
+.sda_ret:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; Internal: submit one H2D DMA for rank [edi], dst_va [rsi], src_va [rdx], nbytes [rcx], slot [r8d]
+; Uses async NVC3B5 Copy Engine when enabled, else blocking gpu_dma_copy. Returns 0 or -1.
+_st_stage_submit_one_rank:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    test    rcx, rcx
+    jz      .sso_ok
+    mov     ebx, edi                    ; rank
+    mov     r12, rsi                    ; dst_va
+    mov     r13, rdx                    ; src_va
+    mov     r14, rcx                    ; nbytes
+    mov     ebp, r8d                    ; slot_idx
+
+    cmp     dword [rel st_async_enabled], 0
+    jne     .sso_async
+    mov     edi, ebx
+    call    gpu_set_active
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     rdx, r14
+    call    gpu_dma_copy
+    test    rax, rax
+    js      .sso_err
+    jmp     .sso_ok
+
+.sso_async:
+    mov     rax, g_gpu_poisoned
+    test    rax, rax
+    jz      .sso_not_poison
+    cmp     dword [rax], 0
+    jne     .sso_err
+.sso_not_poison:
+    mov     r9, g_gpu
+    mov     rax, g_gpu1
+    test    ebx, ebx
+    cmovnz  r9, rax
+    mov     r8, [r9 + ST_GPU_INIT_PB_VA]
+    lea     r10, [r8 + ST_PB_SEM_OFF]
+    mov     eax, ebp
+    shl     eax, 8                      ; * ST_PB_SLOT_STRIDE (0x100)
+    lea     rdi, [r8 + rax + ST_PB_RING_OFF]
+    inc     qword [r9 + ST_GPU_SEM_SEQ]
+    mov     r11, [r9 + ST_GPU_SEM_SEQ]
+
+    ; Exact 17-dword NVC3B5 1D pitch copy + NVC36F 64-bit WFI semaphore release
+    mov     dword [rdi + 0], ST_NVM_HDR(4, ST_NVC3B5_OFFSET_IN_UPPER, 4)
+    mov     rax, r13
+    shr     rax, 32
+    mov     [rdi + 4], eax              ; src_hi
+    mov     [rdi + 8], r13d             ; src_lo
+    mov     rax, r12
+    shr     rax, 32
+    mov     [rdi + 12], eax             ; dst_hi
+    mov     [rdi + 16], r12d            ; dst_lo
+    mov     dword [rdi + 20], ST_NVM_HDR(4, ST_NVC3B5_LINE_LENGTH_IN, 1)
+    mov     [rdi + 24], r14d            ; size_bytes (<= 16 MiB)
+    mov     dword [rdi + 28], ST_NVM_HDR(4, ST_NVC3B5_LAUNCH_DMA, 1)
+    mov     dword [rdi + 32], ST_NVC3B5_DMA_COPY_PITCH_NP
+    mov     dword [rdi + 36], ST_NVM_HDR(0, ST_NVC36F_SEM_ADDR_LO, 5)
+    mov     [rdi + 40], r10d            ; sem_lo
+    mov     rax, r10
+    shr     rax, 32
+    mov     [rdi + 44], eax             ; sem_hi
+    mov     [rdi + 48], r11d            ; payload_lo
+    mov     rax, r11
+    shr     rax, 32
+    mov     [rdi + 52], eax             ; payload_hi
+    mov     dword [rdi + 56], ST_NVC36F_SEM_EXEC_REL64
+    mov     dword [rdi + 60], ST_NVM_HDR(0, ST_NVC36F_NON_STALL_INTR, 1)
+    mov     dword [rdi + 64], 0
+
+    mov     r12, rdi                    ; save pb_va
+    mov     r13, r11                    ; save seq
+    sfence
+    mov     edi, ebx
+    call    gpu_set_active
+    mov     rdi, r12
+    mov     esi, 17
+    mov     rax, gpu_submit_copy
+    call    rax
+
+    test    ebx, ebx
+    jnz     .sso_rec_r1
+    lea     rcx, [rel st_stage_pend_r0]
+    mov     [rcx + rbp*8], r13
+    jmp     .sso_ok
+.sso_rec_r1:
+    lea     rcx, [rel st_stage_pend_r1]
+    mov     [rcx + rbp*8], r13
+.sso_ok:
+    xor     eax, eax
+    jmp     .sso_ret
+.sso_err:
+    mov     dword [rel st_dma_err], 1
+    mov     rax, -1
+.sso_ret:
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; Internal: flush active staging slot [st_stage_va..+rdx) to rank [edi] (or both ranks if
+; st_bcast_active != 0), advance st_stage_cur, and wait until the NEXT slot is idle!
+; Invariant: on return 0, [st_stage_va] is ALWAYS quiescent & safe for CPU writes.
+_st_stage_flush_and_advance:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    test    rdx, rdx
+    jz      .sfa_ok
+    mov     ebp, edi                    ; rank
+    mov     r12, rsi                    ; dst_va
+    mov     r13, rdx                    ; nbytes
+    mov     ebx, [rel st_stage_cur]     ; s
+    lea     rcx, [rel st_stage_slots]
+    mov     r14, [rcx + rbx*8]          ; src_va
+    sfence
+
+    cmp     dword [rel st_bcast_active], 0
+    je      .sfa_single
+    xor     edi, edi
+    mov     rsi, r12
+    mov     rdx, r14
+    mov     rcx, r13
+    mov     r8d, ebx
+    call    _st_stage_submit_one_rank
+    test    rax, rax
+    js      .sfa_err
+    mov     edi, 1
+    mov     rsi, r12
+    add     rsi, [rel st_bcast_delta]
+    mov     rdx, r14
+    mov     rcx, r13
+    mov     r8d, ebx
+    call    _st_stage_submit_one_rank
+    test    rax, rax
+    js      .sfa_err
+    jmp     .sfa_adv
+.sfa_single:
+    mov     edi, ebp
+    mov     rsi, r12
+    mov     rdx, r14
+    mov     rcx, r13
+    mov     r8d, ebx
+    call    _st_stage_submit_one_rank
+    test    rax, rax
+    js      .sfa_err
+.sfa_adv:
+    lea     eax, [ebx + 1]
+    and     eax, [rel st_stage_mask]
+    mov     [rel st_stage_cur], eax
+    lea     rcx, [rel st_stage_slots]
+    mov     rdx, [rcx + rax*8]
+    mov     [rel st_stage_va], rdx
+    mov     edi, eax
+    call    _st_stage_wait_slot
+    test    rax, rax
+    js      .sfa_err
+.sfa_ok:
+    xor     eax, eax
+    jmp     .sfa_ret
+.sfa_err:
+    mov     rax, -1
+.sfa_ret:
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; Internal: bounded async POSIX_FADV_WILLNEED lookahead for st_order_tab[edi] (count esi)
+; Caps each advisory window at ST_RA_MAX_BYTES (16 MiB) and never re-advises prior offsets.
+_st_prefetch_order_entry:
+    cmp     edi, esi
+    jae     .poe_ret
+    mov     eax, edi
+    shl     rax, 5                      ; * ST_ORDER_STRIDE (32)
+    lea     r8, [rel st_order_tab]
+    add     r8, rax
+    mov     ecx, [r8 + 0]               ; shard_idx
+    cmp     ecx, [rel st_shard_cnt]
+    jae     .poe_ret
+    lea     r9, [rel st_shard_size]
+    mov     r11, [r9 + rcx*8]           ; shard_size
+    cmp     r11, ST_RA_MIN_SHARD
+    jb      .poe_ret
+    lea     r9, [rel st_shard_fd]
+    mov     edi, [r9 + rcx*4]
+    test    edi, edi
+    js      .poe_ret
+    mov     rsi, [r8 + 8]               ; file_off
+    mov     rdx, [r8 + 16]              ; pref_bytes
+    test    rdx, rdx
+    jz      .poe_ret
+    cmp     rsi, r11
+    jae     .poe_ret
+    mov     rax, ST_RA_MAX_BYTES
+    cmp     rdx, rax
+    cmova   rdx, rax
+    lea     rax, [rsi + rdx]            ; end
+    cmp     rax, r11
+    cmova   rax, r11
+    lea     r9, [rel st_shard_ra_end]
+    mov     r10, [r9 + rcx*8]
+    cmp     rax, r10
+    jbe     .poe_ret
+    cmp     rsi, r10
+    jae     .poe_go
+    mov     rsi, r10
+.poe_go:
+    mov     rdx, rax
+    sub     rdx, rsi
+    jz      .poe_ret
+    mov     [r9 + rcx*8], rax
+    mov     r10d, ST_POSIX_FADV_WILLNEED
+    mov     eax, ST_SYS_fadvise64
+    syscall
+.poe_ret:
+    ret
+
+; Internal: query online CPU count clamped to [1, ST_MAX_WORKERS] via sched_getaffinity
+_st_query_ncpus:
+    sub     rsp, 136                    ; 128B cpu_set_t + 8B align
+    cld
+    mov     rdi, rsp
+    xor     eax, eax
+    mov     ecx, 16
+    rep     stosq
+    xor     edi, edi                    ; pid = 0 (self)
+    mov     esi, 128
+    mov     rdx, rsp
+    mov     eax, ST_SYS_sched_getaffinity
+    syscall
+    cmp     rax, 0
+    jle     .qnc_one
+    cmp     rax, 128
+    jbe     .qnc_cnt
+    mov     eax, 128
+.qnc_cnt:
+    mov     r8d, eax
+    xor     ecx, ecx
+    xor     eax, eax
+.qnc_byte:
+    cmp     ecx, r8d
+    jae     .qnc_clamp
+    movzx   edx, byte [rsp + rcx]
+.qnc_bit:
+    test    edx, edx
+    jz      .qnc_bnxt
+    lea     esi, [edx - 1]
+    and     edx, esi
+    inc     eax
+    jmp     .qnc_bit
+.qnc_bnxt:
+    inc     ecx
+    jmp     .qnc_byte
+.qnc_clamp:
+    test    eax, eax
+    jz      .qnc_one
+    cmp     eax, ST_MAX_WORKERS
+    jbe     .qnc_ret
+    mov     eax, ST_MAX_WORKERS
+    jmp     .qnc_ret
+.qnc_one:
+    mov     eax, 1
+.qnc_ret:
+    add     rsp, 136
+    ret
+
+; Internal: initialize transient SYS_clone + futex worker pool (graceful fallback on EAGAIN)
+_st_pool_init:
+    push    rbx
+    push    r12
+    push    r13
+    mov     dword [rel st_pool_nthreads], 1
+    mov     dword [rel st_pool_gen], 0
+    mov     dword [rel st_pool_shutdown], 0
+    mov     dword [rel st_pool_pending], 0
+    xor     ecx, ecx
+    lea     r8, [rel st_pool_stacks]
+    lea     r9, [rel st_pool_ctid]
+.pi_clr:
+    cmp     ecx, ST_MAX_WORKERS
+    jae     .pi_chk
+    mov     qword [r8 + rcx*8], 0
+    mov     dword [r9 + rcx*4], 0
+    inc     ecx
+    jmp     .pi_clr
+.pi_chk:
+    cmp     qword [rel st_total_up_bytes], ST_POOL_MIN_BYTES
+    jb      .pi_done
+    call    _st_query_ncpus
+    cmp     eax, 1
+    jbe     .pi_done
+    mov     r12d, eax                   ; target total threads (2..ST_MAX_WORKERS)
+    mov     r13d, 1                     ; worker tid = 1..r12d-1
+.pi_sp:
+    cmp     r13d, r12d
+    jae     .pi_done
+    xor     edi, edi
+    mov     esi, ST_WORKER_STACK_SZ
+    mov     edx, ST_PROT_RW
+    mov     r10d, ST_MAP_PRIV_ANON
+    mov     r8, -1
+    xor     r9d, r9d
+    mov     eax, ST_SYS_mmap
+    syscall
+    cmp     rax, -4095
+    jae     .pi_done
+    lea     rcx, [rel st_pool_stacks]
+    mov     [rcx + r13*8], rax
+    lea     rsi, [rax + ST_WORKER_STACK_SZ - 16]
+    mov     [rsi], r13                  ; worker tid at [child_rsp]
+    lea     r10, [rel st_pool_ctid]
+    lea     r10, [r10 + r13*4]
+    mov     dword [r10], 1              ; pre-arm before SYS_clone (kernel clears on SYS_exit!)
+    mov     edi, ST_CLONE_FLAGS
+    xor     edx, edx                    ; ptid = NULL
+    xor     r8d, r8d                    ; tls = 0
+    mov     eax, ST_SYS_clone
+    syscall
+    test    rax, rax
+    jz      _st_pool_worker_entry
+    js      .pi_sp_fail
+    inc     r13d
+    mov     [rel st_pool_nthreads], r13d
+    jmp     .pi_sp
+.pi_sp_fail:
+    lea     r10, [rel st_pool_ctid]
+    mov     dword [r10 + r13*4], 0
+    lea     rcx, [rel st_pool_stacks]
+    mov     rdi, [rcx + r13*8]
+    mov     qword [rcx + r13*8], 0
+    mov     esi, ST_WORKER_STACK_SZ
+    mov     eax, ST_SYS_munmap
+    syscall
+.pi_done:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; Internal: deterministically stop, kernel-join (CLONE_CHILD_CLEARTID), and unmap worker stacks
+_st_pool_destroy:
+    push    rbx
+    push    r12
+    push    r13
+    mov     r12d, [rel st_pool_nthreads]
+    cmp     r12d, 1
+    jbe     .pd_reset
+    mov     dword [rel st_pool_shutdown], 1
+    lock inc dword [rel st_pool_gen]
+    lea     rdi, [rel st_pool_gen]
+    mov     esi, ST_FUTEX_WAKE_PRIVATE
+    mov     edx, ST_FUTEX_WAKE_ALL
+    xor     r10d, r10d
+    mov     eax, ST_SYS_futex
+    syscall
+    mov     ebx, 1
+    lea     r13, [rel st_pool_ctid]
+.pd_lp:
+    cmp     ebx, r12d
+    jae     .pd_reset
+.pd_wait:
+    mov     edx, [r13 + rbx*4]
+    test    edx, edx
+    jz      .pd_unmap
+    lea     rdi, [r13 + rbx*4]
+    mov     esi, ST_FUTEX_WAIT          ; kernel clears ctid with non-private FUTEX_WAKE!
+    xor     r10d, r10d
+    mov     eax, ST_SYS_futex
+    syscall
+    jmp     .pd_wait
+.pd_unmap:
+    lea     rcx, [rel st_pool_stacks]
+    mov     rdi, [rcx + rbx*8]
+    test    rdi, rdi
+    jz      .pd_nxt
+    mov     qword [rcx + rbx*8], 0
+    mov     esi, ST_WORKER_STACK_SZ
+    mov     eax, ST_SYS_munmap
+    syscall
+.pd_nxt:
+    inc     ebx
+    jmp     .pd_lp
+.pd_reset:
+    mov     dword [rel st_pool_nthreads], 1
+    mov     dword [rel st_pool_shutdown], 0
+    mov     dword [rel st_pool_pending], 0
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; Child thread entry (never returns; exits via SYS_exit so kernel clears ctid + wakes parent)
+_st_pool_worker_entry:
+    pop     r12                         ; worker tid (1..ST_MAX_WORKERS-1)
+    sub     rsp, 8                      ; 16-byte stack alignment before any System V call
+    cld
+    xor     r13d, r13d                  ; last_seen_gen = 0
+.we_lp:
+    mov     eax, [rel st_pool_gen]
+    cmp     eax, r13d
+    jne     .we_wake
+    cmp     dword [rel st_pool_shutdown], 0
+    jne     .we_exit
+    lea     rdi, [rel st_pool_gen]
+    mov     esi, ST_FUTEX_WAIT_PRIVATE
+    mov     edx, r13d
+    xor     r10d, r10d
+    mov     eax, ST_SYS_futex
+    syscall
+    jmp     .we_lp
+.we_wake:
+    mov     r13d, eax
+    cmp     dword [rel st_pool_shutdown], 0
+    jne     .we_exit
+    mov     edi, r12d
+    call    _st_exec_job_shard
+    lock dec dword [rel st_pool_pending]
+    jmp     .we_lp
+.we_exit:
+    xor     edi, edi
+    mov     eax, ST_SYS_exit
+    syscall
+
+; Internal: execute current st_job slice for thread tid [edi]
+_st_exec_job_shard:
+    mov     r8d, edi                    ; tid
+    mov     r9d, [rel st_pool_nthreads]
+    mov     r10, [rel st_job_count]
+    test    r10, r10
+    jz      .ejs_ret
+    cmp     r9d, 1
+    ja      .ejs_split
+    xor     edi, edi
+    mov     rsi, r10
+    jmp     .ejs_disp
+.ejs_split:
+    mov     ecx, [rel st_job_kind]
+    cmp     ecx, ST_JOB_MEMCPY
+    je      .ejs_split_copy
+    ; Exact balanced partition of [0, count) across r9d threads
+    mov     rax, r10
+    xor     edx, edx
+    div     r9                          ; rax = base, rdx = rem
+    mov     rdi, r8
+    imul    rdi, rax
+    mov     rcx, r8
+    cmp     rcx, rdx
+    cmova   rcx, rdx
+    add     rdi, rcx                    ; t_start
+    lea     rsi, [rdi + rax]
+    cmp     r8, rdx
+    jae     .ejs_disp
+    inc     rsi                         ; t_end
+    jmp     .ejs_disp
+.ejs_split_copy:
+    ; Monotonic 64B-aligned interior cuts eliminate cache-line false sharing
+    xor     edi, edi
+    test    r8d, r8d
+    jz      .ejs_sc_end
+    mov     rax, r10
+    mul     r8
+    div     r9
+    and     rax, -64
+    mov     rdi, rax
+.ejs_sc_end:
+    lea     ecx, [r8d + 1]
+    cmp     ecx, r9d
+    jb      .ejs_sc_mid
+    mov     rsi, r10
+    jmp     .ejs_disp
+.ejs_sc_mid:
+    mov     rax, r10
+    mul     rcx
+    div     r9
+    and     rax, -64
+    mov     rsi, rax
+.ejs_disp:
+    cmp     rdi, rsi
+    jae     .ejs_ret
+    mov     eax, [rel st_job_kind]
+    cmp     eax, ST_JOB_MEMCPY
+    je      .ejs_do_copy
+    cmp     eax, ST_JOB_P2D
+    je      _st_p2d_worker
+    cmp     eax, ST_JOB_PRETILED
+    je      _st_pretiled_worker
+.ejs_ret:
+    ret
+.ejs_do_copy:
+    mov     rdx, rsi
+    sub     rdx, rdi
+    mov     rax, rdi
+    mov     rdi, [rel st_job_dst_base]
+    add     rdi, rax
+    mov     rsi, [rel st_job_src_a]
+    add     rsi, rax
+    jmp     _st_fast_copy
+
+; Internal: dispatch st_job (kind [edi], count [rsi], min_par [rdx]) and join batch barrier
+_st_pool_run:
+    mov     [rel st_job_kind], edi
+    mov     [rel st_job_count], rsi
+    test    rsi, rsi
+    jz      .pr_ret
+    mov     eax, [rel st_pool_nthreads]
+    cmp     eax, 1
+    jbe     .pr_single
+    cmp     rsi, rdx
+    jb      .pr_single
+    dec     eax
+    mov     [rel st_pool_pending], eax
+    lock inc dword [rel st_pool_gen]
+    lea     rdi, [rel st_pool_gen]
+    mov     esi, ST_FUTEX_WAKE_PRIVATE
+    mov     edx, ST_FUTEX_WAKE_ALL
+    xor     r10d, r10d
+    mov     eax, ST_SYS_futex
+    syscall
+    xor     edi, edi                    ; main thread runs shard 0
+    call    _st_exec_job_shard
+.pr_spin:
+    cmp     dword [rel st_pool_pending], 0
+    je      .pr_fence
+    pause
+    jmp     .pr_spin
+.pr_fence:
+    lfence
+.pr_ret:
+    ret
+.pr_single:
+    xor     edi, edi
+    mov     rsi, [rel st_job_count]
+    mov     eax, [rel st_job_kind]
+    cmp     eax, ST_JOB_MEMCPY
+    je      .pr_s_copy
+    cmp     eax, ST_JOB_P2D
+    je      _st_p2d_worker
+    cmp     eax, ST_JOB_PRETILED
+    je      _st_pretiled_worker
+    ret
+.pr_s_copy:
+    mov     rdi, [rel st_job_dst_base]
+    mov     rsi, [rel st_job_src_a]
+    mov     rdx, [rel st_job_count]
+    jmp     _st_fast_copy
+
+; Internal: parallel/SIMD worker for pre-tiled / pre-packed TilePlan slice [rdi..rsi)
+_st_pretiled_worker:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 56                     ; 6 pushes (48) + ret (8) + 56 = 112 (16B aligned)
+    mov     rax, rsi
+    sub     rax, rdi
+    jz      .ptw_done
+    mov     [rsp + 0], rax              ; rem_tiles
+    mov     ecx, [rel st_job_tile_bytes]
+    mov     [rsp + 48], ecx
+    mov     rax, rdi
+    imul    rax, rcx
+    add     rax, [rel st_job_dst_base]
+    mov     [rsp + 8], rax              ; dst_ptr
+
+    ; Decompose t = base_tile + t_start into (bg, bi, sg, si)
+    mov     rax, [rel st_job_base_tile]
+    add     rax, rdi
+    lea     r15, [rel st_job_plan]
+    xor     edx, edx
+    mov     ecx, [r15 + 32]             ; sg_len
+    div     rcx
+    mov     [rsp + 28], edx             ; si
+    xor     edx, edx
+    mov     ecx, [r15 + 20]             ; n_sg
+    div     rcx
+    mov     [rsp + 24], edx             ; sg
+    xor     edx, edx
+    mov     ecx, [r15 + 12]             ; bg_len
+    div     rcx
+    mov     [rsp + 20], edx             ; bi
+    mov     [rsp + 16], eax             ; bg
+
+    mov     r12, [rel st_job_src_a]
+    mov     r13, [rel st_job_src_b]
+    mov     r14, [rel st_job_src_c]
+    mov     ebp, [rel st_job_pt_kind]
+
+.ptw_lp:
+    ; cur_bm = bg * bg_stride + bg_off + bi * bm_inc
+    mov     eax, [rsp + 16]
+    imul    eax, [r15 + 4]
+    add     eax, [r15 + 8]
+    mov     ecx, [rsp + 20]
+    imul    ecx, [r15 + 16]
+    add     eax, ecx
+    ; sb = sg * sg_stride + sg_off + si
+    mov     ecx, [rsp + 24]
+    imul    ecx, [r15 + 24]
+    add     ecx, [r15 + 28]
+    add     ecx, [rsp + 28]
+    mov     ebx, [r15 + 36]             ; full_nsb
+    imul    rax, rbx
+    add     rax, rcx
+    mov     rbx, rax                    ; 64-bit tile_idx
+
+    mov     rdi, [rsp + 8]
+    cmp     ebp, 1
+    je      .ptw_vfp6
+    cmp     ebp, 2
+    je      .ptw_i8
+
+    ; Kind 3: pre-packed .vfp6 (6400 B) or .i8g64 (8448 B)
+    mov     edx, [rsp + 48]
+    mov     rax, rbx
+    imul    rax, rdx
+    lea     rsi, [r12 + rax]
+    call    _st_fast_copy
+    jmp     .ptw_adv
+
+.ptw_vfp6:
+    ; 8 sub-blocks of (512B lo4 + 256B hi2) + 256B scales = 6,400 B
+    mov     rax, rbx
+    shl     rax, 12
+    lea     r8, [r12 + rax]             ; lo4 ptr
+    mov     rax, rbx
+    shl     rax, 11
+    lea     r9, [r13 + rax]             ; hi2 ptr
+    xor     r10d, r10d
+.ptw_vsub:
+    mov     rsi, r8
+    mov     edx, 512
+    call    _st_fast_copy
+    add     r8, 512
+    mov     rsi, r9
+    mov     edx, 256
+    call    _st_fast_copy
+    add     r9, 256
+    inc     r10d
+    cmp     r10d, 8
+    jb      .ptw_vsub
+    mov     rax, rbx
+    shl     rax, 8
+    lea     rsi, [r14 + rax]
+    mov     edx, 256
+    call    _st_fast_copy
+    jmp     .ptw_adv
+
+.ptw_i8:
+    ; 8192 B q8 + 256 B scales = 8,448 B
+    mov     rax, rbx
+    shl     rax, 13
+    lea     rsi, [r12 + rax]
+    mov     edx, 8192
+    call    _st_fast_copy
+    mov     rax, rbx
+    shl     rax, 8
+    lea     rsi, [r14 + rax]
+    mov     edx, 256
+    call    _st_fast_copy
+
+.ptw_adv:
+    mov     eax, [rsp + 48]
+    add     [rsp + 8], rax
+    dec     qword [rsp + 0]
+    jz      .ptw_done
+    mov     eax, [rsp + 28]
+    inc     eax
+    cmp     eax, [r15 + 32]
+    jb      .ptw_set_si
+    mov     dword [rsp + 28], 0
+    mov     eax, [rsp + 24]
+    inc     eax
+    cmp     eax, [r15 + 20]
+    jb      .ptw_set_sg
+    mov     dword [rsp + 24], 0
+    mov     eax, [rsp + 20]
+    inc     eax
+    cmp     eax, [r15 + 12]
+    jb      .ptw_set_bi
+    mov     dword [rsp + 20], 0
+    inc     dword [rsp + 16]
+    jmp     .ptw_lp
+.ptw_set_bi:
+    mov     [rsp + 20], eax
+    jmp     .ptw_lp
+.ptw_set_sg:
+    mov     [rsp + 24], eax
+    jmp     .ptw_lp
+.ptw_set_si:
+    mov     [rsp + 28], eax
+    jmp     .ptw_lp
+.ptw_done:
+    add     rsp, 56
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; Internal: stream raw host buffer [rsi..rsi+rdx) to GPU dst_va [rdi] for rank [ecx]
+; Uses active ping-pong staging ring (up to 16 MiB/chunk) + parallel AVX2/SSE2 copy!
+; Returns 0 on success, -1 on DMA error.
+_st_dma_stream:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
     mov     rbx, rdi                    ; gpu_dst
     mov     r12, rsi                    ; host_src
     mov     r13, rdx                    ; rem
+    mov     ebp, ecx                    ; rank
 .ds_lp:
     test    r13, r13
-    jz      .ds_done
-    mov     rcx, r13
-    cmp     rcx, ST_STAGE_BYTES
-    jbe     .ds_ok
-    mov     rcx, ST_STAGE_BYTES
-.ds_ok:
-    cld
-    push    rcx
-    mov     rdi, [rel st_stage_va]
-    mov     rsi, r12
-    rep     movsb
-    sfence
-    pop     rdx
-    push    rdx
-    mov     rdi, rbx
-    mov     rsi, [rel st_stage_va]
-    call    gpu_dma_copy
-    pop     rax
-    add     rbx, rax
-    add     r12, rax
-    sub     r13, rax
+    jz      .ds_ok
+    mov     r14, r13
+    mov     rax, [rel st_stage_slot_sz]
+    cmp     r14, rax
+    cmova   r14, rax
+    mov     rax, [rel st_stage_va]
+    mov     [rel st_job_dst_base], rax
+    mov     [rel st_job_src_a], r12
+    mov     edi, ST_JOB_MEMCPY
+    mov     rsi, r14
+    mov     edx, ST_PAR_COPY_MIN
+    call    _st_pool_run
+    mov     edi, ebp
+    mov     rsi, rbx
+    mov     rdx, r14
+    call    _st_stage_flush_and_advance
+    test    rax, rax
+    js      .ds_err
+    add     rbx, r14
+    add     r12, r14
+    sub     r13, r14
     jmp     .ds_lp
-.ds_done:
+.ds_ok:
+    xor     eax, eax
+    jmp     .ds_ret
+.ds_err:
+    mov     rax, -1
+.ds_ret:
+    pop     r14
     pop     r13
     pop     r12
+    pop     rbp
     pop     rbx
     ret
 
@@ -2650,82 +3836,25 @@ _st_upload_one_slot:
 .uo_sm_ok:
     mov     [rsp + 40], eax
 
-    ; GDN ALPHA+BETA contiguity guard (48*5120*2 = 491,520 B)
-    cmp     dword [rsp + 4], 64
-    jae     .uo_no_ab_guard
-    mov     eax, [rsp + 4]
-    and     eax, 3
-    cmp     eax, 3
-    je      .uo_no_ab_guard
-    cmp     dword [rsp + 8], SL_GDN_ALPHA
-    jne     .uo_no_ab_guard
-    mov     edi, [rsp + 0]
-    mov     rsi, 491520
-    cmp     dword [rsp + 12], 1
-    jne     .uo_ab_sz_ok
-    mov     rsi, 983040
-.uo_ab_sz_ok:
-    call    _st_slab_ensure_room
-.uo_no_ab_guard:
-    ; Experiment G4 (--embed-host): allocate GL_EMBD ONCE on Socket-0 NUMA Node 0 pinned host memory!
+    ; Pre-assigned GSLOT lookup (allocated in exact canonical order in Pass 1b!)
     cmp     dword [rel g_embed_host], 0
-    je      .uo_alloc_vram
+    je      .uo_load_gslot
     cmp     dword [rsp + 4], 64
-    jne     .uo_alloc_vram
+    jne     .uo_load_gslot
     cmp     dword [rsp + 8], GL_EMBD
-    jne     .uo_alloc_vram
+    jne     .uo_load_gslot
     cmp     dword [rsp + 0], 0
-    je      .uo_embd_host_r0
-    ; Rank 1: reuse rank 0's shared Dual-GPU pinned host GSLOT!
-    lea     rsi, [rel st_gpu_embd]
-    lea     rdi, [rsi + GSLOT_SIZE]
-    mov     rax, [rsi + 0]
-    mov     [rdi + 0], rax
-    mov     rax, [rsi + 8]
-    mov     [rdi + 8], rax
-    jmp     .uo_ok
-.uo_embd_host_r0:
-    sub     rsp, 16
-    mov     qword [rsp], 1              ; Node 0
-    mov     eax, 238                    ; SYS_set_mempolicy
-    mov     edi, 2                      ; MPOL_BIND
-    mov     rsi, rsp
-    mov     edx, 64
-    syscall
-    mov     rdi, [rsp + 16 + 16]        ; local_bytes
-    mov     rsi, (ST_GPU_ALLOC_SYSMEM | ST_GPU_ALLOC_CPU | ST_GPU_ALLOC_CACHED)
-    call    gpu_alloc
-    mov     r12, rax
-    mov     eax, 238
-    xor     edi, edi                    ; MPOL_DEFAULT
-    xor     esi, esi
-    xor     edx, edx
-    syscall
-    add     rsp, 16
-    mov     [rel st_embd_host_va], r12
-    mov     rax, r12
-    jmp     .uo_alloc_done
-.uo_alloc_vram:
-    ; Allocate HBM2 slice & populate GSLOT
-    mov     edi, [rsp + 0]
-    mov     rsi, [rsp + 16]
-    call    _st_slab_alloc
-.uo_alloc_done:
-    test    rax, rax
-    jz      .uo_err
-    mov     [rsp + 24], rax
-
+    jne     .uo_ok                      ; rank 1 shares rank 0's pinned host embedding!
+.uo_load_gslot:
     mov     edi, [rsp + 0]
     mov     esi, [rsp + 4]
     mov     edx, [rsp + 8]
     call    _st_gslot_ptr
     mov     [rsp + 32], rax
-    mov     rcx, [rsp + 24]
-    mov     [rax + GSLOT_VA], rcx
-    mov     edx, [rsp + 48]
-    mov     [rax + GSLOT_QTYPE], edx
-    mov     ecx, [rsp + 52]
-    mov     [rax + GSLOT_SB], ecx       ; exact superblock/element count!
+    mov     rcx, [rax + GSLOT_VA]
+    test    rcx, rcx
+    jz      .uo_err
+    mov     [rsp + 24], rcx
 
     ; Locate st_slot_map entry for this (lay, slot)
     mov     eax, [rsp + 4]
@@ -2827,17 +3956,18 @@ _st_upload_one_slot:
     inc     r10
     jmp     .uo_perm_lp
 .uo_perm_dma:
-    sfence
-    mov     rdi, [rsp + 24]
-    mov     rsi, [rel st_stage_va]
+    mov     edi, [rsp + 0]
+    mov     rsi, [rsp + 24]
     mov     rdx, r12
-    call    gpu_dma_copy
+    call    _st_stage_flush_and_advance
+    test    rax, rax
+    js      .uo_err
     jmp     .uo_ok
 
 .uo_raw_plus1:
     mov     rsi, [rdx + TREC_DATA]
     mov     r12, [rdx + TREC_NBYTES]
-    cmp     r12, ST_STAGE_BYTES
+    cmp     r12, [rel st_stage_slot_sz]
     ja      .uo_err
     mov     rcx, r12
     shr     rcx, 2
@@ -2853,11 +3983,12 @@ _st_upload_one_slot:
     inc     r8
     jmp     .uo_p1_lp
 .uo_p1_dma:
-    sfence
-    mov     rdi, [rsp + 24]
-    mov     rsi, [rel st_stage_va]
+    mov     edi, [rsp + 0]
+    mov     rsi, [rsp + 24]
     mov     rdx, r12
-    call    gpu_dma_copy
+    call    _st_stage_flush_and_advance
+    test    rax, rax
+    js      .uo_err
     jmp     .uo_ok
 
 .uo_raw_neg_exp:
@@ -2900,11 +4031,12 @@ _st_upload_one_slot:
     inc     ecx
     jmp     .uo_ne_lp
 .uo_ne_dma:
-    sfence
-    mov     rdi, [rsp + 24]
-    mov     rsi, [rel st_stage_va]
+    mov     edi, [rsp + 0]
+    mov     rsi, [rsp + 24]
     lea     edx, [r10d * 4]
-    call    gpu_dma_copy
+    call    _st_stage_flush_and_advance
+    test    rax, rax
+    js      .uo_err
     jmp     .uo_ok
 
 .uo_raw_chk_conv:
@@ -2953,11 +4085,12 @@ _st_upload_one_slot:
     inc     r9d
     cmp     r9d, 5
     jl      .uo_cvt_blk
-    sfence
-    mov     rdi, [rsp + 24]
-    mov     rsi, [rel st_stage_va]
+    mov     edi, [rsp + 0]
+    mov     rsi, [rsp + 24]
     mov     edx, 81920
-    call    gpu_dma_copy
+    call    _st_stage_flush_and_advance
+    test    rax, rax
+    js      .uo_err
     jmp     .uo_ok
 
 .uo_conv_hf:
@@ -3058,11 +4191,12 @@ _st_upload_one_slot:
     inc     r10d
     jmp     .uo_chf_lp
 .uo_chf_dma:
-    sfence
-    mov     rdi, [rsp + 24]
-    mov     rsi, [rel st_stage_va]
+    mov     edi, [rsp + 0]
+    mov     rsi, [rsp + 24]
     lea     edx, [ebx * 4]
-    call    gpu_dma_copy
+    call    _st_stage_flush_and_advance
+    test    rax, rax
+    js      .uo_err
     jmp     .uo_ok
 
 .uo_raw_chk_hf_rvp:
@@ -3078,7 +4212,7 @@ _st_upload_one_slot:
     jnz     .uo_raw_chk_modes
     mov     r14, rax
     imul    r12, rax, 24
-    cmp     r12, ST_STAGE_BYTES
+    cmp     r12, [rel st_stage_slot_sz]
     ja      .uo_err
     mov     rcx, [rsp + 56]
     mov     eax, [rcx + ST_ROLE_FULL * 4]
@@ -3098,16 +4232,17 @@ _st_upload_one_slot:
     add     eax, r8d
     imul    rax, r14
     lea     rsi, [rbp + rax]
-    mov     rcx, r14
-    rep     movsb
+    mov     rdx, r14
+    call    _st_fast_copy
     inc     r10d
     jmp     .uo_hfrvp_lp
 .uo_hfrvp_dma:
-    sfence
-    mov     rdi, [rsp + 24]
-    mov     rsi, [rel st_stage_va]
+    mov     edi, [rsp + 0]
+    mov     rsi, [rsp + 24]
     mov     rdx, r12
-    call    gpu_dma_copy
+    call    _st_stage_flush_and_advance
+    test    rax, rax
+    js      .uo_err
     jmp     .uo_ok
 
 .uo_raw_chk_modes:
@@ -3153,7 +4288,10 @@ _st_upload_one_slot:
     mov     rdi, rbx
     mov     rsi, rbp
     mov     rdx, r14
+    mov     ecx, [rsp + 0]
     call    _st_dma_stream
+    test    rax, rax
+    js      .uo_err
     add     rbx, r14
     lea     rbp, [rbp + r14*2]
     dec     r13d
@@ -3180,7 +4318,10 @@ _st_upload_one_slot:
     mov     rdi, rbx
     mov     rsi, rbp
     mov     rdx, r14
+    mov     ecx, [rsp + 0]
     call    _st_dma_stream
+    test    rax, rax
+    js      .uo_err
     add     rbx, r14
     lea     rbp, [rbp + r14*2]
     dec     r13d
@@ -3219,41 +4360,75 @@ _st_upload_one_slot:
     test    r13d, r13d
     jz      .uo_cvp_flush
     lea     rax, [r8 + r12]
-    cmp     rax, ST_STAGE_BYTES
+    cmp     rax, [rel st_stage_slot_sz]
     jbe     .uo_cvp_cp
-    sfence
-    push    r8
-    mov     rdi, rbx
-    mov     rsi, [rel st_stage_va]
+    test    r8, r8
+    jz      .uo_cvp_big_row
+    mov     [rsp + 72], r8
+    mov     edi, [rsp + 0]
+    mov     rsi, rbx
     mov     rdx, r8
-    call    gpu_dma_copy
-    pop     r8
-    add     rbx, r8
+    call    _st_stage_flush_and_advance
+    test    rax, rax
+    js      .uo_err
+    add     rbx, [rsp + 72]
     xor     r8, r8
+    cmp     r12, [rel st_stage_slot_sz]
+    ja      .uo_cvp_big_row
 .uo_cvp_cp:
     mov     rdi, [rel st_stage_va]
     add     rdi, r8
     mov     rsi, rbp
-    mov     rcx, r15
-    rep     movsb
+    mov     rdx, r15
+    call    _st_fast_copy
     lea     rsi, [rbp + r15*2]
-    mov     rcx, r15
-    rep     movsb
+    mov     rdx, r15
+    call    _st_fast_copy
     lea     rsi, [rbp + r15*4]
-    mov     rcx, r15
-    rep     movsb
+    mov     rdx, r15
+    call    _st_fast_copy
     add     r8, r12
     add     rbp, r14
     dec     r13d
     jmp     .uo_cvp_lp
+.uo_cvp_big_row:
+    mov     rdi, rbx
+    mov     rsi, rbp
+    mov     rdx, r15
+    mov     ecx, [rsp + 0]
+    call    _st_dma_stream
+    test    rax, rax
+    js      .uo_err
+    add     rbx, r15
+    mov     rdi, rbx
+    lea     rsi, [rbp + r15*2]
+    mov     rdx, r15
+    mov     ecx, [rsp + 0]
+    call    _st_dma_stream
+    test    rax, rax
+    js      .uo_err
+    add     rbx, r15
+    mov     rdi, rbx
+    lea     rsi, [rbp + r15*4]
+    mov     rdx, r15
+    mov     ecx, [rsp + 0]
+    call    _st_dma_stream
+    test    rax, rax
+    js      .uo_err
+    add     rbx, r15
+    add     rbp, r14
+    dec     r13d
+    xor     r8, r8
+    jmp     .uo_cvp_lp
 .uo_cvp_flush:
     test    r8, r8
     jz      .uo_ok
-    sfence
-    mov     rdi, rbx
-    mov     rsi, [rel st_stage_va]
+    mov     edi, [rsp + 0]
+    mov     rsi, rbx
     mov     rdx, r8
-    call    gpu_dma_copy
+    call    _st_stage_flush_and_advance
+    test    rax, rax
+    js      .uo_err
     jmp     .uo_ok
 
 .uo_raw_col_half_rdx:
@@ -3286,8 +4461,8 @@ _st_upload_one_slot:
     jne     .uo_col_go
     add     rbp, r15
 .uo_col_go:
-    ; Batch col-half rows into 4 MiB st_stage_va if half_row_bytes <= ST_STAGE_BYTES
-    cmp     r15, ST_STAGE_BYTES
+    ; Batch col-half rows into active staging slot if half_row_bytes <= st_stage_slot_sz
+    cmp     r15, [rel st_stage_slot_sz]
     ja      .uo_col_big_lp
     xor     r8, r8                      ; stage_off
     cld
@@ -3295,23 +4470,23 @@ _st_upload_one_slot:
     test    r13d, r13d
     jz      .uo_col_bat_flush
     lea     rax, [r8 + r15]
-    cmp     rax, ST_STAGE_BYTES
+    cmp     rax, [rel st_stage_slot_sz]
     jbe     .uo_col_bat_cp
-    sfence
-    push    r8
-    mov     rdi, rbx
-    mov     rsi, [rel st_stage_va]
+    mov     [rsp + 72], r8
+    mov     edi, [rsp + 0]
+    mov     rsi, rbx
     mov     rdx, r8
-    call    gpu_dma_copy
-    pop     r8
-    add     rbx, r8
+    call    _st_stage_flush_and_advance
+    test    rax, rax
+    js      .uo_err
+    add     rbx, [rsp + 72]
     xor     r8, r8
 .uo_col_bat_cp:
     mov     rdi, [rel st_stage_va]
     add     rdi, r8
     mov     rsi, rbp
-    mov     rcx, r15
-    rep     movsb
+    mov     rdx, r15
+    call    _st_fast_copy
     add     r8, r15
     add     rbp, r14
     dec     r13d
@@ -3319,11 +4494,12 @@ _st_upload_one_slot:
 .uo_col_bat_flush:
     test    r8, r8
     jz      .uo_ok
-    sfence
-    mov     rdi, rbx
-    mov     rsi, [rel st_stage_va]
+    mov     edi, [rsp + 0]
+    mov     rsi, rbx
     mov     rdx, r8
-    call    gpu_dma_copy
+    call    _st_stage_flush_and_advance
+    test    rax, rax
+    js      .uo_err
     jmp     .uo_ok
 
 .uo_col_big_lp:
@@ -3332,7 +4508,10 @@ _st_upload_one_slot:
     mov     rdi, rbx
     mov     rsi, rbp
     mov     rdx, r15
+    mov     ecx, [rsp + 0]
     call    _st_dma_stream
+    test    rax, rax
+    js      .uo_err
     add     rbx, r15
     add     rbp, r14
     dec     r13d
@@ -3343,7 +4522,10 @@ _st_upload_one_slot:
 .uo_raw_go:
     mov     rdi, [rsp + 24]
     mov     rdx, [rsp + 16]
+    mov     ecx, [rsp + 0]
     call    _st_dma_stream
+    test    rax, rax
+    js      .uo_err
     jmp     .uo_ok
 
 .uo_vfp6_tri:
@@ -3374,6 +4556,8 @@ _st_upload_one_slot:
     xor     ecx, ecx
     mov     r8, rsp
     call    _st_pack_2d_rd32
+    test    rax, rax
+    js      .uo_err
     jmp     .uo_ok
 .uo_vfp6_pretiled:
     mov     rdx, [rax + r8 + TREC_DATA]
@@ -3432,6 +4616,8 @@ _st_upload_one_slot:
     mov     ecx, 1
     mov     r8, rsp
     call    _st_pack_2d_rd32
+    test    rax, rax
+    js      .uo_err
     jmp     .uo_ok
 .uo_i8_pretiled:
     mov     rdx, [rax + r8 + TREC_DATA]
@@ -3463,156 +4649,73 @@ _st_upload_one_slot:
     call    _st_build_tile_plan
 
     ; ========================================================================
-    ; Unified Batched 4 MiB Tile Uploader (Kind 1 VFP6 / Kind 2 I8G64 / Kind 3 Pre-Packed)
-    ; Accumulates interleaved tiles into st_stage_va up to ST_STAGE_BYTES!
+    ; Unified Async Ping-Pong & Parallel Tile Uploader (Kind 1 VFP6 / Kind 2 I8 / Kind 3 Pre-Packed)
+    ; Packs up to st_stage_slot_sz / tile_bytes tiles in parallel across workers, then
+    ; submits async NVC3B5 H2D DMA and advances immediately to the next idle slot!
     ; ========================================================================
 .uo_tile_run:
-    mov     rax, [rsp + 24]
-    mov     [rsp + 64], rax             ; cur_gpu_va
-    mov     qword [rsp + 72], 0         ; stage_off = 0
-    mov     dword [rsp + 120], 0        ; bg = 0
-    cld
-
-.uo_bg_lp:
-    mov     eax, [rsp + 120]
-    cmp     eax, [rsp + 80 + 0]         ; bg < n_bg?
-    jae     .uo_tile_flush
-    mov     dword [rsp + 124], 0        ; bi = 0
-.uo_bi_lp:
-    mov     eax, [rsp + 124]
-    cmp     eax, [rsp + 80 + 12]        ; bi < bg_len?
-    jae     .uo_bg_nxt
-    ; cur_bm = bg * bg_stride + bg_off + bi * bm_inc
-    mov     ecx, [rsp + 120]
-    imul    ecx, [rsp + 80 + 4]
-    add     ecx, [rsp + 80 + 8]
-    imul    eax, [rsp + 80 + 16]
-    add     ecx, eax
-    mov     [rsp + 136], ecx            ; cur_bm
-    mov     dword [rsp + 128], 0        ; sg = 0
-.uo_sg_lp:
-    mov     eax, [rsp + 128]
-    cmp     eax, [rsp + 80 + 20]        ; sg < n_sg?
-    jae     .uo_bi_nxt
-    mov     dword [rsp + 132], 0        ; si = 0
-.uo_si_lp:
-    mov     eax, [rsp + 132]
-    cmp     eax, [rsp + 80 + 32]        ; si < sg_len?
-    jae     .uo_sg_nxt
-
-    ; Flush st_stage_va if stage_off + tile_bytes > ST_STAGE_BYTES
-    mov     r10, [rsp + 72]             ; stage_off
-    mov     r11d, [rsp + 140]           ; tile_bytes
-    lea     rax, [r10 + r11]
-    cmp     rax, ST_STAGE_BYTES
-    jbe     .uo_tile_pack
-    sfence
-    mov     rdi, [rsp + 64]
-    mov     rsi, [rel st_stage_va]
-    mov     rdx, r10
-    call    gpu_dma_copy
-    mov     r10, [rsp + 72]
-    add     [rsp + 64], r10
-    mov     qword [rsp + 72], 0
-    xor     r10d, r10d
-
-.uo_tile_pack:
-    ; sb = sg * sg_stride + sg_off + si; tile_idx (rbx) = cur_bm * full_nsb + sb
-    mov     eax, [rsp + 128]
-    imul    eax, [rsp + 80 + 24]
-    add     eax, [rsp + 80 + 28]
-    add     eax, [rsp + 132]            ; sb
-    mov     ebx, [rsp + 136]            ; cur_bm
-    imul    ebx, [rsp + 80 + 36]        ; cur_bm * full_nsb
-    add     ebx, eax                    ; tile_idx (zero-extended into rbx)
-
-    mov     rdi, [rel st_stage_va]
-    add     rdi, r10                    ; dst inside batched staging buffer!
-    mov     eax, [rsp + 44]             ; kind
-    cmp     eax, 1
-    je      .uo_pk_vfp6
-    cmp     eax, 2
-    je      .uo_pk_i8
-
-    ; Kind 3: pre-packed .vfp6 (6400 B) or .i8g64 (8448 B)
-    mov     ecx, [rsp + 140]            ; tile_bytes
-    mov     rax, rbx
+    mov     eax, [rsp + 80 + 0]         ; n_bg
+    mov     ecx, [rsp + 80 + 12]        ; bg_len
     imul    rax, rcx
-    mov     rsi, [rsp + 144]
-    add     rsi, rax
-    shr     rcx, 3
-    rep     movsq
-    jmp     .uo_pk_adv
-
-.uo_pk_vfp6:
-    ; Interleave 8 sub-blocks of (512B lo4 + 256B hi2) + 256B scales = 6,400 B!
-    mov     rax, rbx
-    shl     rax, 12                     ; tile * 4096
-    mov     r8, [rsp + 144]
-    add     r8, rax
-    mov     rax, rbx
-    shl     rax, 11                     ; tile * 2048
-    mov     r9, [rsp + 152]
-    add     r9, rax
-    xor     edx, edx
-.uo_pk_vsub:
-    mov     rsi, r8
-    mov     rcx, 512 / 8
-    rep     movsq
-    add     r8, 512
-    mov     rsi, r9
-    mov     rcx, 256 / 8
-    rep     movsq
-    add     r9, 256
-    inc     edx
-    cmp     edx, 8
-    jb      .uo_pk_vsub
-    mov     rax, rbx
-    shl     rax, 8                      ; tile * 256
-    mov     rsi, [rsp + 160]
-    add     rsi, rax
-    mov     rcx, 256 / 8
-    rep     movsq
-    jmp     .uo_pk_adv
-
-.uo_pk_i8:
-    ; Interleave 8192 B q8 + 256 B scales = 8,448 B!
-    mov     rax, rbx
-    shl     rax, 13
-    mov     rsi, [rsp + 144]
-    add     rsi, rax
-    mov     rcx, 8192 / 8
-    rep     movsq
-    mov     rax, rbx
-    shl     rax, 8
-    mov     rsi, [rsp + 160]
-    add     rsi, rax
-    mov     rcx, 256 / 8
-    rep     movsq
-
-.uo_pk_adv:
-    mov     eax, [rsp + 140]
-    add     [rsp + 72], rax             ; stage_off += tile_bytes
-    inc     dword [rsp + 132]
-    jmp     .uo_si_lp
-.uo_sg_nxt:
-    inc     dword [rsp + 128]
-    jmp     .uo_sg_lp
-.uo_bi_nxt:
-    inc     dword [rsp + 124]
-    jmp     .uo_bi_lp
-.uo_bg_nxt:
-    inc     dword [rsp + 120]
-    jmp     .uo_bg_lp
-
-.uo_tile_flush:
-    mov     rdx, [rsp + 72]
-    test    rdx, rdx
+    mov     ecx, [rsp + 80 + 20]        ; n_sg
+    imul    rax, rcx
+    mov     ecx, [rsp + 80 + 32]        ; sg_len
+    imul    rax, rcx
+    test    rax, rax
     jz      .uo_ok
-    sfence
-    mov     rdi, [rsp + 64]
-    mov     rsi, [rel st_stage_va]
-    call    gpu_dma_copy
+    mov     r12, rax                    ; total_tiles
+
+    mov     eax, [rsp + 140]            ; tile_bytes
+    mov     [rel st_job_tile_bytes], eax
+    mov     ecx, [rsp + 44]
+    mov     [rel st_job_pt_kind], ecx
+    mov     rcx, [rsp + 144]
+    mov     [rel st_job_src_a], rcx
+    mov     rcx, [rsp + 152]
+    mov     [rel st_job_src_b], rcx
+    mov     rcx, [rsp + 160]
+    mov     [rel st_job_src_c], rcx
+    cld
+    lea     rsi, [rsp + 80]
+    lea     rdi, [rel st_job_plan]
+    mov     ecx, 10
+    rep     movsd
+
+    mov     rax, [rel st_stage_slot_sz]
+    xor     edx, edx
+    mov     ecx, [rsp + 140]
+    div     rcx
+    test    rax, rax
+    jz      .uo_err
+    mov     r13, rax                    ; max_tiles_per_slot
+    xor     r14, r14                    ; t_cur = 0
+    mov     rbx, [rsp + 24]             ; cur_gpu_va
+.uo_tr_lp:
+    cmp     r14, r12
+    jae     .uo_ok
+    mov     r15, r12
+    sub     r15, r14
+    cmp     r15, r13
+    cmova   r15, r13                    ; batch_tiles
+    mov     [rel st_job_base_tile], r14
+    mov     rax, [rel st_stage_va]
+    mov     [rel st_job_dst_base], rax
+    mov     edi, ST_JOB_PRETILED
+    mov     rsi, r15
+    mov     edx, ST_PAR_TILE_MIN
+    call    _st_pool_run
+    mov     eax, [rsp + 140]
+    imul    rax, r15                    ; batch_bytes
+    mov     [rsp + 72], rax
+    mov     edi, [rsp + 0]
+    mov     rsi, rbx
+    mov     rdx, rax
+    call    _st_stage_flush_and_advance
+    test    rax, rax
+    js      .uo_err
+    add     rbx, [rsp + 72]
+    add     r14, r15
+    jmp     .uo_tr_lp
 
 .uo_ok:
     xor     eax, eax
@@ -3758,17 +4861,27 @@ st_vfp6_upload_tp2:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 40                     ; 6 pushes (48) + ret (8) + 40 = 96 (16B aligned)
     mov     r12d, edi                   ; n_ranks (1 or 2)
+    mov     dword [rel st_stage_nslots], 0
+    mov     dword [rel st_pool_nthreads], 1
+    mov     dword [rel st_bcast_active], 0
+    mov     dword [rel st_dma_err], 0
+    mov     dword [rel st_order_cnt], 0
+    mov     qword [rel st_total_up_bytes], 0
     cmp     r12d, 1
-    jb      .up_err
+    jb      .up_err_early
     cmp     r12d, 2
-    ja      .up_err
+    ja      .up_err_early
 
-    ; Zero GPU weight tables & allocator state
+    ; Zero GPU weight tables, per-shard readahead cursors & allocator state
     cld
     lea     rdi, [rel st_gpu_embd]
     xor     eax, eax
     mov     ecx, (4 * 2 * GSLOT_SIZE + 2 * 64 * GLAYER_STRIDE) / 8
+    rep     stosq
+    lea     rdi, [rel st_shard_ra_end]
+    mov     ecx, ST_MAX_SHARDS
     rep     stosq
     mov     qword [rel st_embd_host_va], 0
     mov     qword [rel st_sim_cur], 0
@@ -3781,15 +4894,16 @@ st_vfp6_upload_tp2:
     mov     qword [rel st_slab_total + 0], 0
     mov     qword [rel st_slab_total + 8], 0
 
-    ; Allocate shared 4 MiB H2D staging buffer (mapped on BOTH GPUs via nvrm.asm!)
-    xor     edi, edi
-    call    gpu_set_active
-    mov     rdi, ST_STAGE_BYTES
-    mov     rsi, (ST_GPU_ALLOC_SYSMEM | ST_GPU_ALLOC_CPU | ST_GPU_ALLOC_LOW_VA | ST_GPU_ALLOC_CACHED)
-    call    gpu_alloc
+    ; Probe CPU AVX2 support and optional weak async NVC3B5 Copy Engine hooks
+    call    _st_detect_avx2
+    mov     edi, r12d
+    call    _st_detect_async_dma
+
+    ; Allocate shared multi-slot ping-pong H2D staging ring (up to 4 x 16 MiB, fallback 1 x 4 MiB)
+    mov     edi, r12d
+    call    _st_alloc_stage_ring
     test    rax, rax
-    jz      .up_err
-    mov     [rel st_stage_va], rax
+    js      .up_err
 
     ; Pass 0: Exact dry-run pre-sum across layers (0..63) and globals (64)
     xor     r13d, r13d
@@ -3862,19 +4976,19 @@ st_vfp6_upload_tp2:
     inc     rax
     mov     [rel st_slab_cnt], rax
 
-    ; Pass 1: Allocate exact HBM2 slabs on each rank and upload all slots!
+    ; Pass 1a: Allocate exact HBM2 slabs on ALL ranks first (identical sizes & per-rank order!)
 .up_alloc_ranks:
     xor     ebx, ebx
 .up_rk_lp:
     cmp     ebx, r12d
-    jae     .up_ok
+    jae     .up_assign_slots
     mov     edi, ebx
     call    gpu_set_active
 
     xor     ebp, ebp
 .up_sb_lp:
     cmp     rbp, [rel st_slab_cnt]
-    jae     .up_rk_up
+    jae     .up_rk_nxt
     lea     r8, [rel st_slab_sz]
     mov     rdi, [r8 + rbp*8]
     xor     esi, esi
@@ -3888,20 +5002,338 @@ st_vfp6_upload_tp2:
     mov     [r8 + rcx*8], rax
     inc     rbp
     jmp     .up_sb_lp
+.up_rk_nxt:
+    inc     ebx
+    jmp     .up_rk_lp
 
-.up_rk_up:
-    xor     r13d, r13d
-.up_u_lay:
+    ; Pass 1b: Pre-assign every GSLOT in exact canonical (lay=0..64, slot=0..15) order
+    ; so GSLOT_VA / GSLOT_QTYPE / GSLOT_SB & GDN ALPHA+BETA contiguity are 100% identical!
+    ; Also build st_order_tab for ascending (shard_idx, file_off) sequential NVMe access.
+.up_assign_slots:
+    xor     r13d, r13d                  ; lay = 0..64
+.up_as_lay:
     cmp     r13d, 65
-    jae     .up_rk_nxt
-    xor     r14d, r14d
+    jae     .up_sort_order
+    xor     r14d, r14d                  ; slot = 0..(15|3)
     mov     r15d, 16
     cmp     r13d, 64
-    jne     .up_u_sl
+    jne     .up_as_sl
     mov     r15d, 4
-.up_u_sl:
+.up_as_sl:
     cmp     r14d, r15d
-    jae     .up_u_lnxt
+    jae     .up_as_lnxt
+    mov     edi, r13d
+    mov     esi, r14d
+    mov     edx, r12d
+    call    _st_slot_info               ; rax=local_bytes, ecx=qtype, r8d=kind, r9d=local_sb
+    test    rax, rax
+    jz      .up_as_snxt
+    mov     [rsp + 0], rax              ; local_bytes
+    mov     [rsp + 8], ecx              ; qtype
+    mov     [rsp + 12], r8d             ; kind
+    mov     [rsp + 16], r9d             ; local_sb
+    imul    rax, r12
+    add     [rel st_total_up_bytes], rax
+
+    xor     ebx, ebx                    ; rank = 0..n_ranks-1
+.up_as_rk:
+    cmp     ebx, r12d
+    jae     .up_as_rec_order
+
+    ; Exact GDN ALPHA+BETA contiguity guard (48*5120*2 = 491,520 B)
+    cmp     r13d, 64
+    jae     .up_as_no_ab
+    mov     eax, r13d
+    and     eax, 3
+    cmp     eax, 3
+    je      .up_as_no_ab
+    cmp     r14d, SL_GDN_ALPHA
+    jne     .up_as_no_ab
+    mov     edi, ebx
+    mov     rsi, 491520
+    cmp     r12d, 1
+    jne     .up_as_ab_ok
+    mov     rsi, 983040
+.up_as_ab_ok:
+    call    _st_slab_ensure_room
+.up_as_no_ab:
+    ; --embed-host: allocate GL_EMBD ONCE on NUMA Node 0 pinned host memory & share with rank 1
+    cmp     dword [rel g_embed_host], 0
+    je      .up_as_vram
+    cmp     r13d, 64
+    jne     .up_as_vram
+    cmp     r14d, GL_EMBD
+    jne     .up_as_vram
+    test    ebx, ebx
+    jz      .up_as_eh_r0
+    lea     rsi, [rel st_gpu_embd]
+    lea     rdi, [rsi + GSLOT_SIZE]
+    mov     rax, [rsi + 0]
+    mov     [rdi + 0], rax
+    mov     rax, [rsi + 8]
+    mov     [rdi + 8], rax
+    jmp     .up_as_rknxt
+.up_as_eh_r0:
+    xor     edi, edi
+    call    gpu_set_active
+    mov     qword [rsp + 32], 1         ; Node 0
+    mov     eax, 238                    ; SYS_set_mempolicy
+    mov     edi, 2                      ; MPOL_BIND
+    lea     rsi, [rsp + 32]
+    mov     edx, 64
+    syscall
+    mov     rdi, [rsp + 0]              ; local_bytes
+    mov     rsi, (ST_GPU_ALLOC_SYSMEM | ST_GPU_ALLOC_CPU | ST_GPU_ALLOC_CACHED)
+    call    gpu_alloc
+    mov     rbp, rax
+    mov     eax, 238
+    xor     edi, edi                    ; MPOL_DEFAULT
+    xor     esi, esi
+    xor     edx, edx
+    syscall
+    mov     [rel st_embd_host_va], rbp
+    mov     rax, rbp
+    jmp     .up_as_set_gs
+.up_as_vram:
+    mov     edi, ebx
+    mov     rsi, [rsp + 0]
+    call    _st_slab_alloc
+.up_as_set_gs:
+    test    rax, rax
+    jz      .up_err
+    mov     rbp, rax                    ; gpu_va
+    mov     edi, ebx
+    mov     esi, r13d
+    mov     edx, r14d
+    call    _st_gslot_ptr
+    mov     [rax + GSLOT_VA], rbp
+    mov     ecx, [rsp + 8]
+    mov     [rax + GSLOT_QTYPE], ecx
+    mov     ecx, [rsp + 16]
+    mov     [rax + GSLOT_SB], ecx
+.up_as_rknxt:
+    inc     ebx
+    jmp     .up_as_rk
+
+.up_as_rec_order:
+    ; Append (shard_idx, lay, slot, file_off, pref_bytes) to st_order_tab
+    mov     eax, r13d
+    shl     eax, 4
+    add     eax, r14d
+    imul    eax, eax, 5
+    lea     rcx, [rel st_slot_map]
+    lea     rcx, [rcx + rax*4]
+    mov     edx, [rsp + 12]             ; kind
+    cmp     edx, 1
+    je      .up_ro_vfp6
+    cmp     edx, 2
+    je      .up_ro_i8
+    mov     eax, [rcx + ST_ROLE_FULL * 4]
+    shl     rax, 8
+    lea     rsi, [rel st_tensors]
+    add     rsi, rax
+    mov     r9, [rsi + TREC_NBYTES]
+    jmp     .up_ro_got
+.up_ro_vfp6:
+    mov     eax, [rcx + ST_ROLE_VFP6_LO4 * 4]
+    shl     rax, 8
+    lea     rsi, [rel st_tensors]
+    add     rsi, rax
+    mov     r9, [rsi + TREC_NBYTES]
+    mov     eax, [rcx + ST_ROLE_VFP6_HI2 * 4]
+    shl     rax, 8
+    lea     rdi, [rel st_tensors]
+    add     r9, [rdi + rax + TREC_NBYTES]
+    mov     eax, [rcx + ST_ROLE_SCALES * 4]
+    shl     rax, 8
+    add     r9, [rdi + rax + TREC_NBYTES]
+    jmp     .up_ro_got
+.up_ro_i8:
+    mov     eax, [rcx + ST_ROLE_I8_Q8 * 4]
+    shl     rax, 8
+    lea     rsi, [rel st_tensors]
+    add     rsi, rax
+    mov     r9, [rsi + TREC_NBYTES]
+    mov     eax, [rcx + ST_ROLE_SCALES * 4]
+    shl     rax, 8
+    lea     rdi, [rel st_tensors]
+    add     r9, [rdi + rax + TREC_NBYTES]
+.up_ro_got:
+    mov     r8d, [rsi + TREC_SHARD_IDX]
+    mov     r10, [rsi + TREC_DATA]
+    cmp     r8d, [rel st_shard_cnt]
+    jae     .up_ro_off_ok
+    lea     rdi, [rel st_shard_base]
+    mov     rdx, [rdi + r8*8]
+    cmp     r10, rdx
+    jb      .up_ro_off_ok
+    sub     r10, rdx                    ; file offset within shard
+.up_ro_off_ok:
+    mov     eax, [rel st_order_cnt]
+    cmp     eax, ST_MAX_ORDER_SLOTS
+    jae     .up_err
+    mov     edx, eax
+    inc     edx
+    mov     [rel st_order_cnt], edx
+    shl     rax, 5                      ; * ST_ORDER_STRIDE (32)
+    lea     rdi, [rel st_order_tab]
+    add     rdi, rax
+    mov     [rdi + 0], r8d              ; shard_idx
+    mov     [rdi + 4], r13w             ; lay
+    mov     [rdi + 6], r14w             ; slot
+    mov     [rdi + 8], r10              ; file_off
+    mov     [rdi + 16], r9              ; pref_bytes
+    mov     qword [rdi + 24], 0
+.up_as_snxt:
+    inc     r14d
+    jmp     .up_as_sl
+.up_as_lnxt:
+    inc     r13d
+    jmp     .up_as_lay
+
+    ; Stable insertion sort of st_order_tab by ascending (shard_idx, file_off)
+.up_sort_order:
+    mov     r15d, [rel st_order_cnt]
+    cmp     r15d, 2
+    jb      .up_start_pool
+    lea     r10, [rel st_order_tab]
+    mov     r13d, 1                     ; i = 1..n_order-1
+.up_so_i:
+    cmp     r13d, r15d
+    jae     .up_start_pool
+    mov     r11, r13
+    shl     r11, 5
+    mov     rax, [r10 + r11 + 0]        ; eax = key.shard_idx, hi32 = lay|slot
+    mov     rcx, [r10 + r11 + 8]        ; key.file_off
+    mov     rdx, [r10 + r11 + 16]       ; key.pref_bytes
+    mov     rsi, [r10 + r11 + 24]
+    mov     r14, r13                    ; j = i
+.up_so_j:
+    test    r14, r14
+    jz      .up_so_put
+    lea     r9, [r14 - 1]
+    shl     r9, 5
+    mov     r8d, [r10 + r9 + 0]
+    cmp     r8d, eax
+    jb      .up_so_put
+    ja      .up_so_sh
+    cmp     [r10 + r9 + 8], rcx
+    jbe     .up_so_put
+.up_so_sh:
+    mov     rdi, [r10 + r9 + 0]
+    mov     [r10 + r9 + 32], rdi
+    mov     rdi, [r10 + r9 + 8]
+    mov     [r10 + r9 + 40], rdi
+    mov     rdi, [r10 + r9 + 16]
+    mov     [r10 + r9 + 48], rdi
+    mov     rdi, [r10 + r9 + 24]
+    mov     [r10 + r9 + 56], rdi
+    dec     r14
+    jmp     .up_so_j
+.up_so_put:
+    shl     r14, 5
+    mov     [r10 + r14 + 0], rax
+    mov     [r10 + r14 + 8], rcx
+    mov     [r10 + r14 + 16], rdx
+    mov     [r10 + r14 + 24], rsi
+    inc     r13d
+    jmp     .up_so_i
+
+    ; Spawn transient parallel repack worker pool (joined before return; single-thread fallback on EAGAIN)
+.up_start_pool:
+    call    _st_pool_init
+
+    ; Pass 2: Upload in sequential shard/file-offset order, dispatching both ranks per tensor
+    ; while hot in L3/page cache, with SH_FULL single-pack dual-rank broadcast & async DMA!
+    mov     r15d, [rel st_order_cnt]
+    xor     ebp, ebp                    ; k = 0..n_order-1
+    test    r15d, r15d
+    jz      .up_ok
+    xor     edi, edi
+    mov     esi, r15d
+    call    _st_prefetch_order_entry
+.up_ord_lp:
+    cmp     ebp, r15d
+    jae     .up_ok
+    ; Bounded async POSIX_FADV_WILLNEED lookahead on next tensor (<= 16 MiB)
+    lea     edi, [ebp + 1]
+    mov     esi, r15d
+    call    _st_prefetch_order_entry
+
+    mov     rax, rbp
+    shl     rax, 5
+    lea     rcx, [rel st_order_tab]
+    movzx   r13d, word [rcx + rax + 4]  ; lay
+    movzx   r14d, word [rcx + rax + 6]  ; slot
+
+    mov     dword [rel st_bcast_active], 0
+    ; --embed-host GL_EMBD: rank 0 only (rank 1 shares rank 0's host VA)
+    cmp     dword [rel g_embed_host], 0
+    je      .up_chk_bcast
+    cmp     r13d, 64
+    jne     .up_chk_bcast
+    cmp     r14d, GL_EMBD
+    jne     .up_chk_bcast
+    xor     edi, edi
+    mov     esi, r13d
+    mov     edx, r14d
+    mov     ecx, r12d
+    call    _st_upload_one_slot
+    test    rax, rax
+    js      .up_err
+    jmp     .up_ord_nxt
+
+.up_chk_bcast:
+    ; Replicated SH_FULL under TP=2: pack ONCE into staging slot, DMA to BOTH GPUs!
+    cmp     r12d, 2
+    jne     .up_ord_ranks
+    mov     edi, r13d
+    mov     esi, r14d
+    call    _st_slot_shard_mode
+    cmp     eax, SH_FULL
+    jne     .up_ord_ranks
+    ; Guard against any rank-dependent TFLAG_NEG_EXP standalone tensor
+    mov     eax, r13d
+    shl     eax, 4
+    add     eax, r14d
+    imul    eax, eax, 5
+    lea     rcx, [rel st_slot_map]
+    mov     eax, [rcx + rax*4 + ST_ROLE_FULL * 4]
+    test    eax, eax
+    js      .up_do_bcast
+    shl     rax, 8
+    lea     rcx, [rel st_tensors]
+    test    dword [rcx + rax + TREC_FLAGS], TFLAG_NEG_EXP
+    jnz     .up_ord_ranks
+.up_do_bcast:
+    xor     edi, edi
+    mov     esi, r13d
+    mov     edx, r14d
+    call    _st_gslot_ptr
+    mov     rbx, [rax + GSLOT_VA]       ; va_r0
+    mov     edi, 1
+    mov     esi, r13d
+    mov     edx, r14d
+    call    _st_gslot_ptr
+    mov     rax, [rax + GSLOT_VA]       ; va_r1
+    sub     rax, rbx
+    mov     [rel st_bcast_delta], rax
+    mov     dword [rel st_bcast_active], 1
+    xor     edi, edi
+    mov     esi, r13d
+    mov     edx, r14d
+    mov     ecx, r12d
+    call    _st_upload_one_slot
+    mov     dword [rel st_bcast_active], 0
+    test    rax, rax
+    js      .up_err
+    jmp     .up_ord_nxt
+
+.up_ord_ranks:
+    xor     ebx, ebx
+.up_or_lp:
+    cmp     ebx, r12d
+    jae     .up_ord_nxt
     mov     edi, ebx
     mov     esi, r13d
     mov     edx, r14d
@@ -3909,17 +5341,23 @@ st_vfp6_upload_tp2:
     call    _st_upload_one_slot
     test    rax, rax
     js      .up_err
-    inc     r14d
-    jmp     .up_u_sl
-.up_u_lnxt:
-    inc     r13d
-    jmp     .up_u_lay
-
-.up_rk_nxt:
     inc     ebx
-    jmp     .up_rk_lp
+    jmp     .up_or_lp
+
+.up_ord_nxt:
+    inc     ebp
+    jmp     .up_ord_lp
 
 .up_ok:
+    mov     dword [rel st_bcast_active], 0
+    call    _st_pool_destroy
+    call    _st_stage_drain_all
+    test    rax, rax
+    js      .up_err_drained
+    cmp     dword [rel st_dma_err], 0
+    jne     .up_err_drained
+    lea     edi, [r12d - 1]
+    call    gpu_set_active
     ; Validate all mandatory global & 64-layer weight slots are present (never launch GPU kernels on va=0!)
     xor     ebx, ebx
 .up_val_rk:
@@ -3986,8 +5424,16 @@ st_vfp6_upload_tp2:
     xor     eax, eax
     jmp     .up_ret
 .up_err:
+    mov     dword [rel st_bcast_active], 0
+    call    _st_pool_destroy
+    call    _st_stage_drain_all
+.up_err_drained:
+    lea     edi, [r12d - 1]
+    call    gpu_set_active
+.up_err_early:
     mov     rax, -1
 .up_ret:
+    add     rsp, 40
     pop     r15
     pop     r14
     pop     r13
@@ -4182,446 +5628,558 @@ _st_pack_2d_rd32:
 .p2d_loc_col:
     shr     edx, 1
 .p2d_loc_ok:
-    mov     [rsp + 72], eax
-    mov     [rsp + 76], edx
+    mov     [rsp + 72], eax             ; M_tiles_loc
+    mov     [rsp + 76], edx             ; n_sb_loc
 
-    mov     dword [rsp + 112], 0
-.p2d_bm_lp:
-    mov     eax, [rsp + 112]
-    cmp     eax, [rsp + 72]
-    jae     .p2d_flush
+    ; Populate shared read-only job descriptor for parallel zero-imul RD32 tile packer
+    mov     rcx, [rsp + 0]
+    mov     [rel st_job_src_a], rcx
+    mov     rcx, [rsp + 8]
+    mov     [rel st_job_src_b], rcx
+    mov     rcx, [rsp + 16]
+    mov     [rel st_job_src_c], rcx
+    mov     rcx, [rsp + 24]
+    mov     [rel st_job_stride_a], rcx
+    mov     rcx, [rsp + 32]
+    mov     [rel st_job_stride_b], rcx
+    mov     rcx, [rsp + 40]
+    mov     [rel st_job_stride_c], rcx
+    mov     [rel st_job_m_tiles_loc], eax
+    mov     [rel st_job_n_sb_loc], edx
+    mov     ecx, [rsp + 80]
+    mov     [rel st_job_row_base], ecx
+    mov     ecx, [rsp + 84]
+    mov     [rel st_job_tile_bytes], ecx
+    mov     ecx, [rsp + 88]
+    mov     [rel st_job_is_i8], ecx
+    mov     ecx, [rsp + 92]
+    mov     [rel st_job_is_i8_sgn], ecx
+    mov     ecx, [rsp + 96]
+    mov     [rel st_job_shard_mode], ecx
+    mov     ecx, [rsp + 100]
+    mov     [rel st_job_rank], ecx
+    mov     ecx, [rsp + 104]
+    mov     [rel st_job_is_hf_vperm], ecx
 
-    mov     ebx, [rsp + 96]
-    cmp     ebx, SH_FULL
-    je      .p2d_bm_mapped
-    cmp     ebx, SH_COL_HALF
-    je      .p2d_bm_mapped
-    cmp     ebx, SH_COL_VPERM
-    je      .p2d_bm_mapped
-    cmp     ebx, SH_ROW_HALF
-    je      .p2d_bm_rh
-    cmp     ebx, SH_FRSPEC_EO
-    je      .p2d_bm_eo
-    cmp     ebx, SH_ROW_VPERM
-    je      .p2d_bm_rvp
-    cmp     ebx, SH_QKV_VPERM
-    je      .p2d_bm_qkvp
-.p2d_bm_rh:
+    ; Precompute integer group divisors ONCE per tensor (zero div inside hot loop!)
+    mov     r8d, eax                    ; M_tiles_loc
+    mov     r9d, edx                    ; n_sb_loc
+    xor     edx, edx
+    mov     ecx, 3
+    div     ecx
+    mov     [rel st_job_m_div3], eax
+    mov     eax, r8d
+    xor     edx, edx
+    mov     ecx, 5
+    div     ecx
+    mov     [rel st_job_m_div5], eax
+    mov     eax, r9d
+    xor     edx, edx
+    mov     ecx, 3
+    div     ecx
+    mov     [rel st_job_sb_div3], eax
+
+    mov     eax, r8d
+    imul    rax, r9                     ; total_tiles = M_tiles_loc * n_sb_loc
+    test    rax, rax
+    jz      .p2d_ok
+    mov     r12, rax                    ; total_tiles
+
+    cmp     dword [rsp + 108], 0
+    je      .p2d_vram_batches
+
+    ; Direct --embed-host sysmem pack: pack entire embedding table across all worker threads!
+    mov     qword [rel st_job_base_tile], 0
+    mov     rax, [rsp + 48]
+    mov     [rel st_job_dst_base], rax
+    mov     edi, ST_JOB_P2D
+    mov     rsi, r12
+    mov     edx, ST_PAR_TILE_MIN
+    call    _st_pool_run
+    sfence
+    jmp     .p2d_ok
+
+.p2d_vram_batches:
+    mov     rax, [rel st_stage_slot_sz]
+    xor     edx, edx
+    mov     ecx, [rsp + 84]             ; tile_bytes (6400 or 8448)
+    div     rcx
+    test    rax, rax
+    jz      .p2d_err
+    mov     r13, rax                    ; max_tiles_per_slot
+    xor     r14, r14                    ; t_cur = 0
+    mov     rbx, [rsp + 48]             ; cur_gpu_va
+.p2d_bat_lp:
+    cmp     r14, r12
+    jae     .p2d_ok
+    mov     r15, r12
+    sub     r15, r14
+    cmp     r15, r13
+    cmova   r15, r13                    ; batch_tiles
+    mov     [rel st_job_base_tile], r14
+    mov     rax, [rel st_stage_va]
+    mov     [rel st_job_dst_base], rax
+    mov     edi, ST_JOB_P2D
+    mov     rsi, r15
+    mov     edx, ST_PAR_TILE_MIN
+    call    _st_pool_run
+    mov     eax, [rsp + 84]
+    imul    rax, r15                    ; batch_bytes
+    mov     [rsp + 56], rax
+    mov     edi, [rsp + 100]            ; rank
+    mov     rsi, rbx
+    mov     rdx, rax
+    call    _st_stage_flush_and_advance
+    test    rax, rax
+    js      .p2d_err
+    add     rbx, [rsp + 56]
+    add     r14, r15
+    jmp     .p2d_bat_lp
+
+.p2d_ok:
+    xor     eax, eax
+    jmp     .p2d_ret
+.p2d_err:
+    mov     rax, -1
+.p2d_ret:
+    add     rsp, 136
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ============================================================================
+; Internal: Parallel Zero-imul Sequential-Row RD32 Tile Packer Worker
+;   Packs batch-relative tile slice [t_start=rdi .. t_end=rsi) into st_job_dst_base.
+;   Reads source rows r = 0..31 strictly sequentially (using involution property of
+;   st_wrow_lut: st_wrow_lut[st_wrow_lut[r]] == r) with all 8 sub-blocks + 4 scale
+;   groups per row packed in a single cache-line sweep (32 iters vs 384, 3 vs 512 imuls!).
+;   100% bit-exact to scalar baseline for VFP6 and INT8 (signed/unsigned) across all modes.
+; ============================================================================
+_st_p2d_worker:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 120                    ; 6 pushes (48) + ret (8) + 120 = 176 (16B aligned)
+    mov     rax, rsi
+    sub     rax, rdi
+    jz      .pw_ret
+    mov     [rsp + 0], rax              ; rem_tiles
+    mov     ecx, [rel st_job_tile_bytes]
+    mov     [rsp + 104], ecx
+    mov     rax, rdi
+    imul    rax, rcx
+    add     rax, [rel st_job_dst_base]
+    mov     [rsp + 8], rax              ; dst_tile_ptr
+
+    mov     rax, [rel st_job_stride_a]
+    mov     [rsp + 72], rax
+    mov     rax, [rel st_job_stride_b]
+    mov     [rsp + 80], rax
+    mov     rax, [rel st_job_stride_c]
+    mov     [rsp + 88], rax
+    mov     eax, [rel st_job_is_i8]
+    mov     [rsp + 96], eax
+    mov     eax, [rel st_has_avx2]
+    mov     [rsp + 100], eax
+    mov     ecx, [rel st_job_n_sb_loc]
+    mov     [rsp + 108], ecx
+
+    ; Decompose starting global linear tile index (base_tile + t_start) -> (bm_loc, sb_loc)
+    mov     rax, [rel st_job_base_tile]
+    add     rax, rdi
+    xor     edx, edx
+    div     rcx
+    mov     [rsp + 16], eax             ; bm_loc
+    mov     [rsp + 20], edx             ; sb_loc
+
+    ; Preload INT8 XOR mask once if INT8
+    cmp     dword [rsp + 96], 0
+    je      .pw_new_bm
     cmp     dword [rsp + 100], 0
-    je      .p2d_bm_mapped
-    add     eax, [rsp + 72]
-    jmp     .p2d_bm_mapped
-.p2d_bm_eo:
+    jne     .pw_init_ymm7
+    pxor    xmm7, xmm7
+    cmp     dword [rel st_job_is_i8_sgn], 0
+    je      .pw_new_bm
+    movdqa  xmm7, [rel st_xor_i8]
+    jmp     .pw_new_bm
+.pw_init_ymm7:
+    vpxor   ymm7, ymm7, ymm7
+    cmp     dword [rel st_job_is_i8_sgn], 0
+    je      .pw_new_bm
+    vbroadcasti128 ymm7, [rel st_xor_i8]
+
+.pw_new_bm:
+    ; Map bm_loc -> tile_row_base and compute row_base_a/b/c ONCE per bm_loc!
+    mov     eax, [rsp + 16]             ; bm_loc
+    mov     ebx, [rel st_job_shard_mode]
+    cmp     ebx, SH_FULL
+    je      .pw_bm_mapped
+    cmp     ebx, SH_COL_HALF
+    je      .pw_bm_mapped
+    cmp     ebx, SH_COL_VPERM
+    je      .pw_bm_mapped
+    cmp     ebx, SH_ROW_HALF
+    je      .pw_bm_rh
+    cmp     ebx, SH_FRSPEC_EO
+    je      .pw_bm_eo
+    cmp     ebx, SH_ROW_VPERM
+    je      .pw_bm_rvp
+    cmp     ebx, SH_QKV_VPERM
+    je      .pw_bm_qkvp
+.pw_bm_rh:
+    cmp     dword [rel st_job_rank], 0
+    je      .pw_bm_mapped
+    add     eax, [rel st_job_m_tiles_loc]
+    jmp     .pw_bm_mapped
+.pw_bm_eo:
     shl     eax, 1
-    add     eax, [rsp + 100]
-    jmp     .p2d_bm_mapped
-.p2d_bm_rvp:
-    cmp     dword [rsp + 104], 0
-    je      .p2d_bm_rvp_gguf
+    add     eax, [rel st_job_rank]
+    jmp     .pw_bm_mapped
+.pw_bm_rvp:
+    cmp     dword [rel st_job_is_hf_vperm], 0
+    je      .pw_bm_rvp_gguf
     mov     ecx, eax
     shr     ecx, 2
     and     eax, 3
     lea     r9, [rel st_hfv_lut]
     movzx   edx, byte [r9 + rcx]
-    imul    ecx, dword [rsp + 100], 24
+    imul    ecx, dword [rel st_job_rank], 24
     add     edx, ecx
     shl     edx, 2
     add     eax, edx
-    jmp     .p2d_bm_mapped
-.p2d_bm_rvp_gguf:
-    mov     eax, [rsp + 72]
-    xor     edx, edx
-    mov     r9d, 3
-    div     r9d
-    mov     r9d, eax
-    mov     eax, [rsp + 112]
+    jmp     .pw_bm_mapped
+.pw_bm_rvp_gguf:
+    mov     r9d, [rel st_job_m_div3]
     xor     edx, edx
     div     r9d
     shl     eax, 1
-    add     eax, [rsp + 100]
+    add     eax, [rel st_job_rank]
     imul    eax, r9d
     add     eax, edx
-    jmp     .p2d_bm_mapped
-.p2d_bm_qkvp:
-    cmp     dword [rsp + 104], 0
-    je      .p2d_bm_qkvp_gguf
+    jmp     .pw_bm_mapped
+.pw_bm_qkvp:
+    cmp     dword [rel st_job_is_hf_vperm], 0
+    je      .pw_bm_qkvp_gguf
     cmp     eax, 32
-    jae     .p2d_bm_qkv_k
-    mov     ecx, [rsp + 100]
+    jae     .pw_bm_qkv_k
+    mov     ecx, [rel st_job_rank]
     shl     ecx, 5
     add     eax, ecx
-    jmp     .p2d_bm_mapped
-.p2d_bm_qkv_k:
+    jmp     .pw_bm_mapped
+.pw_bm_qkv_k:
     cmp     eax, 64
-    jae     .p2d_bm_qkv_v
-    mov     ecx, [rsp + 100]
+    jae     .pw_bm_qkv_v
+    mov     ecx, [rel st_job_rank]
     shl     ecx, 5
     lea     eax, [eax + ecx + 32]
-    jmp     .p2d_bm_mapped
-.p2d_bm_qkv_v:
+    jmp     .pw_bm_mapped
+.pw_bm_qkv_v:
     sub     eax, 64
     mov     ecx, eax
     shr     ecx, 2
     and     eax, 3
     lea     r9, [rel st_hfv_lut]
     movzx   edx, byte [r9 + rcx]
-    imul    ecx, dword [rsp + 100], 24
+    imul    ecx, dword [rel st_job_rank], 24
     add     edx, ecx
     shl     edx, 2
     lea     eax, [eax + edx + 128]
-    jmp     .p2d_bm_mapped
-.p2d_bm_qkvp_gguf:
-    mov     eax, [rsp + 72]
-    xor     edx, edx
-    mov     r9d, 5
-    div     r9d
-    mov     r9d, eax
-    mov     eax, [rsp + 112]
+    jmp     .pw_bm_mapped
+.pw_bm_qkvp_gguf:
+    mov     r9d, [rel st_job_m_div5]
     xor     edx, edx
     div     r9d
     shl     eax, 1
-    add     eax, [rsp + 100]
+    add     eax, [rel st_job_rank]
     imul    eax, r9d
     add     eax, edx
 
-.p2d_bm_mapped:
+.pw_bm_mapped:
     shl     eax, 5
-    add     eax, [rsp + 80]
-    mov     [rsp + 120], eax
+    add     eax, [rel st_job_row_base]
+    mov     ecx, eax                    ; zero-extended u64 tile_row_base in rcx
+    mov     rax, rcx
+    imul    rax, [rsp + 72]
+    add     rax, [rel st_job_src_a]
+    mov     [rsp + 32], rax             ; row_base_a
+    mov     rax, rcx
+    imul    rax, [rsp + 88]
+    add     rax, [rel st_job_src_c]
+    mov     [rsp + 48], rax             ; row_base_c
+    cmp     dword [rsp + 96], 0
+    jne     .pw_tile_lp
+    mov     rax, rcx
+    imul    rax, [rsp + 80]
+    add     rax, [rel st_job_src_b]
+    mov     [rsp + 40], rax             ; row_base_b
 
-    mov     dword [rsp + 116], 0
-.p2d_sb_lp:
-    mov     eax, [rsp + 116]
-    cmp     eax, [rsp + 76]
-    jae     .p2d_bm_nxt
-
-    cmp     dword [rsp + 108], 0
-    je      .p2d_stage_chk
-    mov     rax, [rsp + 48]
-    mov     [rsp + 128], rax
-    jmp     .p2d_pack_tile
-
-.p2d_stage_chk:
-    mov     r10, [rsp + 56]
-    mov     r11d, [rsp + 84]
-    lea     rax, [r10 + r11]
-    cmp     rax, ST_STAGE_BYTES
-    jbe     .p2d_stage_ok
-    sfence
-    mov     rdi, [rsp + 48]
-    mov     rsi, [rel st_stage_va]
-    mov     rdx, r10
-    call    gpu_dma_copy
-    mov     r10, [rsp + 56]
-    add     [rsp + 48], r10
-    mov     qword [rsp + 56], 0
-    xor     r10d, r10d
-.p2d_stage_ok:
-    mov     rax, [rel st_stage_va]
-    add     rax, r10
-    mov     [rsp + 128], rax
-
-.p2d_pack_tile:
-    cmp     dword [rsp + 88], 0
-    jne     .p2d_do_i8
-
-    ; --- Pack ONE VFP6 RD32 Tile (6,400 B) ---
-    xor     r12d, r12d
-.p2d_v_sub:
-    cmp     r12d, 8
-    jae     .p2d_v_sc
-    mov     ebx, [rsp + 96]
+.pw_tile_lp:
+    ; Map sb_loc -> (r12=r13_0, r13=r13_1) for sub 0..3 / 4..7 and (rcx=sg_0, rdx=sg_1) for grp 0..1 / 2..3
+    mov     eax, [rsp + 20]             ; sb_loc
+    mov     ebx, [rel st_job_shard_mode]
     cmp     ebx, SH_COL_HALF
-    je      .p2d_vs_ch
+    je      .pw_sb_ch
     cmp     ebx, SH_COL_VPERM
-    je      .p2d_vs_cvp
-    mov     r13d, [rsp + 116]
-    shl     r13d, 3
-    add     r13d, r12d
-    jmp     .p2d_vs_ok
-.p2d_vs_ch:
-    mov     r13d, [rsp + 116]
-    cmp     dword [rsp + 100], 0
-    je      .p2d_vs_ch0
-    add     r13d, [rsp + 76]
-.p2d_vs_ch0:
-    shl     r13d, 3
-    add     r13d, r12d
-    jmp     .p2d_vs_ok
-.p2d_vs_cvp:
-    cmp     dword [rsp + 104], 0
-    je      .p2d_vs_cvp_gguf
-    mov     ecx, [rsp + 116]
-    shl     ecx, 1
-    mov     edx, r12d
-    shr     edx, 2
-    add     ecx, edx
+    je      .pw_sb_cvp
+.pw_sb_contig:
+    mov     r12d, eax
+    shl     r12, 3                      ; r13_0 = sb * 8
+    lea     r13, [r12 + 4]              ; r13_1 = sb * 8 + 4
+    mov     ecx, eax
+    shl     rcx, 2                      ; sg_0 = sb * 4
+    lea     rdx, [rcx + 2]              ; sg_1 = sb * 4 + 2
+    jmp     .pw_sb_ready
+.pw_sb_ch:
+    cmp     dword [rel st_job_rank], 0
+    je      .pw_sb_contig
+    add     eax, [rsp + 108]
+    jmp     .pw_sb_contig
+.pw_sb_cvp:
+    cmp     dword [rel st_job_is_hf_vperm], 0
+    je      .pw_sb_cvp_gguf
+    shl     eax, 1                      ; sb_loc * 2
     lea     r9, [rel st_hfv_lut]
-    movzx   r13d, byte [r9 + rcx]
-    imul    ecx, dword [rsp + 100], 24
-    add     r13d, ecx
-    shl     r13d, 2
-    mov     edx, r12d
-    and     edx, 3
-    add     r13d, edx
-    jmp     .p2d_vs_ok
-.p2d_vs_cvp_gguf:
-    mov     eax, [rsp + 76]
-    xor     edx, edx
-    mov     r9d, 3
-    div     r9d
-    mov     r9d, eax
-    mov     eax, [rsp + 116]
+    imul    r8d, dword [rel st_job_rank], 24
+    movzx   r12d, byte [r9 + rax]
+    add     r12d, r8d                   ; h0
+    movzx   r13d, byte [r9 + rax + 1]
+    add     r13d, r8d                   ; h1
+    lea     rcx, [r12 * 2]              ; sg_0 = h0 * 2
+    lea     rdx, [r13 * 2]              ; sg_1 = h1 * 2
+    shl     r12, 2                      ; r13_0 = h0 * 4
+    shl     r13, 2                      ; r13_1 = h1 * 4
+    jmp     .pw_sb_ready
+.pw_sb_cvp_gguf:
+    mov     r9d, [rel st_job_sb_div3]
     xor     edx, edx
     div     r9d
     shl     eax, 1
-    add     eax, [rsp + 100]
+    add     eax, [rel st_job_rank]
     imul    eax, r9d
     add     eax, edx
-    shl     eax, 3
-    lea     r13d, [eax + r12d]
-.p2d_vs_ok:
-    mov     r14, r13
-    shl     r14, 4
-    add     r14, [rsp + 0]
-    mov     r15, r13
-    shl     r15, 3
-    add     r15, [rsp + 8]
+    jmp     .pw_sb_contig
 
-    imul    eax, r12d, 768
-    mov     rdi, [rsp + 128]
-    add     rdi, rax                    ; dst_lo4 = tile + sub*768
-    lea     rsi, [rdi + 512]            ; dst_hi2 = tile + sub*768 + 512
-    mov     r8, [rsp + 24]
-    mov     r9, [rsp + 32]
-    mov     ebp, [rsp + 120]
+.pw_sb_ready:
+    mov     rbp, [rsp + 8]              ; dst_tile_ptr
     lea     r10, [rel st_wrow_lut]
+    cmp     dword [rsp + 96], 0
+    jne     .pw_do_i8
+
+    ; --- Pack ONE VFP6 RD32 Tile (6,400 B): 32 sequential source rows, 0 imuls! ---
+    mov     rax, [rsp + 48]             ; row_base_c
+    lea     rsi, [rax + rcx*2]
+    lea     rdi, [rax + rdx*2]
+    mov     [rsp + 56], rsi             ; r_sc0
+    mov     [rsp + 64], rdi             ; r_sc1
+    mov     rax, [rsp + 40]             ; row_base_b
+    lea     r14, [rax + r12*8]          ; r_hi0
+    lea     r15, [rax + r13*8]          ; r_hi1
+    mov     rax, [rsp + 32]             ; row_base_a
+    shl     r12, 4
+    shl     r13, 4
+    add     r12, rax                    ; r_lo0
+    add     r13, rax                    ; r_lo1
+    mov     r8, [rsp + 72]              ; stride_a
+    mov     r9, [rsp + 80]              ; stride_b
     xor     ebx, ebx
-.p2d_v_slot:
-    movzx   eax, byte [r10 + rbx]
-    add     eax, ebp
+.pw_v_row:
+    movzx   eax, byte [r10 + rbx]       ; slot = st_wrow_lut[r] (involution!)
     mov     rcx, rax
-    imul    rcx, r8
-    movdqu  xmm0, [r14 + rcx]
-    movdqu  [rdi], xmm0
-    imul    rax, r9
-    mov     rcx, [r15 + rax]
-    mov     [rsi + rbx*8], rcx
-    add     rdi, 16
+    shl     rcx, 4
+    lea     rdi, [rbp + rcx]            ; dst_lo = tile + slot*16
+    movdqu  xmm0, [r12 + 0]
+    movdqu  xmm1, [r12 + 16]
+    movdqu  xmm2, [r12 + 32]
+    movdqu  xmm3, [r12 + 48]
+    movdqu  [rdi + 0], xmm0
+    movdqu  [rdi + 768], xmm1
+    movdqu  [rdi + 1536], xmm2
+    movdqu  [rdi + 2304], xmm3
+    movdqu  xmm0, [r13 + 0]
+    movdqu  xmm1, [r13 + 16]
+    movdqu  xmm2, [r13 + 32]
+    movdqu  xmm3, [r13 + 48]
+    movdqu  [rdi + 3072], xmm0
+    movdqu  [rdi + 3840], xmm1
+    movdqu  [rdi + 4608], xmm2
+    movdqu  [rdi + 5376], xmm3
+
+    lea     rdi, [rbp + rax*8 + 512]    ; dst_hi = tile + 512 + slot*8
+    mov     rcx, [r14 + 0]
+    mov     rdx, [r14 + 8]
+    mov     [rdi + 0], rcx
+    mov     [rdi + 768], rdx
+    mov     rcx, [r14 + 16]
+    mov     rdx, [r14 + 24]
+    mov     [rdi + 1536], rcx
+    mov     [rdi + 2304], rdx
+    mov     rcx, [r15 + 0]
+    mov     rdx, [r15 + 8]
+    mov     [rdi + 3072], rcx
+    mov     [rdi + 3840], rdx
+    mov     rcx, [r15 + 16]
+    mov     rdx, [r15 + 24]
+    mov     [rdi + 4608], rcx
+    mov     [rdi + 5376], rdx
+
+    mov     rsi, [rsp + 56]
+    mov     rdi, [rsp + 64]
+    movzx   ecx, word [rsi + 0]
+    movzx   edx, word [rsi + 2]
+    mov     [rbp + rax*2 + 6144], cx
+    mov     [rbp + rax*2 + 6208], dx
+    movzx   ecx, word [rdi + 0]
+    movzx   edx, word [rdi + 2]
+    mov     [rbp + rax*2 + 6272], cx
+    mov     [rbp + rax*2 + 6336], dx
+    mov     rcx, [rsp + 88]             ; stride_c
+    add     rsi, rcx
+    add     rdi, rcx
+    mov     [rsp + 56], rsi
+    mov     [rsp + 64], rdi
+
+    add     r12, r8
+    add     r13, r8
+    add     r14, r9
+    add     r15, r9
     inc     ebx
     cmp     ebx, 32
-    jb      .p2d_v_slot
-    inc     r12d
-    jmp     .p2d_v_sub
+    jb      .pw_v_row
+    jmp     .pw_tile_nxt
 
-.p2d_v_sc:
-    mov     rdi, [rsp + 128]
-    add     rdi, 6144
-    jmp     .p2d_pack_scales
-
-    ; --- Pack ONE INT8 g=64 RD32 Tile (8,448 B) ---
-.p2d_do_i8:
-    pxor    xmm7, xmm7
-    cmp     dword [rsp + 92], 0
-    je      .p2d_i8_nox
-    movdqa  xmm7, [rel st_xor_i8]
-.p2d_i8_nox:
-    xor     r12d, r12d
-.p2d_i_sub:
-    cmp     r12d, 8
-    jae     .p2d_i_sc
-    mov     ebx, [rsp + 96]
-    cmp     ebx, SH_COL_HALF
-    je      .p2d_is_ch
-    cmp     ebx, SH_COL_VPERM
-    je      .p2d_is_cvp
-    mov     r13d, [rsp + 116]
-    shl     r13d, 3
-    add     r13d, r12d
-    jmp     .p2d_is_ok
-.p2d_is_ch:
-    mov     r13d, [rsp + 116]
-    cmp     dword [rsp + 100], 0
-    je      .p2d_is_ch0
-    add     r13d, [rsp + 76]
-.p2d_is_ch0:
-    shl     r13d, 3
-    add     r13d, r12d
-    jmp     .p2d_is_ok
-.p2d_is_cvp:
-    cmp     dword [rsp + 104], 0
-    je      .p2d_is_cvp_gguf
-    mov     ecx, [rsp + 116]
-    shl     ecx, 1
-    mov     edx, r12d
-    shr     edx, 2
-    add     ecx, edx
-    lea     r9, [rel st_hfv_lut]
-    movzx   r13d, byte [r9 + rcx]
-    imul    ecx, dword [rsp + 100], 24
-    add     r13d, ecx
-    shl     r13d, 2
-    mov     edx, r12d
-    and     edx, 3
-    add     r13d, edx
-    jmp     .p2d_is_ok
-.p2d_is_cvp_gguf:
-    mov     eax, [rsp + 76]
-    xor     edx, edx
-    mov     r9d, 3
-    div     r9d
-    mov     r9d, eax
-    mov     eax, [rsp + 116]
-    xor     edx, edx
-    div     r9d
-    shl     eax, 1
-    add     eax, [rsp + 100]
-    imul    eax, r9d
-    add     eax, edx
-    shl     eax, 3
-    lea     r13d, [eax + r12d]
-.p2d_is_ok:
-    mov     r14, r13
-    shl     r14, 5
-    add     r14, [rsp + 0]
-
-    mov     eax, r12d
-    shl     eax, 10
-    mov     rdi, [rsp + 128]
-    add     rdi, rax
-    mov     r8, [rsp + 24]
-    mov     ebp, [rsp + 120]
-    lea     r10, [rel st_wrow_lut]
+    ; --- Pack ONE INT8 g=64 RD32 Tile (8,448 B): 32 sequential source rows, 0 imuls! ---
+.pw_do_i8:
+    mov     rax, [rsp + 48]             ; row_base_c
+    lea     r14, [rax + rcx*2]          ; r_sc0
+    lea     r15, [rax + rdx*2]          ; r_sc1
+    mov     rax, [rsp + 32]             ; row_base_a
+    shl     r12, 5
+    shl     r13, 5
+    add     r12, rax                    ; r_q0
+    add     r13, rax                    ; r_q1
+    mov     r8, [rsp + 72]              ; stride_a
+    mov     r9, [rsp + 88]              ; stride_c
     xor     ebx, ebx
-.p2d_i_slot:
+    cmp     dword [rsp + 100], 0
+    je      .pw_i8_sse2
+.pw_i8_avx2:
     movzx   eax, byte [r10 + rbx]
-    add     eax, ebp
-    imul    rax, r8
-    movdqu  xmm0, [r14 + rax]
-    movdqu  xmm1, [r14 + rax + 16]
+    mov     rcx, rax
+    shl     rcx, 5
+    lea     rdi, [rbp + rcx]            ; dst_q = tile + slot*32
+    vmovdqu ymm0, [r12 + 0]
+    vmovdqu ymm1, [r12 + 32]
+    vmovdqu ymm2, [r12 + 64]
+    vmovdqu ymm3, [r12 + 96]
+    vpxor   ymm0, ymm0, ymm7
+    vpxor   ymm1, ymm1, ymm7
+    vpxor   ymm2, ymm2, ymm7
+    vpxor   ymm3, ymm3, ymm7
+    vmovdqu [rdi + 0], ymm0
+    vmovdqu [rdi + 1024], ymm1
+    vmovdqu [rdi + 2048], ymm2
+    vmovdqu [rdi + 3072], ymm3
+    vmovdqu ymm0, [r13 + 0]
+    vmovdqu ymm1, [r13 + 32]
+    vmovdqu ymm2, [r13 + 64]
+    vmovdqu ymm3, [r13 + 96]
+    vpxor   ymm0, ymm0, ymm7
+    vpxor   ymm1, ymm1, ymm7
+    vpxor   ymm2, ymm2, ymm7
+    vpxor   ymm3, ymm3, ymm7
+    vmovdqu [rdi + 4096], ymm0
+    vmovdqu [rdi + 5120], ymm1
+    vmovdqu [rdi + 6144], ymm2
+    vmovdqu [rdi + 7168], ymm3
+    movzx   ecx, word [r14 + 0]
+    movzx   edx, word [r14 + 2]
+    mov     [rbp + rax*2 + 8192], cx
+    mov     [rbp + rax*2 + 8256], dx
+    movzx   ecx, word [r15 + 0]
+    movzx   edx, word [r15 + 2]
+    mov     [rbp + rax*2 + 8320], cx
+    mov     [rbp + rax*2 + 8384], dx
+    add     r12, r8
+    add     r13, r8
+    add     r14, r9
+    add     r15, r9
+    inc     ebx
+    cmp     ebx, 32
+    jb      .pw_i8_avx2
+    jmp     .pw_tile_nxt
+
+.pw_i8_sse2:
+    movzx   eax, byte [r10 + rbx]
+    mov     rcx, rax
+    shl     rcx, 5
+    lea     rdi, [rbp + rcx]
+%assign _st_s 0
+%rep 4
+    movdqu  xmm0, [r12 + _st_s * 32]
+    movdqu  xmm1, [r12 + _st_s * 32 + 16]
     pxor    xmm0, xmm7
     pxor    xmm1, xmm7
-    movdqu  [rdi], xmm0
-    movdqu  [rdi + 16], xmm1
-    add     rdi, 32
+    movdqu  [rdi + _st_s * 1024], xmm0
+    movdqu  [rdi + _st_s * 1024 + 16], xmm1
+%assign _st_s _st_s + 1
+%endrep
+%assign _st_s 0
+%rep 4
+    movdqu  xmm0, [r13 + _st_s * 32]
+    movdqu  xmm1, [r13 + _st_s * 32 + 16]
+    pxor    xmm0, xmm7
+    pxor    xmm1, xmm7
+    movdqu  [rdi + (_st_s + 4) * 1024], xmm0
+    movdqu  [rdi + (_st_s + 4) * 1024 + 16], xmm1
+%assign _st_s _st_s + 1
+%endrep
+    movzx   ecx, word [r14 + 0]
+    movzx   edx, word [r14 + 2]
+    mov     [rbp + rax*2 + 8192], cx
+    mov     [rbp + rax*2 + 8256], dx
+    movzx   ecx, word [r15 + 0]
+    movzx   edx, word [r15 + 2]
+    mov     [rbp + rax*2 + 8320], cx
+    mov     [rbp + rax*2 + 8384], dx
+    add     r12, r8
+    add     r13, r8
+    add     r14, r9
+    add     r15, r9
     inc     ebx
     cmp     ebx, 32
-    jb      .p2d_i_slot
-    inc     r12d
-    jmp     .p2d_i_sub
+    jb      .pw_i8_sse2
 
-.p2d_i_sc:
-    mov     rdi, [rsp + 128]
-    add     rdi, 8192
+.pw_tile_nxt:
+    mov     eax, [rsp + 104]
+    add     [rsp + 8], rax
+    dec     qword [rsp + 0]
+    jz      .pw_exit
+    mov     eax, [rsp + 20]
+    inc     eax
+    cmp     eax, [rsp + 108]
+    jb      .pw_same_bm
+    mov     dword [rsp + 20], 0
+    inc     dword [rsp + 16]
+    jmp     .pw_new_bm
+.pw_same_bm:
+    mov     [rsp + 20], eax
+    jmp     .pw_tile_lp
 
-    ; --- Shared Scale Packer (4 groups x 32 slots x 2B = 256 B) ---
-.p2d_pack_scales:
-    mov     r8, [rsp + 40]
-    mov     ebp, [rsp + 120]
-    lea     r10, [rel st_wrow_lut]
-    xor     r12d, r12d
-.p2d_sc_grp:
-    cmp     r12d, 4
-    jae     .p2d_tile_done
-    mov     ebx, [rsp + 96]
-    cmp     ebx, SH_COL_HALF
-    je      .p2d_sg_ch
-    cmp     ebx, SH_COL_VPERM
-    je      .p2d_sg_cvp
-    mov     r13d, [rsp + 116]
-    shl     r13d, 2
-    add     r13d, r12d
-    jmp     .p2d_sg_ok
-.p2d_sg_ch:
-    mov     r13d, [rsp + 116]
+.pw_exit:
+    cmp     dword [rsp + 96], 0
+    je      .pw_ret
     cmp     dword [rsp + 100], 0
-    je      .p2d_sg_ch0
-    add     r13d, [rsp + 76]
-.p2d_sg_ch0:
-    shl     r13d, 2
-    add     r13d, r12d
-    jmp     .p2d_sg_ok
-.p2d_sg_cvp:
-    cmp     dword [rsp + 104], 0
-    je      .p2d_sg_cvp_gguf
-    mov     ecx, [rsp + 116]
-    shl     ecx, 1
-    mov     edx, r12d
-    shr     edx, 1
-    add     ecx, edx
-    lea     r9, [rel st_hfv_lut]
-    movzx   r13d, byte [r9 + rcx]
-    imul    ecx, dword [rsp + 100], 24
-    add     r13d, ecx
-    shl     r13d, 1
-    mov     edx, r12d
-    and     edx, 1
-    add     r13d, edx
-    jmp     .p2d_sg_ok
-.p2d_sg_cvp_gguf:
-    mov     eax, [rsp + 76]
-    xor     edx, edx
-    mov     r9d, 3
-    div     r9d
-    mov     r9d, eax
-    mov     eax, [rsp + 116]
-    xor     edx, edx
-    div     r9d
-    shl     eax, 1
-    add     eax, [rsp + 100]
-    imul    eax, r9d
-    add     eax, edx
-    shl     eax, 2
-    lea     r13d, [eax + r12d]
-.p2d_sg_ok:
-    mov     r14, r13
-    shl     r14, 1
-    add     r14, [rsp + 16]
-    xor     ebx, ebx
-.p2d_sc_slot:
-    movzx   eax, byte [r10 + rbx]
-    add     eax, ebp
-    imul    rax, r8
-    movzx   edx, word [r14 + rax]
-    mov     [rdi + rbx*2], dx
-    inc     ebx
-    cmp     ebx, 32
-    jb      .p2d_sc_slot
-    add     rdi, 64
-    inc     r12d
-    jmp     .p2d_sc_grp
-
-.p2d_tile_done:
-    mov     eax, [rsp + 84]
-    cmp     dword [rsp + 108], 0
-    je      .p2d_adv_stage
-    add     [rsp + 48], rax
-    jmp     .p2d_sb_nxt
-.p2d_adv_stage:
-    add     [rsp + 56], rax
-.p2d_sb_nxt:
-    inc     dword [rsp + 116]
-    jmp     .p2d_sb_lp
-.p2d_bm_nxt:
-    inc     dword [rsp + 112]
-    jmp     .p2d_bm_lp
-
-.p2d_flush:
-    cmp     dword [rsp + 108], 0
-    je      .p2d_flush_dma
-    sfence
-    jmp     .p2d_ret
-.p2d_flush_dma:
-    mov     rdx, [rsp + 56]
-    test    rdx, rdx
-    jz      .p2d_ret
-    sfence
-    mov     rdi, [rsp + 48]
-    mov     rsi, [rel st_stage_va]
-    call    gpu_dma_copy
-
-.p2d_ret:
-    add     rsp, 136
+    je      .pw_ret
+    vzeroupper
+.pw_ret:
+    add     rsp, 120
     pop     r15
     pop     r14
     pop     r13
