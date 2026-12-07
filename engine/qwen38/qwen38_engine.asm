@@ -55,6 +55,9 @@ extern k_dlsa_chunk_update_sm70, k_dlsa_chunk_score_sm70
 extern k_dlsa_radix_topk_256_sm70, k_dlsa_sparse_attn_q8_sm70
 extern k_qk_norm_rope_kv_write_q8_0_64_sm70, k_nvlink_ar_f32_res_rmsnorm_b8_sm70
 extern k_qk_norm_rope_kv_write_q8_0_64_ms_sm70, k_fa_verify_hmma_q8_0_64_ms_sm70, k_flash_decode_q8_0_64_red_ms_sm70
+extern k_df2_ms_gather_f16_sm70, k_df2_qk_norm_rope_ring_ms_sm70
+extern k_df2_swa_attn_b8_hmma_ms_sm70, k_df2_swa_attn_b8_splitk_red_ms_sm70
+extern k_df2_selector_walk_ms_sm70
 extern k_pr7_tap_f32_to_f16_clamped_sm70, k_pr7_fast_divmod_u32_sm70
 extern k_pr7_i8g64_v2_unpack_test_sm70, k_pr7_top20_merge_sm70
 extern k_pr7_flash_decode_fp16q_q8kv_sm70
@@ -432,6 +435,7 @@ global q38_print_profile
 %define CTRL_PB_DF2_FLS_OFF   0x0280
 %define CTRL_PB_VIS_PF_OFF    0x0380
 %define CTRL_PB_VIS_B8_OFF    0x0400
+%define CTRL_PB_DF2_MS_OFF    0x0600    ; 32 B static compute PB for batched multi-slot DFlash2 draft
 %define CTRL_PB_T20_OFF       0x0880
 %define CTRL_PB_PR7_BENCH_OFF 0x0900
 %define CTRL_PB_DLSA_REBUILD_OFF 0x0980

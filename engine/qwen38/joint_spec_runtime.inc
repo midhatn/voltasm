@@ -46,6 +46,52 @@
 %define JSPEC_BENCH_MAX_PLEN        64
 %define JSPEC_BENCH_DEF_TOK         32
 
+; Batched multi-slot DFlash2 draft arena inside existing 4 MiB BAR1 WC g_pbt_qmd_va (+0 B VRAM!)
+;   [0x000000..0x3A0000) verify QMDs (3,712 slots)
+;   [0x3A0000..0x3B0000) PBT_ATTN_DESC_OFF (64 KiB)
+;   [0x3B0000..0x3C8000) PBT_DF2_MS_QMD_OFF (96 KiB = 96 QMD slots; max used 92)
+;   [0x3C8000..0x3D0000) PBT_DF2_MS_META_OFF (32 KiB; 0x6800 B staged via rep movsq)
+;   [0x3D0000..0x400000) PBT_GDN_DESC_OFF (192 KiB)
+%define PBT_DF2_MS_QMD_OFF          0x3B0000
+%define PBT_DF2_MS_MAX_QMDS         96
+%define PBT_DF2_MS_META_OFF         0x3C8000
+%define PBT_DF2_MS_META_BYTES       0x6800
+%define DF2MS_STATE_OFF             0x0000              ; [+16]=n_mask, [+40]=seq, [+48]=B_ctx, [+64]=n_supp
+%define DF2MS_DUMMY_ST_OFF          0x0100              ; [+16]=B_blk (k_embed / k_swiglu_batch_f16_q38)
+%define DF2MS_TOKS_OFF              0x0200              ; [32] u32 ([anchor_u, mask x 7])
+%define DF2MS_SLOT_DESC_OFF         0x0300              ; [4] x 64 B Df2SlotDesc
+%define DF2MS_CTX_DESC_OFF          0x0400              ; [16] x 32 B Df2CtxTokDesc
+%define DF2MS_MASK_MAP_OFF          0x0600              ; [16] u32 (u*8 + 1 + k)
+%define DF2MS_RCOS_CTX_OFF          0x0800              ; [16, 64] f32 = 4 KiB
+%define DF2MS_RSIN_CTX_OFF          0x1800              ; [16, 64] f32 = 4 KiB
+%define DF2MS_RCOS_BLK_OFF          0x2800              ; [32, 64] f32 = 8 KiB
+%define DF2MS_RSIN_BLK_OFF          0x4800              ; [32, 64] f32 = 8 KiB (ends 0x6800)
+%define DF2MS_SWA_SK_STRIDE         0x110000            ; 1.0625 MiB/slot (4 slots = 4.25 MiB <= 10 MiB ACT_SK)
+%define DF2MS_SWA_SPLIT_K           16
+%define DF2MS_MAX_CTX_TOKS          16
+%define DF2MS_MAX_MASK_TOKS         16
+%ifndef CTRL_PB_DF2_MS_OFF
+%define CTRL_PB_DF2_MS_OFF          0x0600
+%endif
+
+; Reusable G_ACT_VA scratch offsets during Phase A draft (0 overlap with live buffers!)
+%define DF2MS_RES_F32_OFF           ACT_X_OFF
+%define DF2MS_XF16_OFF              ACT_XF16_OFF
+%define DF2MS_NORM_F32_OFF          (ACT_BUFA_OFF + 0x000000)   ; [32, 5120] f32 = 640 KiB
+%define DF2MS_DYN_FIN_OFF           (ACT_BUFA_OFF + 0x100000)   ; [32, 640]  f32 =  80 KiB
+%define DF2MS_Q_BLK_OFF             (ACT_BUFA_OFF + 0x140000)   ; [32, 2048] f32 = 256 KiB
+%define DF2MS_K_BLK_OFF             (ACT_BUFA_OFF + 0x180000)   ; [32, 512]  f16 =  32 KiB
+%define DF2MS_V_BLK_OFF             (ACT_BUFA_OFF + 0x190000)   ; [32, 512]  f16 =  32 KiB
+%define DF2MS_MASK_XF16_OFF         (ACT_BUFA_OFF + 0x1A0000)   ; [16, 5120] f16 = 160 KiB
+%define DF2MS_UNARY_OFF             (ACT_BUFA_OFF + 0x1E0000)   ; [16, 16]   f32 =   1 KiB
+%define DF2MS_CAND_ID_OFF           (ACT_BUFA_OFF + 0x1E1000)   ; [16, 16]   u32 =   1 KiB
+%define DF2MS_MLP_F16_OFF           (ACT_BUFB_OFF + 0x000000)   ; U=2 fused SwiGLU [16, 8704] f16 = 272 KiB
+%define DF2MS_GATE_F32_OFF          (ACT_BUFB_OFF + 0x000000)   ; U=3..4 [32, 8704] f32 = 1.06 MiB
+%define DF2MS_UP_F32_OFF            (ACT_BUFB_OFF + 0x200000)   ; U=3..4 [32, 8704] f32 = 1.06 MiB
+%define DF2MS_CTX_5LKV_OFF          ACT_BUFC_OFF                ; [16, 5120] f32 = 320 KiB
+%define DF2MS_QKV_F32_OFF           ACT_BUFC_OFF                ; [32, 3072] f32 = 384 KiB
+%define DF2MS_SUPP_LOGITS_OFF       0x1000000                   ; inside 176 MiB G_WF16_VA (after <=7.6 MiB base)
+
 %ifdef JSPEC_PURE_ONLY
 %ifndef ST_TOTAL_BYTES
 %define ST_TOTAL_BYTES              0x5000000
@@ -80,7 +126,7 @@ global jspec_default_width, jspec_is_tap_layer
 global jspec_slot_ring_offset, jspec_slot_mechd_offset
 global jspec_check_vram_admission, jspec_pack_slot_plan
 global jspec_greedy_accept_u32, jspec_commit_slot_meta
-global jspec_scan_qmd_ring_refs
+global jspec_scan_qmd_ring_refs, jspec_df2_active_sk
 
 %ifndef JSPEC_PURE_ONLY
 global g_bench_jspec, g_jspec_inited, g_jspec_max_slots, g_jspec_build_mode
@@ -385,6 +431,25 @@ jspec_scan_qmd_ring_refs:
     mov     eax, -1
     ret
 
+; jspec_df2_active_sk(edi = max_ctx_len) -> eax = active Split-K count in [1, 16]
+;   Matches k_df2_swa_attn_b8_hmma_ms_sm70 (W=2048, split_k=16):
+;   Split 0 is always active (draft block); for s in 1..255, chunk=16 -> ceil(s/16);
+;   for s >= 256, n_ctx = min(s, 2047) >= 256 -> all 16 splits active (15*chunk < n_ctx).
+jspec_df2_active_sk:
+    test    edi, edi
+    jnz     .jdas_nz
+    mov     eax, 1
+    ret
+.jdas_nz:
+    cmp     edi, (DF2MS_SWA_SPLIT_K * 16)
+    jb      .jdas_trim
+    mov     eax, DF2MS_SWA_SPLIT_K
+    ret
+.jdas_trim:
+    lea     eax, [edi + 15]
+    shr     eax, 4
+    ret
+
 %ifndef JSPEC_PURE_ONLY
 
 section .rodata
@@ -485,6 +550,20 @@ g_jspec_b_gcnt:         resd JSPEC_MAX_SLOTS
 g_jspec_b_ssteps:       resd JSPEC_MAX_SLOTS
 g_jspec_b_sacc:         resd JSPEC_MAX_SLOTS
 g_jspec_b_acctoks:      resd (JSPEC_MAX_SLOTS * JSPEC_MAX_DRAFT_R)
+alignb 64
+g_df2_ms_cache_key:     resq 1              ; 0 = unbuilt; packed (u_draft, has_ctx, has_lut, n_mask, m_base)
+g_df2_ms_nqmd:          resd 2
+g_df2_ms_ovf:           resd 1              ; set if QMD count > PBT_DF2_MS_MAX_QMDS
+g_df2_ms_last_bctx:     resd 1
+g_df2_ms_last_ask:      resd 1
+g_df2_ms_first_qmd:     resq 2
+g_df2_ms_last_qmd:      resq 2
+g_df2_ms_p2a_gath_qmd:  resq 2
+g_df2_ms_p2a_ar_qmd:    resq 2
+g_df2_ms_p2a_ring_qmd:  resq 2
+g_df2_ms_swa_s1_qmd:    resq (2 * 5)        ; [rank * 5 + layer]
+alignb 64
+g_df2_ms_stage:         resb PBT_DF2_MS_META_BYTES ; 26 KiB CPU-cached staging blasted to BAR1 WC
 
 section .text
 
@@ -902,6 +981,9 @@ q38_jspec_init:
     mov     rcx, (JSPEC_MAX_SLOTS * JSPEC_META_SIZE) / 8
     rep     stosq
     mov     [rel g_jspec_max_slots], r13d
+    mov     qword [rel g_df2_ms_cache_key], 0
+    mov     dword [rel g_df2_ms_last_bctx], 0
+    mov     dword [rel g_df2_ms_last_ask], 0
     mov     dword [rel g_jspec_inited], 1
 
     lea     rdi, [rel m_js_init1]
@@ -1009,6 +1091,9 @@ q38_jspec_shutdown:
     mov     dword [rel g_jspec_inited], 0
     mov     dword [rel g_jspec_max_slots], 0
     mov     qword [rel g_jspec_slab_bytes], 0
+    mov     qword [rel g_df2_ms_cache_key], 0
+    mov     dword [rel g_df2_ms_last_bctx], 0
+    mov     dword [rel g_df2_ms_last_ask], 0
     pop     rbx
     ret
 
@@ -1302,9 +1387,19 @@ q38_jspec_step:
     js      .jst_err
     mov     [rsp + 20], eax                 ; b_tot
 
-    ; Phase A: Serial DFlash2 draft across active slots (reads previous step taps)
+    ; Phase A: DFlash2 draft across active slots (reads previous step taps)
     call    sys_clock_ns
     mov     [rsp + 40], rax
+%ifndef DF2_MULTISLOT_LEGACY
+    mov     rdi, [rsp + 0]
+    mov     rsi, [rsp + 8]
+    mov     edx, [rsp + 16]
+    lea     rcx, [rsp + 48]                 ; row_offs[4]
+    call    jspec_try_batched_draft
+    test    eax, eax
+    jz      .jst_drf_dn                     ; 0 = batched dual-GPU draft done!
+    js      .jst_err                        ; -1 = GPU timeout/error
+%endif
     xor     ebx, ebx
 .jst_drf_lp:
     cmp     ebx, [rsp + 16]
@@ -2320,6 +2415,1702 @@ q38_run_bench_joint_spec:
     pop     rbp
     pop     rbx
     ret
+
+; ============================================================================
+; Batched Multi-Slot DFlash2 Draft (U = 2..4, B_blk = 8*U <= 32, +0 B VRAM)
+;   Compiles out when -DDF2_MULTISLOT_LEGACY is defined for A/B verification.
+; ============================================================================
+%ifndef DF2_MULTISLOT_LEGACY
+
+; jspec_fill_df2_rope_buf(rdi = cos_dst, rsi = sin_dst, edx = pos0, ecx = n_tok)
+;   Writes [n_tok, 64] f32 NeoX RoPE cos & sin into separate dst buffers (CPU-cached).
+jspec_fill_df2_rope_buf:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, 24                         ; 5*8 + 8 + 24 = 72 (no calls inside)
+    mov     r12, rdi
+    mov     r13, rsi
+    mov     r14d, edx
+    mov     ebx, ecx
+    xor     ebp, ebp
+.jfr_tlp:
+    cmp     ebp, ebx
+    jge     .jfr_dn
+    lea     eax, [r14d + ebp]
+    cmp     dword [rel g_vis_active], 0
+    je      .jfr_pok
+    cmp     eax, [rel g_vis_prompt_len]
+    jae     .jfr_pdec
+    mov     rcx, rax
+    imul    rcx, 12
+    mov     rdx, [rel g_vis_thw_host]
+    mov     eax, [rdx + rcx]
+    jmp     .jfr_pok
+.jfr_pdec:
+    add     eax, [rel g_vis_rope_delta]
+    jns     .jfr_pok
+    xor     eax, eax
+.jfr_pok:
+    cvtsi2sd xmm1, eax
+    movsd   [rsp + 8], xmm1
+    xor     ecx, ecx
+    lea     rdx, [rel g_df2_inv_freq]
+.jfr_ilp:
+    movsd   xmm0, [rsp + 8]
+    mulsd   xmm0, [rdx + rcx*8]
+    movsd   [rsp + 0], xmm0
+    fld     qword [rsp + 0]
+    fsincos
+    mov     eax, ebp
+    shl     eax, 6
+    add     eax, ecx
+    fstp    dword [rsp + 16]
+    fstp    dword [rsp + 20]
+    mov     r8d, [rsp + 16]
+    mov     r9d, [rsp + 20]
+    mov     [r12 + rax*4], r8d
+    mov     [r13 + rax*4], r9d
+    inc     ecx
+    cmp     ecx, 64
+    jl      .jfr_ilp
+    inc     ebp
+    jmp     .jfr_tlp
+.jfr_dn:
+    add     rsp, 24
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; jspec_df2_ms_emit_qmd(r13 = rank, rsi = kern_sym, edx = gx, ecx = gy,
+;                       r8d = bx, r9d = regs, [rsp+8] = smem) -> rax = qmd, rdx = cbuf0
+;   Emits QMDv02_02 into g_pbt_qmd_va[rank] + PBT_DF2_MS_QMD_OFF with uniform
+;   0x11 carveout, DEP0 chain, and NVLink watchdog trailer. Fail-closed on overflow.
+jspec_df2_ms_emit_qmd:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r14
+    push    r15
+    sub     rsp, 8                          ; caller pushed 8B smem -> 8+8+40+8 = 64 (16B aligned!)
+    ; [rsp+48]=ret, [rsp+56]=smem
+    mov     r14d, edx                       ; gx
+    mov     r15d, ecx                       ; gy
+    mov     r12d, r8d                       ; bx
+    mov     ebp, r9d                        ; regs
+
+    lea     rcx, [rel g_df2_ms_nqmd]
+    mov     eax, [rcx + r13*4]
+    cmp     eax, PBT_DF2_MS_MAX_QMDS
+    jb      .jme_cap_ok
+    mov     dword [rel g_df2_ms_ovf], 1
+    ; Clamp slot index to last slot so caller's cbuf0 writes stay strictly in-bounds
+    mov     eax, (PBT_DF2_MS_MAX_QMDS - 1)
+    mov     ebx, eax
+    shl     rbx, 10
+    lea     rcx, [rel g_pbt_qmd_va]
+    add     rbx, [rcx + r13*8]
+    add     rbx, PBT_DF2_MS_QMD_OFF
+    mov     rax, rbx
+    lea     rdx, [rbx + QSLOT_CBUF_OFF]
+    jmp     .jme_ret
+.jme_cap_ok:
+    mov     ebx, eax
+    inc     dword [rcx + r13*4]
+    shl     rbx, 10
+    lea     rcx, [rel g_pbt_qmd_va]
+    add     rbx, [rcx + r13*8]
+    add     rbx, PBT_DF2_MS_QMD_OFF
+
+    test    eax, eax
+    jnz     .jme_chain
+    lea     rcx, [rel g_df2_ms_first_qmd]
+    mov     [rcx + r13*8], rbx
+    jmp     .jme_upd
+.jme_chain:
+    lea     rcx, [rbx - QSLOT_STRIDE]
+    mov     rax, rbx
+    shr     rax, 8
+    mov     [rcx + QMD_DEP0_PTR_OFF], eax
+    or      dword [rcx + QMD_DEP0_CTRL_OFF], QMD_DW4_DEP_LINK
+.jme_upd:
+    lea     rcx, [rel g_df2_ms_last_qmd]
+    mov     [rcx + r13*8], rbx
+
+    mov     rax, r13
+    imul    rax, G_STRIDE
+    lea     rcx, [rel g_dev]
+    add     rcx, rax
+    lea     rax, [rel sass_kernels_start]
+    sub     rsi, rax
+    add     rsi, [rcx + G_PROG_VA]
+
+    mov     rdi, rbx
+    mov     rdx, 4096
+    lea     rcx, [rbx + QSLOT_CBUF_OFF]
+    mov     r8d, ebp
+    mov     r9d, [rsp + 56]
+    call    gpu_fill_qmd_base
+
+    mov     eax, [rbx + 17*4]
+    and     eax, ~(0x7f << 18)
+    or      eax, (0x11 << 18)
+    mov     [rbx + 17*4], eax
+    mov     eax, [rbx + 20*4]
+    and     eax, ~(0x7f << 17)
+    or      eax, (0x11 << 17)
+    mov     [rbx + 20*4], eax
+    mov     [rbx + 12*4], r14d
+    mov     [rbx + 13*4], r15d
+    mov     dword [rbx + 14*4], 1
+    mov     eax, r12d
+    shl     eax, 16
+    or      eax, QMD_VERSION_V02_02
+    mov     [rbx + 18*4], eax
+
+    mov     rax, rbx
+    lea     rdx, [rbx + QSLOT_CBUF_OFF]
+    mov     rcx, r13
+    imul    rcx, G_STRIDE
+    lea     rsi, [rel g_dev]
+    mov     rcx, [rsi + rcx + G_CTRL_VA]
+    test    rcx, rcx
+    jz      .jme_no_ab
+    add     rcx, CTRL_NVL_ABORT_OFF
+.jme_no_ab:
+    mov     [rdx + NVL_WD_ABORT_C0], rcx
+    mov     qword [rdx + NVL_WD_TIMEOUT_C0], 0
+%ifndef DIA_I8G64_V2_C0
+%define DIA_I8G64_V2_C0         0x2e8
+%endif
+    mov     ecx, [rel g_vfp6_i8g64_v2]
+    mov     [rdx + DIA_I8G64_V2_C0], ecx
+.jme_ret:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+%macro DF2MS_Q 6
+    push    qword %6
+    lea     rsi, [rel %1]
+    mov     edx, %2
+    mov     ecx, %3
+    mov     r8d, %4
+    mov     r9d, %5
+    call    jspec_df2_ms_emit_qmd
+    add     rsp, 8
+%endmacro
+
+; jspec_df2_ms_emit_vfp6_gemm(r13=rank, eax=split_k, rdi=out_va, rsi=w_va,
+;                             rdx=x_f16_va, rcx=state_va, r8d=M, r9d=K,
+;                             [rsp+8]=B_imm, [rsp+16]=sysmembar)
+;   Dispatches k_gemv_bn16_hmma_vfp6_pipe_sm70 (B<=16) or k_gemv_bn32_hmma_vfp6_sm70 (B>16).
+jspec_df2_ms_emit_vfp6_gemm:
+    push    rbx
+    sub     rsp, 48                         ; 1*8 + 8 + 48 = 64 (16B aligned)
+    ; Caller args at [rsp + 64] = B_imm, [rsp + 72] = sysmembar
+    mov     [rsp + 0],  rdi                 ; out_va
+    mov     [rsp + 8],  rsi                 ; w_va
+    mov     [rsp + 16], rdx                 ; x_f16_va
+    mov     [rsp + 24], rcx                 ; state_va
+    mov     [rsp + 32], r8d                 ; M
+    mov     [rsp + 36], r9d                 ; K
+    mov     [rsp + 40], eax                 ; split_k
+
+    mov     ebx, [rsp + 64]                 ; B_imm
+    lea     rsi, [rel k_gemv_bn16_hmma_vfp6_pipe_sm70]
+    cmp     ebx, 16
+    jbe     .jmg_k_ok
+    lea     rsi, [rel k_gemv_bn32_hmma_vfp6_sm70]
+.jmg_k_ok:
+    mov     edx, r8d
+    shr     edx, 5                          ; grid_x = M / 32
+    mov     ecx, eax                        ; grid_y = split_k
+    mov     r8d, 256
+    mov     r9d, 80                         ; regs = 80 (both pipe BN16 & BN32!)
+    push    qword 0x4000                    ; smem = 16 KiB
+    call    jspec_df2_ms_emit_qmd
+    add     rsp, 8
+
+    cmp     dword [rsp + 72], 0
+    je      .jmg_nosmb
+    mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
+.jmg_nosmb:
+    mov     rcx, [rsp + 0]
+    mov     [rdx + 0x160], rcx              ; out_va
+    mov     rcx, [rsp + 8]
+    mov     [rdx + 0x168], rcx              ; w_va
+    mov     rcx, [rsp + 16]
+    mov     [rdx + 0x170], rcx              ; x_f16_va
+    mov     rcx, [rsp + 24]
+    mov     [rdx + 0x178], rcx              ; state_va
+    mov     ecx, [rsp + 32]
+    mov     [rdx + 0x180], ecx              ; M
+    mov     [rdx + 0x188], ecx              ; out_stride = M
+    mov     ecx, [rsp + 36]
+    mov     [rdx + 0x184], ecx              ; K
+    mov     dword [rdx + 0x18c], 0          ; out_flag = FP32
+    mov     ecx, [rsp + 40]
+    mov     [rdx + 0x190], ecx              ; split_k
+    mov     dword [rdx + 0x194], 0          ; M_active = M
+    mov     [rdx + 0x198], ebx              ; B_imm
+    add     rsp, 48
+    pop     rbx
+    ret
+
+; jspec_df2_ms_build_graph(edi = u_draft, esi = has_ctx, edx = n_mask, ecx = m_base) -> eax = 0 / -1
+;   Builds BOTH ranks' batched multi-slot DFlash2 draft graphs into PBT_DF2_MS_QMD_OFF.
+jspec_df2_ms_build_graph:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 40                         ; 6*8 + 8 + 40 = 96 (16B aligned)
+    mov     [rsp + 0],  edi                 ; u_draft (2..4)
+    mov     [rsp + 4],  esi                 ; has_ctx (0/1)
+    mov     [rsp + 8],  edx                 ; n_mask  (1..16)
+    mov     [rsp + 12], ecx                 ; m_base  (16384 / 32768 / 124160)
+    shl     edi, 3
+    mov     [rsp + 16], edi                 ; B_blk = 8 * u_draft (16 / 24 / 32)
+    mov     dword [rel g_df2_ms_ovf], 0
+
+    xor     r13d, r13d                      ; rank = 0..1
+.jmb_rk:
+    lea     rcx, [rel g_df2_ms_nqmd]
+    mov     dword [rcx + r13*4], 0
+    mov     rax, r13
+    imul    rax, G_STRIDE
+    lea     r12, [rel g_dev]
+    add     r12, rax                        ; r12 = self dev_ptr
+    mov     eax, r13d
+    xor     eax, 1
+    imul    rax, G_STRIDE
+    lea     rbp, [rel g_dev]
+    add     rbp, rax                        ; rbp = peer dev_ptr
+    lea     rcx, [rel g_pbt_qmd_va]
+    mov     rbx, [rcx + r13*8]
+    add     rbx, PBT_DF2_MS_META_OFF
+    mov     [rsp + 24], rbx                 ; [rsp+24] = meta_va[rank]
+
+    ; ---------------- Phase 2A (5 QMDs, omitted when has_ctx == 0) ----------------
+    cmp     dword [rsp + 4], 0
+    je      .jmb_p2b_init
+
+    ; 2A.1 Non-contiguous F32 tap gather -> clamped FP16 [B_ctx, 12800]
+    DF2MS_Q k_df2_ms_gather_f16_sm70, 25, DF2MS_MAX_CTX_TOKS, 128, 32, 0
+    lea     rcx, [rel g_df2_ms_p2a_gath_qmd]
+    mov     [rcx + r13*8], rax
+    mov     r8, [r12 + G_ACT_VA]
+    add     r8, DF2MS_XF16_OFF
+    mov     [rdx + 0x160], r8               ; dst_f16_va
+    mov     r8, [r12 + G_DF2_AUX_VA]
+    add     r8, DF2_TAP_OFF
+    mov     [rdx + 0x168], r8               ; src_va (shared DF2_TAP_OFF)
+    mov     r9, [rsp + 24]
+    lea     r8, [r9 + DF2MS_CTX_DESC_OFF]
+    mov     [rdx + 0x170], r8               ; map_va = ctx_desc
+    lea     r8, [r9 + DF2MS_STATE_OFF]
+    mov     [rdx + 0x178], r8               ; state_va ([+48] = B_ctx)
+    mov     dword [rdx + 0x180], 12800      ; cols
+    mov     dword [rdx + 0x184], 0          ; mode = 0 (F32 -> clamped F16)
+    mov     dword [rdx + 0x188], DF2MS_MAX_CTX_TOKS
+
+    ; 2A.2 fc ([5120, 12800] VFP6 BN=16 pipe -> PEER_PART0_OFF, SYSMEMBAR)
+    push    qword 1                         ; sysmembar
+    push    qword DF2MS_MAX_CTX_TOKS        ; B_imm = 16
+    mov     rdi, [r12 + G_PEER_VA]
+    add     rdi, PEER_PART0_OFF
+    lea     rcx, [rel df2_gpu_fc]
+    mov     rsi, [rcx + r13*8]
+    mov     rdx, [r12 + G_ACT_VA]
+    add     rdx, DF2MS_XF16_OFF
+    mov     rcx, [rsp + 16 + 24]
+    add     rcx, (DF2MS_STATE_OFF + 32)     ; [+16] == state[+48] == B_ctx!
+    mov     r8d, 5120
+    mov     r9d, 12800
+    mov     eax, 1
+    call    jspec_df2_ms_emit_vfp6_gemm
+    add     rsp, 16
+
+    ; 2A.3 AR + enc.output_norm -> direct clamped FP16 [B_ctx, 5120] (SYSMEMBAR)
+    DF2MS_Q k_df2_ar_conv_res_norm_f32_sm70, DF2MS_MAX_CTX_TOKS, 1, 640, 64, 0x400
+    mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
+    lea     rcx, [rel g_df2_ms_p2a_ar_qmd]
+    mov     [rcx + r13*8], rax
+    mov     qword [rdx + 0x160], 0
+    mov     qword [rdx + 0x168], 0
+    mov     qword [rdx + 0x170], 0
+    mov     qword [rdx + 0x178], 0
+    mov     r8, [r12 + G_PEER_VA]
+    add     r8, PEER_PART0_OFF
+    mov     [rdx + 0x180], r8
+    mov     r8, [rbp + G_PEER_VA]
+    add     r8, PEER_PART0_OFF
+    mov     [rdx + 0x188], r8
+    mov     qword [rdx + 0x190], 0
+    mov     qword [rdx + 0x198], 0
+    lea     rcx, [rel df2_gpu_enc_norm]
+    mov     r8, [rcx + r13*8]
+    mov     [rdx + 0x1a0], r8
+    mov     r8, [rsp + 24]
+    add     r8, DF2MS_STATE_OFF
+    mov     [rdx + 0x1a8], r8
+    mov     r8, [r12 + G_PEER_VA]
+    add     r8, PEER_DF2_SYNC_OFF
+    mov     [rdx + 0x1b0], r8
+    mov     r8, [rbp + G_PEER_VA]
+    add     r8, PEER_DF2_SYNC_OFF
+    mov     [rdx + 0x1b8], r8
+    mov     dword [rdx + 0x1c0], 1          ; ar_slot_id = 1
+    mov     dword [rdx + 0x1c4], 2          ; flags: bit 1 -> B from state[+48]
+    mov     dword [rdx + 0x1c8], DF2MS_MAX_CTX_TOKS
+    mov     dword [rdx + 0x1cc], 0
+    mov     r8, [r12 + G_ACT_VA]
+    add     r8, DF2MS_XF16_OFF
+    mov     [rdx + 0x1d0], r8               ; direct clamped FP16
+
+    ; 2A.4 5l_kv ([5120, 5120] VFP6 BN=16 pipe -> DF2MS_CTX_5LKV_OFF)
+    push    qword 0
+    push    qword DF2MS_MAX_CTX_TOKS
+    mov     rdi, [r12 + G_ACT_VA]
+    add     rdi, DF2MS_CTX_5LKV_OFF
+    lea     rcx, [rel df2_gpu_5l_kv]
+    mov     rsi, [rcx + r13*8]
+    mov     rdx, [r12 + G_ACT_VA]
+    add     rdx, DF2MS_XF16_OFF
+    mov     rcx, [rsp + 16 + 24]
+    add     rcx, (DF2MS_STATE_OFF + 32)
+    mov     r8d, 5120
+    mov     r9d, 5120
+    mov     eax, 1
+    call    jspec_df2_ms_emit_vfp6_gemm
+    add     rsp, 16
+
+    ; 2A.5 Batched multi-slot 5L K-RMSNorm + NeoX RoPE + per-token slot ring write
+    DF2MS_Q k_df2_qk_norm_rope_ring_ms_sm70, 20, DF2MS_MAX_CTX_TOKS, 32, 48, 0
+    lea     rcx, [rel g_df2_ms_p2a_ring_qmd]
+    mov     [rcx + r13*8], rax
+    mov     r8, [r12 + G_ACT_VA]
+    add     r8, DF2MS_CTX_5LKV_OFF
+    mov     [rdx + 0x160], r8               ; fused_in_va
+    lea     rcx, [rel df2_gpu_knorm_5l]
+    mov     r8, [rcx + r13*8]
+    mov     [rdx + 0x168], r8               ; k_norm_va
+    mov     r9, [rsp + 24]
+    lea     r8, [r9 + DF2MS_RCOS_CTX_OFF]
+    mov     [rdx + 0x170], r8               ; rope_cos_va
+    lea     r8, [r9 + DF2MS_RSIN_CTX_OFF]
+    mov     [rdx + 0x178], r8               ; rope_sin_va
+    lea     r8, [r9 + DF2MS_CTX_DESC_OFF]
+    mov     [rdx + 0x180], r8               ; ctx_desc_va
+    lea     r8, [r9 + DF2MS_STATE_OFF]
+    mov     [rdx + 0x188], r8               ; state_va ([+48] = B_ctx)
+    mov     dword [rdx + 0x190], DF2MS_MAX_CTX_TOKS
+
+    ; ---------------- Phase 2B Init (2 QMDs) ----------------
+.jmb_p2b_init:
+    mov     eax, [rel q38_gpu_embd + GSLOT_QTYPE]
+    lea     rsi, [rel k_embed_q4_k_batch_q38]
+    cmp     eax, QT_I8G64_RD32
+    jne     .jmb_emb_f16
+    lea     rsi, [rel k_embed_i8g64_batch_q38]
+    jmp     .jmb_emb_go
+.jmb_emb_f16:
+    cmp     eax, QT_F16
+    jne     .jmb_emb_go
+    lea     rsi, [rel k_embed_f16_batch_q38]
+.jmb_emb_go:
+    mov     edx, 5
+    mov     ecx, [rsp + 16]                 ; B_blk = 8 * u_draft
+    mov     r8d, 128
+    mov     r9d, 48
+    push    qword 0x400
+    call    jspec_df2_ms_emit_qmd
+    add     rsp, 8
+    mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
+    mov     r8, [r12 + G_ACT_VA]
+    add     r8, DF2MS_RES_F32_OFF
+    mov     [rdx + 0x160], r8
+    mov     rcx, r13
+    shl     rcx, 4
+    lea     r9, [rel q38_gpu_embd]
+    mov     r8, [r9 + rcx + GSLOT_VA]
+    mov     [rdx + 0x168], r8
+    mov     r9, [rsp + 24]
+    lea     r8, [r9 + DF2MS_TOKS_OFF]
+    mov     [rdx + 0x170], r8
+    lea     r8, [r9 + DF2MS_DUMMY_ST_OFF]
+    mov     [rdx + 0x178], r8               ; writes [+16] = B_blk
+    mov     eax, [rsp + 16]
+    mov     [rdx + 0x180], eax
+    mov     dword [rdx + 0x184], 0
+    mov     dword [rdx + 0x188], 0
+    mov     dword [rdx + 0x18c], 0
+
+    ; Layer 0 attn_norm (norm-only: no peer AR, no conv, no residual)
+    mov     eax, [rsp + 16]
+    DF2MS_Q k_df2_ar_conv_res_norm_f32_sm70, eax, 1, 640, 64, 0x400
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     qword [rdx + 0x160], 0
+    mov     qword [rdx + 0x168], 0
+    lea     r8, [rcx + DF2MS_NORM_F32_OFF]
+    mov     [rdx + 0x170], r8
+    mov     qword [rdx + 0x178], 0
+    lea     r8, [rcx + DF2MS_RES_F32_OFF]
+    mov     [rdx + 0x180], r8
+    mov     qword [rdx + 0x188], 0
+    mov     qword [rdx + 0x190], 0
+    mov     qword [rdx + 0x198], 0
+    mov     eax, r13d
+    imul    eax, 5
+    shl     eax, 7
+    lea     r9, [rel df2_gpu_layers]
+    mov     r8, [r9 + rax + DF2_G_ATTN_NORM*8]
+    mov     [rdx + 0x1a0], r8
+    mov     qword [rdx + 0x1a8], 0
+    mov     qword [rdx + 0x1b0], 0
+    mov     qword [rdx + 0x1b8], 0
+    mov     dword [rdx + 0x1c0], 0
+    mov     dword [rdx + 0x1c4], 0
+    mov     eax, [rsp + 16]
+    mov     [rdx + 0x1c8], eax
+    mov     dword [rdx + 0x1cc], 0
+    lea     r8, [rcx + DF2MS_XF16_OFF]
+    mov     [rdx + 0x1d0], r8
+
+    ; ---------------- Phase 2B Layers l = 0..4 ----------------
+    xor     r14d, r14d
+.jmb_llp:
+    mov     eax, r13d
+    imul    eax, 5
+    add     eax, r14d
+    shl     eax, 7
+    lea     r15, [rel df2_gpu_layers]
+    add     r15, rax
+
+    ; L.1 attn_cproj (M=1280, K=5120, sk=DF2_CPROJ_SK -> ACT_SK_OFF)
+    mov     eax, [rsp + 16]
+    push    qword 0
+    push    rax
+    mov     rdi, [r12 + G_ACT_VA]
+    add     rdi, ACT_SK_OFF
+    mov     rsi, [r15 + DF2_G_ATTN_CPROJ*8]
+    mov     rdx, [r12 + G_ACT_VA]
+    add     rdx, DF2MS_XF16_OFF
+    xor     ecx, ecx
+    mov     r8d, 1280
+    mov     r9d, 5120
+    mov     eax, DF2_CPROJ_SK
+    call    jspec_df2_ms_emit_vfp6_gemm
+    add     rsp, 16
+
+    ; L.2 attn_conv.prepare ((t & 7) >= 1 isolates every 8-tok slot cleanly!)
+    mov     eax, [rsp + 16]
+    DF2MS_Q k_df2_conv_prepare_q8_sm70, eax, 1, 640, 48, 0x400
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     qword [rdx + 0x160], 0
+    mov     qword [rdx + 0x168], 0
+    mov     qword [rdx + 0x170], 0
+    lea     r8, [rcx + DF2MS_NORM_F32_OFF]
+    mov     [rdx + 0x178], r8
+    mov     r8, [r15 + DF2_G_ATTN_CBASE*8]
+    mov     [rdx + 0x180], r8
+    lea     r8, [rcx + ACT_SK_OFF]
+    mov     [rdx + 0x188], r8
+    lea     r8, [rcx + DF2MS_DYN_FIN_OFF]
+    mov     [rdx + 0x190], r8
+    mov     qword [rdx + 0x198], 0
+    mov     eax, [rsp + 16]
+    mov     [rdx + 0x1a0], eax
+    mov     dword [rdx + 0x1a4], DF2_CPROJ_SK
+    lea     r8, [rcx + DF2MS_XF16_OFF]
+    mov     [rdx + 0x1a8], r8
+
+    ; L.3 qkv_fused (M=3072, K=5120 -> DF2MS_QKV_F32_OFF)
+    mov     eax, [rsp + 16]
+    push    qword 0
+    push    rax
+    mov     rdi, [r12 + G_ACT_VA]
+    add     rdi, DF2MS_QKV_F32_OFF
+    mov     rsi, [r15 + DF2_G_QKV*8]
+    mov     rdx, [r12 + G_ACT_VA]
+    add     rdx, DF2MS_XF16_OFF
+    xor     ecx, ecx
+    mov     r8d, 3072
+    mov     r9d, 5120
+    mov     eax, 1
+    call    jspec_df2_ms_emit_vfp6_gemm
+    add     rsp, 16
+
+    ; L.4 Block QK-norm + NeoX RoPE Mode 3 (state_va=0 so n_tok = B_blk = 8*U!)
+    mov     eax, [rsp + 16]
+    DF2MS_Q k_df2_qk_norm_rope_ring_sm70, 20, eax, 32, 48, 0x400
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + DF2MS_QKV_F32_OFF]
+    mov     [rdx + 0x160], r8
+    lea     r8, [rcx + DF2MS_Q_BLK_OFF]
+    mov     [rdx + 0x168], r8
+    lea     r8, [rcx + DF2MS_K_BLK_OFF]
+    mov     [rdx + 0x170], r8
+    lea     r8, [rcx + DF2MS_V_BLK_OFF]
+    mov     [rdx + 0x178], r8
+    mov     r8, [r15 + DF2_G_QNORM*8]
+    mov     [rdx + 0x180], r8
+    mov     r8, [r15 + DF2_G_KNORM*8]
+    mov     [rdx + 0x188], r8
+    mov     r9, [rsp + 24]
+    lea     r8, [r9 + DF2MS_RCOS_BLK_OFF]
+    mov     [rdx + 0x190], r8
+    lea     r8, [r9 + DF2MS_RSIN_BLK_OFF]
+    mov     [rdx + 0x198], r8
+    mov     qword [rdx + 0x1a0], 0          ; state_va = 0 -> n_tok = n_tok_imm!
+    mov     dword [rdx + 0x1a8], 3          ; mode 3: block + dynamic RoPE[t]
+    mov     eax, [rsp + 16]
+    mov     [rdx + 0x1ac], eax              ; n_tok_imm = B_blk
+    mov     dword [rdx + 0x1b0], 0
+
+    ; L.5a Batched multi-slot SWA HMMA.884 Split-K Stage 1 (grid.z = u_draft!)
+    DF2MS_Q k_df2_swa_attn_b8_hmma_ms_sm70, 4, DF2MS_SWA_SPLIT_K, 128, 96, 0x4900
+    mov     ecx, [rsp + 0]
+    mov     [rax + 14*4], ecx               ; grid_z = u_draft
+    mov     ecx, r13d
+    imul    ecx, 5
+    add     ecx, r14d
+    lea     r8, [rel g_df2_ms_swa_s1_qmd]
+    mov     [r8 + rcx*8], rax
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_SK_OFF]
+    mov     [rdx + 0x160], r8               ; sk_buf_va
+    lea     r8, [rcx + DF2MS_Q_BLK_OFF]
+    mov     [rdx + 0x168], r8               ; q_blk_f32_va
+    lea     r8, [rcx + DF2MS_K_BLK_OFF]
+    mov     [rdx + 0x170], r8               ; k_blk_f16_va
+    lea     r8, [rcx + DF2MS_V_BLK_OFF]
+    mov     [rdx + 0x178], r8               ; v_blk_f16_va
+    mov     r8, [rsp + 24]
+    add     r8, DF2MS_SLOT_DESC_OFF
+    mov     [rdx + 0x180], r8               ; slot_desc_va
+    mov     eax, [rsp + 0]
+    mov     [rdx + 0x188], eax              ; n_slots = u_draft
+    mov     [rdx + 0x18c], r14d             ; layer_idx (0..4)
+    mov     dword [rdx + 0x190], 0          ; ring_cap = 0 -> 2048
+    mov     dword [rdx + 0x194], DF2MS_SWA_SPLIT_K
+    mov     dword [rdx + 0x198], DF2MS_SWA_SK_STRIDE
+    mov     dword [rdx + 0x19c], 0          ; bidirectional draft block
+
+    ; L.5b Batched multi-slot SWA Split-K=16 LSE reduce -> direct clamped FP16
+    DF2MS_Q k_df2_swa_attn_b8_splitk_red_ms_sm70, 16, 8, 32, 48, 0
+    mov     ecx, [rsp + 0]
+    mov     [rax + 14*4], ecx               ; grid_z = u_draft
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     qword [rdx + 0x160], 0          ; out_f32_va = 0
+    lea     r8, [rcx + DF2MS_XF16_OFF]
+    mov     [rdx + 0x168], r8               ; out_f16_va ([B_blk, 2048] f16)
+    lea     r8, [rcx + ACT_SK_OFF]
+    mov     [rdx + 0x170], r8               ; sk_buf_va
+    mov     r8, [rsp + 24]
+    add     r8, DF2MS_SLOT_DESC_OFF
+    mov     [rdx + 0x178], r8               ; slot_desc_va
+    mov     eax, [rsp + 0]
+    mov     [rdx + 0x180], eax              ; n_slots = u_draft
+    mov     dword [rdx + 0x184], DF2MS_SWA_SK_STRIDE
+
+    ; L.6 o_proj (M=5120, K=2048 -> PEER_PART1_OFF, SYSMEMBAR)
+    mov     eax, [rsp + 16]
+    push    qword 1
+    push    rax
+    mov     rdi, [r12 + G_PEER_VA]
+    add     rdi, PEER_PART1_OFF
+    mov     rsi, [r15 + DF2_G_O*8]
+    mov     rdx, [r12 + G_ACT_VA]
+    add     rdx, DF2MS_XF16_OFF
+    xor     ecx, ecx
+    mov     r8d, 5120
+    mov     r9d, 2048
+    mov     eax, 1
+    call    jspec_df2_ms_emit_vfp6_gemm
+    add     rsp, 16
+
+    ; L.7 AR + attn_conv.finish + res + ffn_norm (ar_slot = 2 + 2*l, flags = 5)
+    mov     eax, [rsp + 16]
+    DF2MS_Q k_df2_ar_conv_res_norm_f32_sm70, eax, 1, 640, 64, 0x400
+    mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     qword [rdx + 0x160], 0
+    mov     qword [rdx + 0x168], 0
+    lea     r8, [rcx + DF2MS_NORM_F32_OFF]
+    mov     [rdx + 0x170], r8
+    lea     r8, [rcx + DF2MS_RES_F32_OFF]
+    mov     [rdx + 0x178], r8
+    mov     r8, [r12 + G_PEER_VA]
+    add     r8, PEER_PART1_OFF
+    mov     [rdx + 0x180], r8
+    mov     r8, [rbp + G_PEER_VA]
+    add     r8, PEER_PART1_OFF
+    mov     [rdx + 0x188], r8
+    mov     r8, [r15 + DF2_G_ATTN_CBASE*8]
+    mov     [rdx + 0x190], r8
+    lea     r8, [rcx + DF2MS_DYN_FIN_OFF]
+    mov     [rdx + 0x198], r8
+    mov     r8, [r15 + DF2_G_FFN_NORM*8]
+    mov     [rdx + 0x1a0], r8
+    mov     r8, [rsp + 24]
+    add     r8, DF2MS_STATE_OFF
+    mov     [rdx + 0x1a8], r8
+    mov     r8, [r12 + G_PEER_VA]
+    add     r8, PEER_DF2_SYNC_OFF
+    mov     [rdx + 0x1b0], r8
+    mov     r8, [rbp + G_PEER_VA]
+    add     r8, PEER_DF2_SYNC_OFF
+    mov     [rdx + 0x1b8], r8
+    lea     eax, [r14d*2 + 2]
+    mov     [rdx + 0x1c0], eax
+    mov     dword [rdx + 0x1c4], 5          ; side1_only | force B = B_imm
+    mov     eax, [rsp + 16]
+    mov     [rdx + 0x1c8], eax
+    mov     dword [rdx + 0x1cc], 0
+    lea     r8, [rcx + DF2MS_XF16_OFF]
+    mov     [rdx + 0x1d0], r8
+
+    ; L.8 ffn_cproj (M=1280, K=5120, sk=DF2_CPROJ_SK -> ACT_SK_OFF)
+    mov     eax, [rsp + 16]
+    push    qword 0
+    push    rax
+    mov     rdi, [r12 + G_ACT_VA]
+    add     rdi, ACT_SK_OFF
+    mov     rsi, [r15 + DF2_G_FFN_CPROJ*8]
+    mov     rdx, [r12 + G_ACT_VA]
+    add     rdx, DF2MS_XF16_OFF
+    xor     ecx, ecx
+    mov     r8d, 1280
+    mov     r9d, 5120
+    mov     eax, DF2_CPROJ_SK
+    call    jspec_df2_ms_emit_vfp6_gemm
+    add     rsp, 16
+
+    ; L.9 ffn_conv.prepare
+    mov     eax, [rsp + 16]
+    DF2MS_Q k_df2_conv_prepare_q8_sm70, eax, 1, 640, 48, 0x400
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     qword [rdx + 0x160], 0
+    mov     qword [rdx + 0x168], 0
+    mov     qword [rdx + 0x170], 0
+    lea     r8, [rcx + DF2MS_NORM_F32_OFF]
+    mov     [rdx + 0x178], r8
+    mov     r8, [r15 + DF2_G_FFN_CBASE*8]
+    mov     [rdx + 0x180], r8
+    lea     r8, [rcx + ACT_SK_OFF]
+    mov     [rdx + 0x188], r8
+    lea     r8, [rcx + DF2MS_DYN_FIN_OFF]
+    mov     [rdx + 0x190], r8
+    mov     qword [rdx + 0x198], 0
+    mov     eax, [rsp + 16]
+    mov     [rdx + 0x1a0], eax
+    mov     dword [rdx + 0x1a4], DF2_CPROJ_SK
+    lea     r8, [rcx + DF2MS_XF16_OFF]
+    mov     [rdx + 0x1a8], r8
+
+    ; L.10 FFN gate + up + SwiGLU (fused 1-QMD BN=16 for U=2; BN=32 gate/up+SwiGLU for U=3..4)
+    cmp     dword [rsp + 16], 16
+    ja      .jmb_ffn_bn32
+    DF2MS_Q k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70, (FFN_LOCAL / 16), 1, 256, 80, 0x4000
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + DF2MS_MLP_F16_OFF]
+    mov     [rdx + 0x160], r8
+    mov     r8, [r15 + DF2_G_GATE*8]
+    mov     [rdx + 0x168], r8
+    lea     r8, [rcx + DF2MS_XF16_OFF]
+    mov     [rdx + 0x170], r8
+    mov     qword [rdx + 0x178], 0
+    mov     dword [rdx + 0x180], FFN_LOCAL
+    mov     dword [rdx + 0x184], DIM
+    mov     dword [rdx + 0x188], 0
+    mov     eax, [rsp + 16]
+    mov     [rdx + 0x198], eax
+    mov     r8, [r15 + DF2_G_UP*8]
+    mov     [rdx + 0x1a0], r8
+    mov     rdx, [r12 + G_ACT_VA]
+    add     rdx, DF2MS_MLP_F16_OFF
+    jmp     .jmb_ffn_down
+
+.jmb_ffn_bn32:
+    mov     eax, [rsp + 16]
+    push    qword 0
+    push    rax
+    mov     rdi, [r12 + G_ACT_VA]
+    add     rdi, DF2MS_GATE_F32_OFF
+    mov     rsi, [r15 + DF2_G_GATE*8]
+    mov     rdx, [r12 + G_ACT_VA]
+    add     rdx, DF2MS_XF16_OFF
+    xor     ecx, ecx
+    mov     r8d, FFN_LOCAL
+    mov     r9d, DIM
+    mov     eax, 1
+    call    jspec_df2_ms_emit_vfp6_gemm
+    add     rsp, 16
+
+    mov     eax, [rsp + 16]
+    push    qword 0
+    push    rax
+    mov     rdi, [r12 + G_ACT_VA]
+    add     rdi, DF2MS_UP_F32_OFF
+    mov     rsi, [r15 + DF2_G_UP*8]
+    mov     rdx, [r12 + G_ACT_VA]
+    add     rdx, DF2MS_XF16_OFF
+    xor     ecx, ecx
+    mov     r8d, FFN_LOCAL
+    mov     r9d, DIM
+    mov     eax, 1
+    call    jspec_df2_ms_emit_vfp6_gemm
+    add     rsp, 16
+
+    mov     eax, [rsp + 16]
+    imul    eax, FFN_LOCAL
+    add     eax, 511
+    shr     eax, 9                          ; 408 (B=24) or 544 (B=32)
+    DF2MS_Q k_swiglu_batch_f16_q38, eax, 1, 128, 40, 0x400
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + DF2MS_XF16_OFF]
+    mov     [rdx + 0x160], r8
+    lea     r8, [rcx + DF2MS_GATE_F32_OFF]
+    mov     [rdx + 0x168], r8
+    lea     r8, [rcx + DF2MS_UP_F32_OFF]
+    mov     [rdx + 0x170], r8
+    mov     r8, [rsp + 24]
+    add     r8, DF2MS_DUMMY_ST_OFF          ; [+16] = B_blk
+    mov     [rdx + 0x178], r8
+    mov     dword [rdx + 0x180], FFN_LOCAL
+    mov     rdx, [r12 + G_ACT_VA]
+    add     rdx, DF2MS_XF16_OFF
+
+.jmb_ffn_down:
+    ; L.11 ffn_down (M=5120, K=8704 -> PEER_PART0_OFF, SYSMEMBAR; rdx = x_f16_va)
+    mov     eax, [rsp + 16]
+    push    qword 1
+    push    rax
+    mov     rdi, [r12 + G_PEER_VA]
+    add     rdi, PEER_PART0_OFF
+    mov     rsi, [r15 + DF2_G_DOWN*8]
+    xor     ecx, ecx
+    mov     r8d, DIM
+    mov     r9d, FFN_LOCAL
+    mov     eax, 1
+    call    jspec_df2_ms_emit_vfp6_gemm
+    add     rsp, 16
+
+    ; L.12 AR + ffn_conv.finish + res + next_norm / out_norm (ar_slot = 3 + 2*l, flags = 5)
+    mov     eax, [rsp + 16]
+    DF2MS_Q k_df2_ar_conv_res_norm_f32_sm70, eax, 1, 640, 64, 0x400
+    mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     qword [rdx + 0x160], 0
+    mov     qword [rdx + 0x168], 0
+    lea     r8, [rcx + DF2MS_NORM_F32_OFF]
+    cmp     r14d, 4
+    jb      .jmb_ar2_n32
+    xor     r8d, r8d                        ; l == 4: Phase 2C reads DF2MS_XF16_OFF only
+.jmb_ar2_n32:
+    mov     [rdx + 0x170], r8
+    lea     r8, [rcx + DF2MS_RES_F32_OFF]
+    mov     [rdx + 0x178], r8
+    mov     r8, [r12 + G_PEER_VA]
+    add     r8, PEER_PART0_OFF
+    mov     [rdx + 0x180], r8
+    mov     r8, [rbp + G_PEER_VA]
+    add     r8, PEER_PART0_OFF
+    mov     [rdx + 0x188], r8
+    mov     r8, [r15 + DF2_G_FFN_CBASE*8]
+    mov     [rdx + 0x190], r8
+    lea     r8, [rcx + DF2MS_DYN_FIN_OFF]
+    mov     [rdx + 0x198], r8
+    cmp     r14d, 4
+    je      .jmb_out_n
+    mov     r8, [r15 + 128 + DF2_G_ATTN_NORM*8]
+    jmp     .jmb_got_n
+.jmb_out_n:
+    lea     r9, [rel df2_gpu_out_norm]
+    mov     r8, [r9 + r13*8]
+.jmb_got_n:
+    mov     [rdx + 0x1a0], r8
+    mov     r8, [rsp + 24]
+    add     r8, DF2MS_STATE_OFF
+    mov     [rdx + 0x1a8], r8
+    mov     r8, [r12 + G_PEER_VA]
+    add     r8, PEER_DF2_SYNC_OFF
+    mov     [rdx + 0x1b0], r8
+    mov     r8, [rbp + G_PEER_VA]
+    add     r8, PEER_DF2_SYNC_OFF
+    mov     [rdx + 0x1b8], r8
+    lea     eax, [r14d*2 + 3]
+    mov     [rdx + 0x1c0], eax
+    mov     dword [rdx + 0x1c4], 5
+    mov     eax, [rsp + 16]
+    mov     [rdx + 0x1c8], eax
+    mov     dword [rdx + 0x1cc], 0
+    lea     r8, [rcx + DF2MS_XF16_OFF]
+    mov     [rdx + 0x1d0], r8
+
+    inc     r14d
+    cmp     r14d, 5
+    jl      .jmb_llp
+
+    ; ---------------- Phase 2C: Compact N_mask <= 16 + Shared LM-Head + Selector ----------------
+    ; 2C.1 Gather active mask rows [u*8+1 .. u*8+r_u-1] -> [n_mask, 5120] FP16
+    mov     eax, [rsp + 8]                  ; n_mask
+    DF2MS_Q k_df2_ms_gather_f16_sm70, 10, eax, 128, 32, 0
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + DF2MS_MASK_XF16_OFF]
+    mov     [rdx + 0x160], r8
+    lea     r8, [rcx + DF2MS_XF16_OFF]
+    mov     [rdx + 0x168], r8
+    mov     r8, [rsp + 24]
+    add     r8, DF2MS_MASK_MAP_OFF
+    mov     [rdx + 0x170], r8
+    mov     qword [rdx + 0x178], 0          ; state_va = 0 -> B_imm = n_mask
+    mov     dword [rdx + 0x180], DIM
+    mov     dword [rdx + 0x184], 1          ; mode = 1 (FP16 -> FP16)
+    mov     eax, [rsp + 8]
+    mov     [rdx + 0x188], eax
+
+    ; 2C.2 GPU 0 only: sel_hidden (M=256, K=5120, sk=DF2_SELH_SK=10 -> ACT_SK_OFF)
+    test    r13d, r13d
+    jnz     .jmb_lmh
+    mov     eax, [rsp + 8]
+    push    qword 0
+    push    rax
+    mov     rdi, [r12 + G_ACT_VA]
+    add     rdi, ACT_SK_OFF
+    mov     rsi, [rel df2_gpu_sel_hid]
+    mov     rdx, [r12 + G_ACT_VA]
+    add     rdx, DF2MS_MASK_XF16_OFF
+    xor     ecx, ecx
+    mov     r8d, 256
+    mov     r9d, DIM
+    mov     eax, DF2_SELH_SK
+    call    jspec_df2_ms_emit_vfp6_gemm
+    add     rsp, 16
+
+.jmb_lmh:
+    ; 2C.3 lm_head (INT8 g=64 BN=16 HMMA.884 -> G_WF16_VA [n_mask, m_base] f32)
+    mov     r14d, [rsp + 12]                ; m_base
+    mov     eax, r14d
+    shr     eax, 5                          ; m_base / 32
+    DF2MS_Q k_gemv_bn16_hmma_i8g64_sm70, eax, 1, 256, 64, 0x4000
+    mov     r8, [r12 + G_WF16_VA]
+    mov     [rdx + 0x160], r8
+    mov     rcx, r13
+    shl     rcx, 4
+    lea     r9, [rel q38_gpu_lmhead]
+    mov     r8, [r9 + rcx + GSLOT_VA]
+    mov     [rdx + 0x168], r8
+    mov     r8, [r12 + G_ACT_VA]
+    add     r8, DF2MS_MASK_XF16_OFF
+    mov     [rdx + 0x170], r8
+    mov     qword [rdx + 0x178], 0
+    mov     dword [rdx + 0x180], VOCAB_HALF
+    mov     dword [rdx + 0x184], DIM
+    mov     [rdx + 0x188], r14d             ; out_stride = m_base
+    mov     dword [rdx + 0x18c], 0          ; out_flag = FP32
+    mov     dword [rdx + 0x190], 1          ; split_k = 1
+    mov     [rdx + 0x194], r14d             ; M_active = m_base
+    mov     eax, [rsp + 8]
+    mov     [rdx + 0x198], eax              ; B_imm = n_mask
+
+    ; 2C.4 Dynamic 512-token supplement scoring (only when FR-Spec m_base < VOCAB_HALF)
+    cmp     r14d, VOCAB_HALF
+    jae     .jmb_nosupp
+    mov     eax, [rsp + 8]
+    DF2MS_Q k_dflash_supp_score_i8g64_sm70, 32, eax, 128, 64, 0
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, DF2MS_SUPP_LOGITS_OFF
+    mov     [rdx + 0x160], r8
+    mov     rcx, r13
+    shl     rcx, 4
+    lea     r9, [rel q38_gpu_lmhead]
+    mov     r8, [r9 + rcx + GSLOT_VA]
+    mov     [rdx + 0x168], r8
+    mov     r8, [r12 + G_ACT_VA]
+    add     r8, DF2MS_MASK_XF16_OFF
+    mov     [rdx + 0x170], r8
+    mov     r8, [r12 + G_CTRL_VA]
+    add     r8, CTRL_DF2_SUPP_ROWS_OFF
+    mov     [rdx + 0x178], r8
+    mov     r8, [rsp + 24]
+    add     r8, DF2MS_STATE_OFF             ; [+16]=n_mask, [+64]=n_supp
+    mov     [rdx + 0x180], r8
+    mov     dword [rdx + 0x188], DIM
+    mov     dword [rdx + 0x18c], 0
+    mov     eax, [rsp + 8]
+    mov     [rdx + 0x190], eax
+    mov     dword [rdx + 0x194], 512
+    mov     dword [rdx + 0x198], VOCAB_HALF
+.jmb_nosupp:
+
+    ; 2C.5 Bitonic Top-16 merge -> PEER_DF2_Q19_T16_VAL/ID [n_mask, 16] (canonical IDs!)
+    mov     eax, [rsp + 8]
+    DF2MS_Q k_warp_bitonic_top16_merge_sm70, eax, 1, 256, 64, 0x400
+    mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
+    mov     r8, [r12 + G_PEER_VA]
+    add     r8, PEER_DF2_Q19_T16_VAL_OFF
+    mov     [rdx + 0x160], r8
+    mov     r8, [r12 + G_PEER_VA]
+    add     r8, PEER_DF2_Q19_T16_ID_OFF
+    mov     [rdx + 0x168], r8
+    mov     r8, [r12 + G_WF16_VA]
+    mov     [rdx + 0x170], r8
+    xor     r8d, r8d
+    xor     r9d, r9d
+    xor     r10d, r10d                      ; state_va = 0 when full vocab (n_supp = 0 safe!)
+    cmp     r14d, VOCAB_HALF
+    jae     .jmb_bt_set
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, DF2MS_SUPP_LOGITS_OFF
+    mov     r9, [r12 + G_CTRL_VA]
+    add     r9, CTRL_DF2_SUPP_IDS_OFF
+    mov     r10, [rsp + 24]
+    add     r10, DF2MS_STATE_OFF            ; [+16]=n_mask, [+64]=n_supp
+.jmb_bt_set:
+    mov     [rdx + 0x178], r8
+    mov     [rdx + 0x180], r9
+    mov     rcx, r13
+    shl     rcx, 4
+    lea     r8, [rel st_gpu_perm_lut]
+    mov     r8, [r8 + rcx + GSLOT_VA]
+    mov     [rdx + 0x188], r8               ; perm_lut_va (0 = identity + vocab_off)
+    mov     [rdx + 0x190], r10              ; state_va
+    mov     [rdx + 0x198], r14d             ; M_base
+    mov     dword [rdx + 0x19c], 0          ; n_supp_imm
+    mov     eax, [rsp + 8]
+    mov     [rdx + 0x1a0], eax              ; B_imm = n_mask
+    mov     eax, r13d
+    imul    eax, VOCAB_HALF
+    mov     [rdx + 0x1a4], eax              ; vocab_off
+    mov     [rdx + 0x1a8], r14d             ; base_stride = m_base
+    mov     dword [rdx + 0x1ac], 512        ; supp_stride = 512
+
+    ; 2C.6 NVLink barrier #1 (reuses monotonic PEER_DF2_SEL_SYNC_OFF / STEP_OFF)
+    DF2MS_Q k_nvlink_barrier_only, 1, 1, 32, 32, 0x400
+    mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
+    mov     r8, [rbp + G_PEER_VA]
+    add     r8, PEER_DF2_SEL_SYNC_OFF
+    mov     [rdx + 0x160], r8
+    mov     r8, [r12 + G_PEER_VA]
+    add     r8, PEER_DF2_SEL_SYNC_OFF
+    mov     [rdx + 0x168], r8
+    mov     r8, [r12 + G_PEER_VA]
+    add     r8, PEER_DF2_SEL_STEP_OFF
+    mov     [rdx + 0x170], r8
+
+    ; 2C.7 Cross-GPU Top-16 merge on BOTH GPUs (A=GPU0, B=GPU1, canonical IDs -> off=0)
+    mov     eax, [rsp + 8]
+    DF2MS_Q k_df2_top16_merge_sm70, eax, 1, 256, 48, 0x8400
+    mov     r9,  [r12 + G_PEER_VA]
+    mov     r10, [rbp + G_PEER_VA]
+    test    r13d, r13d
+    jz      .jmb_ord_ok
+    xchg    r9, r10
+.jmb_ord_ok:
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + DF2MS_UNARY_OFF]
+    mov     [rdx + 0x160], r8
+    lea     r8, [rcx + DF2MS_CAND_ID_OFF]
+    mov     [rdx + 0x168], r8
+    lea     r8, [r9  + PEER_DF2_Q19_T16_VAL_OFF]
+    mov     [rdx + 0x170], r8
+    lea     r8, [r9  + PEER_DF2_Q19_T16_ID_OFF]
+    mov     [rdx + 0x178], r8
+    lea     r8, [r10 + PEER_DF2_Q19_T16_VAL_OFF]
+    mov     [rdx + 0x180], r8
+    lea     r8, [r10 + PEER_DF2_Q19_T16_ID_OFF]
+    mov     [rdx + 0x188], r8
+    mov     dword [rdx + 0x190], 16         ; N_a
+    mov     dword [rdx + 0x194], 16         ; N_b
+    mov     dword [rdx + 0x198], 3
+    mov     dword [rdx + 0x19c], 0
+    mov     dword [rdx + 0x1a0], 0          ; IDs already canonical
+
+    ; 2C.8 GPU 1 only: gather n_mask*16 candidate successor rows in <=112-row chunks
+    test    r13d, r13d
+    jz      .jmb_bar2
+    mov     r14d, [rsp + 8]
+    shl     r14d, 4                         ; remaining n_cand = n_mask * 16 (<= 256)
+    xor     r15d, r15d                      ; base row offset
+.jmb_gath_lp:
+    test    r14d, r14d
+    jz      .jmb_bar2
+    mov     ebx, r14d
+    cmp     ebx, 112
+    jbe     .jmb_gath_ck
+    mov     ebx, 112
+.jmb_gath_ck:
+    DF2MS_Q k_df2_sel_gather_succ_sm70, ebx, 1, 256, 32, 0x400
+    mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
+    mov     rax, r15
+    shl     rax, 10                         ; base * 256 * 4 B
+    mov     r8, [rbp + G_PEER_VA]
+    add     r8, PEER_DF2_Q19_SUCC_EMB_OFF
+    add     r8, rax
+    mov     [rdx + 0x160], r8
+    mov     rax, r15
+    shl     rax, 2                          ; base * 4 B
+    mov     r8, [r12 + G_ACT_VA]
+    add     r8, DF2MS_CAND_ID_OFF
+    add     r8, rax
+    mov     [rdx + 0x168], r8
+    mov     r8, [rel df2_gpu_sel_succ]
+    mov     [rdx + 0x170], r8
+    mov     dword [rdx + 0x178], VOCAB_SIZE
+    add     r15d, ebx
+    sub     r14d, ebx
+    jmp     .jmb_gath_lp
+
+.jmb_bar2:
+    ; 2C.9 NVLink barrier #2
+    DF2MS_Q k_nvlink_barrier_only, 1, 1, 32, 32, 0x400
+    mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
+    mov     r8, [rbp + G_PEER_VA]
+    add     r8, PEER_DF2_SEL_SYNC_OFF
+    mov     [rdx + 0x160], r8
+    mov     r8, [r12 + G_PEER_VA]
+    add     r8, PEER_DF2_SEL_SYNC_OFF
+    mov     [rdx + 0x168], r8
+    mov     r8, [r12 + G_PEER_VA]
+    add     r8, PEER_DF2_SEL_STEP_OFF
+    mov     [rdx + 0x170], r8
+
+    ; 2C.10 GPU 0 only: parallel multi-slot forward Markov selector walk
+    test    r13d, r13d
+    jnz     .jmb_fin_pb
+    mov     eax, [rsp + 0]                  ; u_draft CTAs
+    DF2MS_Q k_df2_selector_walk_ms_sm70, eax, 1, 256, 48, 0x1000
+    mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
+    mov     r8, [r12 + G_CTRL_VA]
+    add     r8, CTRL_DF2_VERIFY_OFF
+    mov     [rdx + 0x160], r8               ; [u_draft * 8] u32 (<= 128 B <= 256 B free)
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + DF2MS_UNARY_OFF]
+    mov     [rdx + 0x168], r8
+    lea     r8, [rcx + DF2MS_CAND_ID_OFF]
+    mov     [rdx + 0x170], r8
+    lea     r8, [rcx + ACT_SK_OFF]
+    mov     [rdx + 0x178], r8               ; [DF2_SELH_SK, n_mask, 256] f32
+    mov     r8, [rel df2_gpu_sel_pred]
+    mov     [rdx + 0x180], r8
+    mov     r8, [r12 + G_PEER_VA]
+    add     r8, PEER_DF2_Q19_SUCC_EMB_OFF
+    mov     [rdx + 0x188], r8
+    mov     r8, [rsp + 24]
+    add     r8, DF2MS_SLOT_DESC_OFF
+    mov     [rdx + 0x190], r8
+    mov     dword [rdx + 0x198], VOCAB_SIZE
+    mov     eax, [rsp + 0]
+    mov     [rdx + 0x19c], eax              ; n_slots = u_draft
+    mov     dword [rdx + 0x1a0], DF2_SELH_SK
+    mov     eax, [rsp + 8]
+    mov     [rdx + 0x1a4], eax              ; n_mask
+
+.jmb_fin_pb:
+    ; Fail closed if QMD arena overflowed
+    cmp     dword [rel g_df2_ms_ovf], 0
+    jne     .jmb_err
+
+    ; Arm 1W release semaphore on last QMD & write static 8-dword PB at CTRL_PB_DF2_MS_OFF
+    lea     rcx, [rel g_df2_ms_last_qmd]
+    mov     rsi, [rcx + r13*8]
+    mov     rcx, [r12 + G_CTRL_VA]
+    add     rcx, CTRL_SEM_OFF
+    or      dword [rsi + 4*4], QMD_DW4_REL0_EN
+    mov     [rsi + QMD_REL0_ADDR_LO_OFF], ecx
+    shr     rcx, 32
+    and     ecx, 0xff
+    or      ecx, QMD_REL0_STRUCT_1W
+    mov     [rsi + QMD_REL0_ADDR_HI_OFF], ecx
+
+    lea     rcx, [rel g_df2_ms_first_qmd]
+    mov     rdi, [rcx + r13*8]
+    mov     r8, [r12 + G_CTRL_VA]
+    add     r8, CTRL_PB_DF2_MS_OFF
+    mov     dword [r8 + 0*4], NVM_HDR(1, NVC3C0_INV_SHADER_CACHES_NO_WFI, 1)
+    mov     dword [r8 + 1*4], NVC3C0_INV_ALL_CACHES_VAL
+    mov     dword [r8 + 2*4], NVM_HDR(1, NVC3C0_INVALIDATE_SKED_CACHES, 1)
+    mov     dword [r8 + 3*4], 0
+    mov     dword [r8 + 4*4], NVM_HDR(1, NVC3C0_SEND_PCAS_A, 1)
+    mov     rax, rdi
+    shr     rax, 8
+    mov     [r8 + 5*4], eax
+    mov     dword [r8 + 6*4], NVM_HDR(1, NVC3C0_SEND_SIGNALING_PCAS_B, 1)
+    mov     dword [r8 + 7*4], NVC3C0_PCAS_INVALIDATE_SCHEDULE
+
+    mfence
+    mov     eax, [rsi + QMD_REL0_PAYLOAD_OFF]
+    lfence
+
+    inc     r13d
+    cmp     r13d, 2
+    jl      .jmb_rk
+
+    mov     dword [rel g_df2_ms_last_bctx], 0
+    mov     dword [rel g_df2_ms_last_ask], 0
+    xor     eax, eax
+    jmp     .jmb_ret
+.jmb_err:
+    mov     qword [rel g_df2_ms_cache_key], 0
+    mov     eax, -1
+.jmb_ret:
+    add     rsp, 40
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; jspec_try_batched_draft(rdi = slot_ids_u32, rsi = r_per_slot_u32,
+;                         edx = n_active, rcx = row_offs_u32) -> eax = 0 OK / 1 fallback / -1 err
+jspec_try_batched_draft:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 136                        ; 6*8 + 8 + 136 = 192 (16B aligned)
+    ; Stack layout:
+    ;   [rsp+0]   slot_ids ptr      [rsp+8]   r_per_slot ptr
+    ;   [rsp+16]  row_offs ptr      [rsp+24]  n_active (u32)
+    ;   [rsp+28]  u_draft (u32)     [rsp+32]  n_mask (u32)
+    ;   [rsp+36]  b_ctx (u32)       [rsp+40]  m_base (u32)
+    ;   [rsp+44]  max_ctx_len (u32) [rsp+48]  ingested_mask (u32)
+    ;   [rsp+52]  has_lut (u32)     [rsp+56]  draft_sids[4] (16 B)
+    ;   [rsp+72]  draft_rs[4] (16 B)[rsp+88]  draft_roffs[4] (16 B)
+    ;   [rsp+104] ctx_sids[16] (16 B u8)
+    mov     [rsp + 0],  rdi
+    mov     [rsp + 8],  rsi
+    mov     [rsp + 16], rcx
+    mov     [rsp + 24], edx
+
+    ; Eligibility checks (keep U=1 solo, GGUF/FP8, Far-KV retrieval untouched!)
+    cmp     dword [rel df2_mode], 1
+    jne     .jtb_fb
+    cmp     dword [rel g_df2_ret_cap], 0
+    jne     .jtb_fb
+    cmp     dword [rel q38_gpu_lmhead + GSLOT_QTYPE], QT_I8G64_RD32
+    jne     .jtb_fb
+    cmp     qword [rel g_pbt_qmd_va], 0
+    je      .jtb_fb
+    cmp     qword [rel g_pbt_qmd_va + 8], 0
+    je      .jtb_fb
+
+    ; Determine m_base & perm_lut presence (must be multiple of 32)
+    mov     eax, VOCAB_HALF
+    xor     r8d, r8d
+    cmp     qword [rel st_gpu_perm_lut + GSLOT_VA], 0
+    je      .jtb_m_ok
+    mov     r8d, 1
+    mov     r9d, [rel g_frspec_m]
+    cmp     r9d, 0
+    jle     .jtb_m_ok
+    cmp     r9d, VOCAB_HALF
+    jae     .jtb_m_ok
+    mov     eax, r9d
+.jtb_m_ok:
+    test    eax, 31
+    jnz     .jtb_fb
+    mov     [rsp + 40], eax
+    mov     [rsp + 52], r8d
+
+    ; Scan active slots: collect draft slots (r_s >= 2), n_mask, active B_ctx, max_ctx_len
+    xor     r9d, r9d                        ; u_draft
+    xor     r10d, r10d                      ; n_mask
+    xor     r11d, r11d                      ; b_ctx
+    xor     r12d, r12d                      ; max_ctx_len
+    xor     r13d, r13d                      ; ingested_mask
+    xor     ebx, ebx
+.jtb_scan:
+    cmp     ebx, [rsp + 24]
+    jae     .jtb_scan_dn
+    mov     rax, [rsp + 0]
+    mov     ebp, [rax + rbx*4]              ; sid
+    mov     rax, [rsp + 8]
+    mov     r14d, [rax + rbx*4]             ; r_s
+    mov     eax, ebp
+    shl     eax, 5
+    lea     r15, [rel g_jspec_meta]
+    add     r15, rax
+
+    mov     eax, [r15 + JSPEC_META_N_CTX]
+    test    eax, eax
+    jz      .jtb_sc_r
+    add     r11d, eax
+    cmp     r11d, DF2MS_MAX_CTX_TOKS
+    ja      .jtb_fb                         ; B_ctx > 16 -> safe serial fallback
+    bts     r13d, ebp
+.jtb_sc_r:
+    cmp     r14d, 2
+    jb      .jtb_sc_nx
+    cmp     r9d, JSPEC_MAX_SLOTS
+    jae     .jtb_fb
+    mov     [rsp + 56 + r9*4], ebp          ; draft_sids[u]
+    mov     [rsp + 72 + r9*4], r14d         ; draft_rs[u]
+    mov     rax, [rsp + 16]
+    mov     eax, [rax + rbx*4]
+    mov     [rsp + 88 + r9*4], eax          ; draft_roffs[u]
+    lea     eax, [r14d - 1]
+    add     r10d, eax
+    mov     eax, [r15 + JSPEC_META_CTX_LEN]
+    cmp     eax, r12d
+    jbe     .jtb_sc_uinc
+    mov     r12d, eax
+.jtb_sc_uinc:
+    inc     r9d
+.jtb_sc_nx:
+    inc     ebx
+    jmp     .jtb_scan
+
+.jtb_scan_dn:
+    cmp     r9d, JSPEC_MIN_SLOTS
+    jb      .jtb_fb                         ; need U >= 2 draft slots!
+    test    r10d, r10d
+    jz      .jtb_fb
+    cmp     r10d, DF2MS_MAX_MASK_TOKS
+    ja      .jtb_fb
+    mov     [rsp + 28], r9d                 ; u_draft
+    mov     [rsp + 32], r10d                ; n_mask
+    mov     [rsp + 44], r12d                ; max_ctx_len
+
+    ; Piggyback any dormant slot's pending n_ctx if it fits within B_ctx <= 16
+    xor     ebx, ebx
+.jtb_dorm:
+    cmp     ebx, [rel g_jspec_max_slots]
+    jae     .jtb_dorm_dn
+    bt      r13d, ebx
+    jc      .jtb_dorm_nx
+    mov     eax, ebx
+    shl     eax, 5
+    lea     r15, [rel g_jspec_meta]
+    add     r15, rax
+    cmp     dword [r15 + JSPEC_META_ACTIVE], 0
+    je      .jtb_dorm_nx
+    mov     eax, [r15 + JSPEC_META_N_CTX]
+    test    eax, eax
+    jz      .jtb_dorm_nx
+    lea     ecx, [r11d + eax]
+    cmp     ecx, DF2MS_MAX_CTX_TOKS
+    ja      .jtb_dorm_nx                    ; overflow dormant slot drained by .jst_drn_lp
+    mov     r11d, ecx
+    bts     r13d, ebx
+.jtb_dorm_nx:
+    inc     ebx
+    jmp     .jtb_dorm
+.jtb_dorm_dn:
+    mov     [rsp + 36], r11d                ; final b_ctx (0..16)
+    mov     [rsp + 48], r13d                ; ingested_mask
+
+    ; Check cached graph key = (u_draft) | (has_ctx<<4) | (has_lut<<5) | (n_mask<<8) | (m_base<<16) | (1<<63)
+    xor     esi, esi
+    test    r11d, r11d
+    setnz   sil                             ; has_ctx in {0, 1}
+    mov     eax, [rsp + 28]
+    mov     ecx, esi
+    shl     ecx, 4
+    or      eax, ecx
+    mov     ecx, [rsp + 52]
+    shl     ecx, 5
+    or      eax, ecx
+    mov     ecx, [rsp + 32]
+    shl     ecx, 8
+    or      eax, ecx
+    mov     ecx, [rsp + 40]
+    shl     rcx, 16
+    or      rax, rcx
+    mov     rcx, 0x8000000000000000
+    or      rax, rcx
+    cmp     rax, [rel g_df2_ms_cache_key]
+    je      .jtb_graph_ok
+
+    mov     rbx, rax                        ; preserve candidate cache key
+    mov     edi, [rsp + 28]
+    ; esi already = has_ctx
+    mov     edx, [rsp + 32]
+    mov     ecx, [rsp + 40]
+    call    jspec_df2_ms_build_graph
+    test    eax, eax
+    js      .jtb_fb                         ; fail-closed fallback on overflow
+    mov     [rel g_df2_ms_cache_key], rbx
+
+.jtb_graph_ok:
+    ; Sync shared dynamic FR-Spec supplement into CTRL_DF2_SUPP_{ROWS,IDS}_OFF
+    call    df2_supp_sync_ctrl
+
+    ; Zero header region of g_df2_ms_stage (0x0000..0x0800 = 2 KiB)
+    cld
+    lea     rdi, [rel g_df2_ms_stage]
+    xor     eax, eax
+    mov     rcx, (DF2MS_RCOS_CTX_OFF / 8)
+    rep     stosq
+
+    ; Populate DF2MS_STATE_OFF & DF2MS_DUMMY_ST_OFF
+    lea     r12, [rel g_df2_ms_stage]
+    mov     eax, [rsp + 32]
+    mov     [r12 + DF2MS_STATE_OFF + 16], eax           ; n_mask
+    mov     eax, [rel g_df2_call_seq]
+    inc     dword [rel g_df2_call_seq]
+    mov     [r12 + DF2MS_STATE_OFF + 40], eax           ; monotonic df2_call_seq
+    mov     eax, [rsp + 36]
+    mov     [r12 + DF2MS_STATE_OFF + 48], eax           ; B_ctx
+    mov     eax, [rel g_supp_cnt]
+    mov     [r12 + DF2MS_STATE_OFF + 64], eax           ; n_supp
+    mov     eax, [rsp + 28]
+    shl     eax, 3
+    mov     [r12 + DF2MS_DUMMY_ST_OFF + 16], eax        ; B_blk = 8 * u_draft
+
+    ; Populate Phase 2A ctx_desc[0..b_ctx-1] (pos, src_tap_row) + RoPE ctx tables
+    xor     r14d, r14d                      ; t_ctx = 0
+    cmp     dword [rsp + 36], 0
+    je      .jtb_fill_blk
+    xor     ebx, ebx                        ; sid = 0..max_slots-1
+.jtb_ctx_sl:
+    cmp     ebx, [rel g_jspec_max_slots]
+    jae     .jtb_fill_blk
+    bt      [rsp + 48], ebx
+    jnc     .jtb_ctx_nx
+    mov     eax, ebx
+    shl     eax, 5
+    lea     r15, [rel g_jspec_meta]
+    add     r15, rax
+    mov     ebp, [r15 + JSPEC_META_N_CTX]
+    mov     r8d, [r15 + JSPEC_META_CTX_POS0]
+    mov     r9d, [r15 + JSPEC_META_ROW_OFF]
+    ; Fill RoPE ctx rows [t_ctx .. t_ctx + n_ctx - 1]
+    mov     eax, r14d
+    shl     eax, 8                          ; t_ctx * 64 * 4 B
+    lea     rdi, [r12 + DF2MS_RCOS_CTX_OFF + rax]
+    lea     rsi, [r12 + DF2MS_RSIN_CTX_OFF + rax]
+    mov     edx, r8d
+    mov     ecx, ebp
+    call    jspec_fill_df2_rope_buf
+    ; Fill ctx_desc entries (ring VAs filled per rank right before WC blast!)
+    mov     r8d, [r15 + JSPEC_META_CTX_POS0]
+    mov     r9d, [r15 + JSPEC_META_ROW_OFF]
+    xor     ecx, ecx
+.jtb_ctx_tok:
+    cmp     ecx, ebp
+    jae     .jtb_ctx_nx
+    mov     eax, r14d
+    shl     eax, 5                          ; t_ctx * 32 B
+    lea     rdx, [r12 + DF2MS_CTX_DESC_OFF + rax]
+    lea     eax, [r8d + ecx]
+    mov     [rdx + 0x10], eax               ; pos
+    lea     eax, [r9d + ecx]
+    mov     [rdx + 0x14], eax               ; src_tap_row
+    mov     [rsp + 104 + r14], bl           ; ctx_sids[t_ctx] = sid
+    inc     r14d
+    inc     ecx
+    jmp     .jtb_ctx_tok
+.jtb_ctx_nx:
+    inc     ebx
+    jmp     .jtb_ctx_sl
+
+.jtb_fill_blk:
+    ; Populate Phase 2B toks, slot_desc, mask_map, and RoPE block tables
+    xor     r14d, r14d                      ; cur_mask_off
+    xor     ebx, ebx                        ; u = 0..u_draft-1
+.jtb_blk_lp:
+    cmp     ebx, [rsp + 28]
+    jae     .jtb_blast
+    mov     ebp, [rsp + 56 + rbx*4]         ; sid
+    mov     eax, ebp
+    shl     eax, 5
+    lea     r15, [rel g_jspec_meta]
+    add     r15, rax
+
+    ; toks[u*8 + 0..7] = [anchor, mask x 7]
+    mov     eax, ebx
+    shl     eax, 5                          ; u * 8 * 4 B
+    lea     rdi, [r12 + DF2MS_TOKS_OFF + rax]
+    mov     edx, [r15 + JSPEC_META_ANCHOR]
+    mov     [rdi], edx
+    mov     r8d, [rel df2_mask_tok]
+    mov     ecx, 1
+.jtb_mk_lp:
+    mov     [rdi + rcx*4], r8d
+    inc     ecx
+    cmp     ecx, 8
+    jl      .jtb_mk_lp
+
+    ; slot_desc[u] (ring VAs filled per rank right before WC blast!)
+    mov     eax, ebx
+    shl     eax, 6                          ; u * 64 B
+    lea     rdi, [r12 + DF2MS_SLOT_DESC_OFF + rax]
+    mov     r8d, [r15 + JSPEC_META_CTX_LEN]
+    mov     [rdi + 0x10], r8d               ; ctx_len
+    mov     dword [rdi + 0x14], 8           ; b_blk = 8
+    mov     [rdi + 0x18], edx               ; anchor_tok
+    mov     r9d, [rsp + 72 + rbx*4]
+    dec     r9d                             ; n_steps = r_u - 1 (1..7)
+    mov     [rdi + 0x1c], r9d
+    mov     [rdi + 0x20], r14d              ; mask_off
+    mov     eax, ebx
+    shl     eax, 3                          ; out_off = u * 8
+    mov     [rdi + 0x24], eax
+
+    ; mask_map[cur_mask_off + k] = u*8 + 1 + k
+    xor     ecx, ecx
+.jtb_mm_lp:
+    cmp     ecx, r9d
+    jae     .jtb_blk_rope
+    lea     edx, [eax + ecx + 1]
+    mov     [r12 + DF2MS_MASK_MAP_OFF + r14*4], edx
+    inc     r14d
+    inc     ecx
+    jmp     .jtb_mm_lp
+
+.jtb_blk_rope:
+    mov     eax, ebx
+    shl     eax, 11                         ; u * 8 * 64 * 4 B = u * 2048 B
+    lea     rdi, [r12 + DF2MS_RCOS_BLK_OFF + rax]
+    lea     rsi, [r12 + DF2MS_RSIN_BLK_OFF + rax]
+    mov     edx, r8d                        ; pos0 = ctx_len
+    mov     ecx, 8
+    call    jspec_fill_df2_rope_buf
+
+    inc     ebx
+    jmp     .jtb_blk_lp
+
+.jtb_blast:
+    ; Compute trimmed active_sk = jspec_df2_active_sk(max_ctx_len)
+    mov     edi, [rsp + 44]
+    call    jspec_df2_active_sk
+    mov     r15d, eax                       ; r15d = active_sk (1..16)
+
+    ; Per-rank: stamp rank-local ring VAs, blast 26 KiB WC metadata, patch grids & sem
+    xor     r13d, r13d                      ; rank = 0..1
+.jtb_rk:
+    ; Stamp slot_desc[0..u_draft-1].kv_ring_{k,v}_va for this rank
+    xor     ebx, ebx
+.jtb_sr_lp:
+    cmp     ebx, [rsp + 28]
+    jae     .jtb_cr_init
+    mov     edi, r13d
+    mov     esi, [rsp + 56 + rbx*4]
+    call    jspec_slot_ring_va
+    mov     ecx, ebx
+    shl     ecx, 6
+    mov     [r12 + DF2MS_SLOT_DESC_OFF + rcx + 0x00], rax
+    add     rax, DF2_RING_V_OFF
+    mov     [r12 + DF2MS_SLOT_DESC_OFF + rcx + 0x08], rax
+    inc     ebx
+    jmp     .jtb_sr_lp
+
+.jtb_cr_init:
+    ; Stamp ctx_desc[0..b_ctx-1].kv_ring_{k,v}_va for this rank
+    xor     ebx, ebx
+.jtb_cr_lp:
+    cmp     ebx, [rsp + 36]
+    jae     .jtb_wc_cp
+    mov     edi, r13d
+    movzx   esi, byte [rsp + 104 + rbx]
+    call    jspec_slot_ring_va
+    mov     ecx, ebx
+    shl     ecx, 5
+    mov     [r12 + DF2MS_CTX_DESC_OFF + rcx + 0x00], rax
+    add     rax, DF2_RING_V_OFF
+    mov     [r12 + DF2MS_CTX_DESC_OFF + rcx + 0x08], rax
+    inc     ebx
+    jmp     .jtb_cr_lp
+
+.jtb_wc_cp:
+    cld
+    lea     rcx, [rel g_pbt_qmd_va]
+    mov     rdi, [rcx + r13*8]
+    add     rdi, PBT_DF2_MS_META_OFF
+    mov     rsi, r12
+    mov     rcx, (PBT_DF2_MS_META_BYTES / 8)
+    rep     movsq
+
+    ; Patch dynamic Phase 2A B_ctx grids if changed (and has_ctx != 0)
+    mov     edx, [rsp + 36]
+    test    edx, edx
+    jz      .jtb_pt_ask
+    cmp     edx, [rel g_df2_ms_last_bctx]
+    je      .jtb_pt_ask
+    lea     rcx, [rel g_df2_ms_p2a_gath_qmd]
+    mov     rax, [rcx + r13*8]
+    mov     [rax + 13*4], edx               ; gather grid_y = B_ctx
+    lea     rcx, [rel g_df2_ms_p2a_ar_qmd]
+    mov     rax, [rcx + r13*8]
+    mov     [rax + 12*4], edx               ; AR grid_x = B_ctx
+    lea     rcx, [rel g_df2_ms_p2a_ring_qmd]
+    mov     rax, [rcx + r13*8]
+    mov     [rax + 13*4], edx               ; ring write grid_y = B_ctx
+
+.jtb_pt_ask:
+    ; Patch 5x SWA Stage-1 grid_y = active_sk if changed
+    cmp     r15d, [rel g_df2_ms_last_ask]
+    je      .jtb_pt_sem
+    mov     eax, r13d
+    imul    eax, 5
+    lea     r8, [rel g_df2_ms_swa_s1_qmd]
+    xor     ecx, ecx
+.jtb_ask_lp:
+    mov     rdx, [r8 + rax*8]
+    mov     [rdx + 13*4], r15d
+    inc     eax
+    inc     ecx
+    cmp     ecx, 5
+    jb      .jtb_ask_lp
+
+.jtb_pt_sem:
+    ; Arm monotonic release semaphore & flush posted BAR1 WC writes via readback!
+    mov     rax, r13
+    imul    rax, G_STRIDE
+    lea     rbx, [rel g_dev]
+    add     rbx, rax
+    inc     qword [rbx + G_SEM_SEQ]
+    mov     rax, [rbx + G_SEM_SEQ]
+    lea     rcx, [rel g_df2_ms_last_qmd]
+    mov     rcx, [rcx + r13*8]
+    mov     [rcx + QMD_REL0_PAYLOAD_OFF], eax
+    mfence
+    mov     eax, [rcx + QMD_REL0_PAYLOAD_OFF]
+    lfence
+
+    inc     r13d
+    cmp     r13d, 2
+    jl      .jtb_rk
+
+    mov     eax, [rsp + 36]
+    test    eax, eax
+    jz      .jtb_upd_ask
+    mov     [rel g_df2_ms_last_bctx], eax
+.jtb_upd_ask:
+    mov     [rel g_df2_ms_last_ask], r15d
+
+    ; Submit BOTH GPUs concurrently and wait
+    sfence
+    xor     edi, edi
+    call    gpu_set_active
+    mov     rdi, [rel g_dev + G_CTRL_VA]
+    add     rdi, CTRL_PB_DF2_MS_OFF
+    mov     esi, 8
+    call    gpu_submit_compute
+
+    mov     edi, 1
+    call    gpu_set_active
+    mov     rdi, [rel g_dev + G_STRIDE + G_CTRL_VA]
+    add     rdi, CTRL_PB_DF2_MS_OFF
+    mov     esi, 8
+    call    gpu_submit_compute
+
+    mov     rdi, [rel g_dev + G_CTRL_VA]
+    add     rdi, CTRL_SEM_OFF
+    mov     rsi, [rel g_dev + G_SEM_SEQ]
+    call    gpu_wait_u64
+    test    rax, rax
+    jns     .jtb_w0_ok
+    lea     rdi, [rel msg_tout0]
+    call    sys_write_str
+    jmp     .jtb_err
+.jtb_w0_ok:
+    mov     rdi, [rel g_dev + G_STRIDE + G_CTRL_VA]
+    add     rdi, CTRL_SEM_OFF
+    mov     rsi, [rel g_dev + G_STRIDE + G_SEM_SEQ]
+    call    gpu_wait_u64
+    test    rax, rax
+    jns     .jtb_w1_ok
+    lea     rdi, [rel msg_tout1]
+    call    sys_write_str
+    jmp     .jtb_err
+.jtb_w1_ok:
+    lfence
+
+    ; Copy drafted verify_ids[u*8 .. u*8+r_u-1] -> g_jspec_packed_toks[row_off_u]
+    cld
+    mov     r8, [rel g_dev + G_CTRL_VA]
+    add     r8, CTRL_DF2_VERIFY_OFF
+    lea     r9, [rel g_jspec_packed_toks]
+    xor     ebx, ebx
+.jtb_cp_lp:
+    cmp     ebx, [rsp + 28]
+    jae     .jtb_r1_lp_init
+    mov     eax, ebx
+    shl     eax, 5                          ; u * 8 * 4 B
+    lea     rsi, [r8 + rax]
+    mov     eax, [rsp + 88 + rbx*4]         ; draft_roffs[u]
+    lea     rdi, [r9 + rax*4]
+    mov     ecx, [rsp + 72 + rbx*4]         ; draft_rs[u]
+    rep     movsd
+    inc     ebx
+    jmp     .jtb_cp_lp
+
+.jtb_r1_lp_init:
+    ; Fill anchor token for any active slot with r_s == 1
+    xor     ebx, ebx
+.jtb_r1_lp:
+    cmp     ebx, [rsp + 24]
+    jae     .jtb_clr_ctx
+    mov     rax, [rsp + 8]
+    cmp     dword [rax + rbx*4], 1
+    jne     .jtb_r1_nx
+    mov     rax, [rsp + 0]
+    mov     eax, [rax + rbx*4]
+    shl     eax, 5
+    lea     rcx, [rel g_jspec_meta]
+    mov     edx, [rcx + rax + JSPEC_META_ANCHOR]
+    mov     rax, [rsp + 16]
+    mov     eax, [rax + rbx*4]
+    mov     [r9 + rax*4], edx
+.jtb_r1_nx:
+    inc     ebx
+    jmp     .jtb_r1_lp
+
+.jtb_clr_ctx:
+    ; Clear pending n_ctx = 0 for every slot ingested in Phase 2A
+    xor     ebx, ebx
+.jtb_cc_lp:
+    cmp     ebx, [rel g_jspec_max_slots]
+    jae     .jtb_ok
+    bt      [rsp + 48], ebx
+    jnc     .jtb_cc_nx
+    mov     eax, ebx
+    shl     eax, 5
+    lea     rcx, [rel g_jspec_meta]
+    mov     dword [rcx + rax + JSPEC_META_N_CTX], 0
+.jtb_cc_nx:
+    inc     ebx
+    jmp     .jtb_cc_lp
+
+.jtb_ok:
+    xor     eax, eax
+    jmp     .jtb_ret
+.jtb_fb:
+    mov     eax, 1
+    jmp     .jtb_ret
+.jtb_err:
+    mov     eax, -1
+.jtb_ret:
+    add     rsp, 136
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+%endif ; !DF2_MULTISLOT_LEGACY
 
 ; ----------------------------------------------------------------------------
 ; Concurrent --serve-slots (U = 2..4) Engine-Side Slot Lifecycle Helpers
