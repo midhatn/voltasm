@@ -49,6 +49,7 @@ extern k_gemv_bn8_i8g64_16w_sm70
 extern k_frspec_remap_top16_sm70
 extern k_kv_write_q8_0_64_sm70, k_flash_decode_q8_0_64_idp4a_sm70, k_flash_decode_q8_0_64_red_sm70
 extern k_fa_verify_hmma_q8_0_64_sm70
+extern k_fa_verify_hmma_fp4_nope_sm70
 extern k_pr7_tap_f32_to_f16_clamped_sm70, k_pr7_fast_divmod_u32_sm70
 extern k_pr7_i8g64_v2_unpack_test_sm70, k_pr7_top20_merge_sm70
 extern k_pr7_flash_decode_fp16q_q8kv_sm70
@@ -5778,8 +5779,8 @@ q38_engine_init:
     mov     esi, PT_GRID_Y_B
     call    add_patch
 
-    ; 3. Split-K=32 Asymmetric RoPE-Q8 / NoPE-FP4 FlashDecode (full B=1..8 causal!)
-    EMIT_Q  k_pr7_flash_decode_q8rope_fp4nope_sm70, 12, 32, 32, 64, 0
+    ; 3. Split-K=40 Single-Pass T14-Bc32 HMMA.884 Asymmetric FP4-NoPE FlashDecode (62.50 KiB SMEM, 96r, uniform 0x11)
+    EMIT_Q  k_fa_verify_hmma_fp4_nope_sm70, 2, 40, 384, 96, 0xFA00
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_SK_OFF]
     mov     [rdx + 0x160], r8
@@ -5789,7 +5790,7 @@ q38_engine_init:
     call    fill_kv_fp4_ptrs
     mov     r8, [rel g_cur_state_va]
     mov     [rdx + 0x1a0], r8
-    mov     dword [rdx + 0x1a8], 32
+    mov     dword [rdx + 0x1a8], 40
     mov     dword [rdx + 0x1ac], 0
     mov     dword [rdx + 0x1b0], 0
 
@@ -5804,7 +5805,7 @@ q38_engine_init:
     mov     [rdx + 0x170], r8
     mov     r8, [rel g_cur_state_va]
     mov     [rdx + 0x178], r8
-    mov     dword [rdx + 0x180], 32
+    mov     dword [rdx + 0x180], 40
     mov     dword [rdx + 0x184], 0
     mov     dword [rdx + 0x188], 0
     mov     dword [rdx + 0x18c], 0
