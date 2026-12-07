@@ -11,7 +11,7 @@ Pre-RoPE int8 Far-KV passage retrieval (`--df2-retrieve [32k|16k|off]`):
    - Instant `p0 <= 2048` no-op (`n_far = 0`) and empty/Warm-URC (`far_cpos = -1`) fallback.
    - Anchor row-0 pre-RoPE 4-head GQA mean query scoring + `far_cut = p0 - 1536` gating.
    - Deterministic top-32 selection tie-breaking (smaller chunk slot wins on equal score),
-     chronological ascending `far_cpos` insertion sort (including wrapped cyclic indices),
+     chronological ascending `far_cpos` bitonic sort (including wrapped cyclic indices),
      and trailing local-ring overlap trimming.
 3. `k_df2_far_gather_rope_sm70`:
    - `R(p0 - 2048) * R(idx)` angle-addition identity vs FP64 `RoPE(p_virt)` (`max_err < 1e-6`
@@ -118,7 +118,98 @@ def _run_single_cta(kernels, name, cta_xyz, block, cb0_bytes, gmem, smem_size=0x
     return sim.run_cta(block=block, ctaid=cta_xyz)
 
 
+def _f32_bits(x: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", x))[0]
+
+
+def _bits_to_f32(bits: int) -> float:
+    return struct.unpack("<f", struct.pack("<I", bits & 0xFFFFFFFF))[0]
+
+
+def _ref_far_topk(score_bits, cpos, p0: int, k_ret: int = 32, nc_arg=None):
+    """Exact bit-level reference for `k_df2_far_topk_chunks_sm70` (NaN-safe)."""
+    if p0 <= 2048:
+        return 0, None
+    nc = min(len(score_bits) if nc_arg is None else nc_arg, 2048)
+    k = min(k_ret, 32)
+    elig = []
+    for c in range(nc):
+        val = _bits_to_f32(score_bits[c])
+        if math.isnan(val):
+            continue
+        if val > F32_NEG_MAX:
+            elig.append((val, c))
+    elig.sort(key=lambda item: (-item[0], item[1]))
+    sel = [c for _, c in elig[:k]]
+    sel.sort(key=lambda c: (cpos[c], c))
+    p_lo = (p0 - 2048) & 0xFFFFFFFF
+    found = len(sel)
+    while found > 0:
+        last_cp = cpos[sel[found - 1]]
+        local_start_u = (p_lo + (found << 4)) & 0xFFFFFFFF
+        local_start_s = local_start_u - 0x100000000 if (local_start_u & 0x80000000) else local_start_u
+        if last_cp < local_start_s:
+            break
+        found -= 1
+    return found, sel[:found] + [-1] * (32 - found)
+
+
+def _df2r_order_score(bits: int, c: int):
+    """Mirror of SM70 `DF2R_ORDER_SCORE` macro (unsigned 64-bit descending key)."""
+    bits &= 0xFFFFFFFF
+    canon = 0 if bits == 0x80000000 else bits
+    mask = 0xFFFFFFFF if (canon & 0x80000000) else 0x80000000
+    ordered = canon ^ mask
+    if ((ordered + 0xFF7FFFFF) & 0xFFFFFFFF) < 0xFF000000:
+        return ordered, (c ^ 0xFFFFFFFF) & 0xFFFFFFFF
+    return 0, 0
+
+
 class TestDf2RetrieveMath(unittest.TestCase):
+    def test_order_score_and_cpos_key_bijections(self) -> None:
+        """Verify IEEE-754 boundary filtering, -0.0==+0.0 canon, and i32 cpos key order."""
+        # Ineligible patterns must all map to (0, 0)
+        for bad in (
+            0x7F800001,  # +sNaN
+            0x7FC00000,  # +qNaN
+            0x7FFFFFFF,  # +NaN max
+            0xFF800001,  # -sNaN
+            0xFFC00000,  # -qNaN
+            0xFFFFFFFF,  # -NaN max
+            0xFF800000,  # -inf
+            0xFF7FFFFF,  # -FLT_MAX sentinel
+        ):
+            self.assertEqual(_df2r_order_score(bad, 7), (0, 0), f"bad bits {bad:#010x}")
+
+        # Strictly ascending eligible IEEE-754 floats must produce strictly ascending key_hi > 0
+        asc_bits = [
+            0xFF7FFFFE,  # nextafter(-FLT_MAX, 0)
+            _f32_bits(-100.0),
+            _f32_bits(-1.0),
+            0x80000001,  # -min_subnorm
+            0x00000000,  # +0.0
+            0x00000001,  # +min_subnorm
+            _f32_bits(1.0),
+            0x7F7FFFFF,  # +FLT_MAX
+            0x7F800000,  # +inf
+        ]
+        keys = [_df2r_order_score(b, 0)[0] for b in asc_bits]
+        self.assertGreater(keys[0], 0)
+        self.assertEqual(keys, sorted(keys))
+        self.assertEqual(len(set(keys)), len(keys))
+
+        # -0.0 and +0.0 must canonicalize identically; smaller chunk slot must yield larger key_lo
+        k_neg0_c5 = _df2r_order_score(0x80000000, 5)
+        k_pos0_c10 = _df2r_order_score(0x00000000, 10)
+        self.assertEqual(k_neg0_c5[0], k_pos0_c10[0])
+        self.assertGreater(k_neg0_c5, k_pos0_c10)
+
+        # Signed i32 far_cpos key (cpos ^ 0x7fffffff, ~cslot) sorts ascending & keeps INT32_MAX > (0, 0)
+        cpos_vals = [-2147483648, -1000, -1, 0, 1, 8463, 2147483647]
+        cp_keys = [(((cp & 0xFFFFFFFF) ^ 0x7FFFFFFF), (2047 ^ 0xFFFFFFFF)) for cp in cpos_vals]
+        self.assertEqual(cp_keys, sorted(cp_keys, reverse=True))
+        self.assertGreater(cp_keys[-1], (0, 0))
+
     def test_rope_angle_addition_identity_up_to_256k(self) -> None:
         """Verify R(p0 - 2048) * R(idx) matches FP64 RoPE(p_virt) to < 1e-6 rad at 256K!"""
         dcos = [[_f32(math.cos(idx * DF2_INV_FREQ[j])) for j in range(64)] for idx in range(512)]
@@ -407,6 +498,166 @@ class TestDf2RetrieveSm70Kernels(unittest.TestCase):
         cb_tk_tr = struct.pack("<QQQQQIII", top_va, nfar_va, scores_va, cpos_va, 0, nc, 32, 6600)
         _run_single_cta(self.kernels, "k_df2_far_topk_chunks_sm70", (0, 0, 0), (256, 1, 1), cb_tk_tr, mem, smem_size=0x400)
         self.assertEqual(_gmem_read_u32(mem, nfar_va), 0)
+
+    def test_topk_bitonic_clustering_ties_ieee_and_wrap_stress(self) -> None:
+        """Exhaustive bit-exact stress test for parallel bitonic `k_df2_far_topk_chunks_sm70`:
+        - Worst-case clustering: all 32 winners inside 4 threads (8 rounds each, tid 0..3),
+          single-thread top-8 spans, warp 0 (0..31), and warp 7 (1792..2047 contiguous & strided).
+        - Deterministic equal-score tie-breaking (lowest chunk index wins, incl. all-2048 ties).
+        - Negative scores, -0.0 vs +0.0 tie-break, -inf, -FLT_MAX, nextafter(-FLT_MAX, 0),
+          subnormals, +inf, and +/-qNaN/+/-sNaN exclusion (incl. NaN at slot 0).
+        - n_valid in {0, 1, 17, 31, 32, 33, 1024, 2048}, nc=0, nc>2048 clamp, k_ret in {0, 1, 17, 32, 64}.
+        - Ring wraparound chronological far_cpos sort (high cslot < low cslot), duplicate far_cpos
+          tie-break, signed INT32_MIN/INT32_MAX extremes, and non-monotonic trim boundary.
+        - Guards bar_syncs == 3 and smem_bank_conflicts == 0 inside fixed 0x400 SMEM.
+        """
+        top_va = 0x100000
+        nfar_va = 0x110000
+        sc_va = 0x120000
+        cp_va = 0x160000
+
+        def run_case(label: str, sc_bits, cpos, p0: int = 10000, k_ret: int = 32, nc_arg=None):
+            nc = len(sc_bits) if nc_arg is None else nc_arg
+            mem = emu_sm70.GlobalMemory()
+            mem.map_region(top_va, struct.pack("<128i", *([-777] * 128)))
+            mem.map_region(nfar_va, struct.pack("<4I", 99, 99, 99, 99))
+            mem.map_region(
+                sc_va,
+                struct.pack(f"<{max(1, len(sc_bits))}I", *(sc_bits or [0])),
+                readonly=True,
+            )
+            mem.map_region(
+                cp_va,
+                struct.pack(f"<{max(1, len(cpos))}i", *(cpos or [-1])),
+                readonly=True,
+            )
+            cb = struct.pack("<QQQQQIII", top_va, nfar_va, sc_va, cp_va, 0, nc, k_ret, p0)
+            _, st = _run_single_cta(
+                self.kernels, "k_df2_far_topk_chunks_sm70", (0, 0, 0), (256, 1, 1), cb, mem, smem_size=0x400
+            )
+            exp_n, exp_top = _ref_far_topk(sc_bits, cpos, p0, k_ret=k_ret, nc_arg=nc)
+            got_n = _gmem_read_u32(mem, nfar_va)
+            got_top = list(struct.unpack("<32i", mem.read_raw(top_va, 128)))
+            self.assertEqual(got_n, exp_n, f"{label}: nfar {got_n} != {exp_n}")
+            if exp_top is None:
+                self.assertEqual(got_top, [-777] * 32, f"{label}: topidx touched on p0<=2048")
+            else:
+                self.assertEqual(got_top, exp_top, f"{label}: topidx mismatch")
+                self.assertEqual(st.bar_syncs, 3, f"{label}: expected 3 BAR.SYNC, got {st.bar_syncs}")
+            self.assertEqual(st.smem_bank_conflicts, 0, f"{label}: non-zero SMEM bank conflicts")
+
+        # 1. All 32 winners concentrated across 4 threads (8 elements/thread: tid + r*256)
+        cp_wrap = [7000 - c * 2 for c in range(2048)]  # higher cslot = OLDER (smaller) far_cpos!
+        sc_4t = [_f32_bits(-5.0)] * 2048
+        val = 10.0
+        for r in range(8):
+            for t in range(4):
+                sc_4t[r * 256 + t] = _f32_bits(val)
+                val += 1.0
+        run_case("cluster_4_threads_8_rounds", sc_4t, cp_wrap)
+
+        # Single thread tid=0 holds all top-8 (0, 256, 512, ..., 1792); tid=64,128,255 hold 9..32
+        sc_1t = [_f32_bits(-2.0)] * 2048
+        for r in range(8):
+            sc_1t[r * 256 + 0] = _f32_bits(1000.0 + r)
+            sc_1t[r * 256 + 64] = _f32_bits(900.0 + r)
+            sc_1t[r * 256 + 128] = _f32_bits(800.0 + r)
+            sc_1t[r * 256 + 255] = _f32_bits(700.0 + r)
+        run_case("cluster_single_thread_top8_strided", sc_1t, cp_wrap)
+
+        # All 32 winners contiguous in warp 0 (0..31)
+        sc_w0 = [_f32_bits(-10.0)] * 2048
+        for c in range(32):
+            sc_w0[c] = _f32_bits(50.0 + c)
+        run_case("cluster_warp0_contiguous", sc_w0, cp_wrap)
+
+        # 2. All 32 winners inside warp 7 (1792..2047): contiguous tail & strided 4-thread
+        sc_w7_contig = [_f32_bits(-10.0)] * 2048
+        for c in range(2016, 2048):
+            sc_w7_contig[c] = _f32_bits(80.0 + (2047 - c))
+        run_case("cluster_warp7_2016_2047", sc_w7_contig, cp_wrap)
+
+        sc_w7_strided = [_f32_bits(-10.0)] * 2048
+        for r in range(8):
+            for lane in range(28, 32):
+                sc_w7_strided[r * 256 + 7 * 32 + lane] = _f32_bits(200.0 + r * 4 + lane)
+        run_case("cluster_warp7_4threads", sc_w7_strided, cp_wrap)
+
+        # 3. Equal-score tie-breaking across all 2048 slots (negative tied score -> slots 0..31)
+        run_case("all_2048_tied_negative", [_f32_bits(-12.5)] * 2048, cp_wrap)
+
+        # 4. Negative scores, -0.0 vs +0.0 tie-break, -inf, -FLT_MAX, subnormals, +inf, NaNs
+        sc_ieee = [F32_NEG_MAX_U32] * 512
+        cp_ieee = [6000 - c * 4 for c in range(512)]
+        for idx, bits in (
+            (0, 0x7FC00000),   # +qNaN at slot 0 -> excluded safely
+            (1, 0xFFC00000),   # -qNaN -> excluded
+            (2, 0x7F800001),   # +sNaN -> excluded
+            (3, 0xFF800001),   # -sNaN -> excluded
+            (4, 0xFF800000),   # -inf -> excluded
+            (5, 0xFF7FFFFF),   # -FLT_MAX -> excluded
+            (6, 0xFF7FFFFE),   # nextafter(-FLT_MAX, 0) -> eligible
+            (7, 0x80000001),   # -min_subnorm -> eligible
+            (8, 0x80000000),   # -0.0 -> ties +0.0
+            (9, 0x00000000),   # +0.0 -> ties -0.0
+            (10, 0x00000001),  # +min_subnorm -> eligible
+            (11, 0x7F7FFFFF),  # +FLT_MAX -> eligible
+            (12, 0x7F800000),  # +inf -> eligible
+            (300, 0x7F800000), # +inf tie (slot 12 beats 300)
+        ):
+            sc_ieee[idx] = bits
+        run_case("ieee754_specials_and_nan", sc_ieee, cp_ieee)
+
+        sc_z = [F32_NEG_MAX_U32] * 1024
+        cp_z = [6500 - c for c in range(1024)]
+        for i in range(40):
+            sc_z[i * 25] = 0x80000000 if (i % 2 == 0) else 0x00000000
+        run_case("neg_zero_vs_pos_zero_tiebreak", sc_z, cp_z)
+
+        # 5. n_valid sweep {0, 1, 17, 31, 32, 33, 1024, 2048} inside nc=2048 + nc/k_ret clamps
+        for nv in (0, 1, 17, 31, 32, 33, 1024, 2048):
+            rng = random.Random(2200 + nv)
+            sc_nv = [F32_NEG_MAX_U32] * 2048
+            for c in rng.sample(range(2048), nv):
+                sc_nv[c] = _f32_bits(rng.uniform(-50.0, 50.0))
+            run_case(f"n_valid_{nv}", sc_nv, cp_wrap)
+
+        run_case("nc_zero", [], [])
+        sc_clamp = [_f32_bits(-1.0)] * 2500
+        sc_clamp[2048] = _f32_bits(9999.0)  # outside clamped nc=2048 -> ignored
+        cp_clamp = [5000 - c for c in range(2500)]
+        run_case("nc_clamp_2500", sc_clamp, cp_clamp, nc_arg=2500)
+        for kr in (0, 1, 17, 32, 64):
+            run_case(f"k_ret_{kr}", sc_w0[:128], cp_wrap[:128], k_ret=kr)
+
+        # 6. Ring wraparound far_cpos (high cslot < low cslot), duplicate far_cpos, i32 extremes & trim
+        sc_cp = [F32_NEG_MAX_U32] * 512
+        cp_ext = [-1] * 512
+        for i in range(32):
+            c = (500 - i * 13) % 512
+            sc_cp[c] = _f32_bits(5.0 + i)
+            if i == 0:
+                cp_ext[c] = -2147483648
+            elif i == 1:
+                cp_ext[c] = -1
+            elif i in (2, 3, 4):
+                cp_ext[c] = 3000  # duplicate far_cpos -> smaller cslot first
+            elif i == 31:
+                cp_ext[c] = 2147483647  # trimmed when p0=10000
+            elif c >= 256:
+                cp_ext[c] = 100 + c  # high cslot has SMALLER far_cpos (wrapped ring!)
+            else:
+                cp_ext[c] = 4000 + c
+        run_case("wraparound_cpos_dups_extremes", sc_cp, cp_ext, p0=10000)
+
+        # Non-monotonic overlap trim: p0=4048 -> p_lo=2000, local_start=[2016, 2032, 2048, 2064]
+        # lane 3 (2064 >= 2064) pops; lane 2 (2040 < 2048) stops trim even though lane 1 (2035 >= 2032)!
+        sc_nm = [F32_NEG_MAX_U32] * 64
+        cp_nm = [-1] * 64
+        for i, cv in enumerate((2010, 2035, 2040, 2064)):
+            sc_nm[10 + i] = _f32_bits(10.0)
+            cp_nm[10 + i] = cv
+        run_case("trim_non_monotonic_boundary", sc_nm, cp_nm, p0=4048)
 
     def test_gather_rope_sass_at_256k_and_invalid_slot_zero_fill(self) -> None:
         """Verify SM70 k_df2_far_gather_rope_sm70 matches FP64 RoPE(p_virt) at p0=262,144,

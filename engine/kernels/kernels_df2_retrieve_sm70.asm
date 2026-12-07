@@ -108,33 +108,81 @@ global k_df2_far_gather_rope_sm70
     S_PRMT_I            %6, %7, 0x5410, %9,  CTRL_ALU(6)
 %endmacro
 
-; Deterministic warp argmax step (smaller idx wins on equal score; NaN-safe)
-; args: v, idx, tv, ti, sh, cand_i (uses P1, P2, P3, bars 0..1)
-%macro DF2R_ARGMAX_STEP 6
-    S_SHFL_BFLY         %3, %1, %5, CTRL_WR(0, 1)
-    S_SHFL_BFLY         %4, %2, %5, CTRL_WR(1, 4)
-    S_FSETP_R           CMP_GT, P1, %3, %1, CTRL_WAIT(3, 1)
-    S_FSETP_R           CMP_EQ, P2, %3, %1, CTRL_ALU(1)
-    S_ISETP_U32_R       CMP_LT, P3, %4, %2, CTRL_ALU(6)
-    S_SEL_R             %6, %4, %2, P3, CTRL_ALU(6)
-    S_SEL_R             %2, %6, %2, P2, CTRL_ALU(6)
-    S_SEL_R             %1, %3, %1, P1, CTRL_ALU(1)
-    S_SEL_R             %2, %4, %2, P1, CTRL_ALU(6)
+; Convert raw IEEE-754 FP32 score bits (%1) and chunk index (%2) into
+; strictly monotonic unsigned 64-bit descending key (%3=hi, %4=lo).
+;   - Canonicalizes -0.0 -> +0.0 (so -0.0 and +0.0 tie on smaller chunk index).
+;   - Eligible iff score > -FLT_MAX (ordered): ord in [0x00800001, 0xff800000].
+;   - Rejects -FLT_MAX, -inf, +NaN, and -NaN -> (0, 0).
+;   - Valid key_lo = ~chunk_idx (smaller chunk index produces larger key_lo).
+; Uses scratch %5, %6 and predicate P1.
+%macro DF2R_ORDER_SCORE 6
+    S_ISETP_U32_I       CMP_NE, P1, %1, 0x80000000, CTRL_ALU(6)
+    S_SEL_I             %5, %1, 0, P1, CTRL_ALU(4)          ; canon -0.0 -> +0.0
+    S_ISETP_S32_I       CMP_LT, P1, %5, 0, CTRL_ALU(1)      ; sign bit == 1?
+    S_MOV_I             %6, 0xffffffff, CTRL_ALU(6)         ; neg mask (P1=7c, IMAD->INT=6c)
+    S_SEL_I             %6, %6, 0x80000000, P1, CTRL_ALU(4) ; neg->0xffffffff, pos->0x80000000
+    S_LOP3_R            %5, %5, %6, LOP3_XOR, CTRL_ALU(4)   ; order_float(bits)
+    ; Eligible iff u32(ord - 0x00800001) < 0xff000000 (0xff7fffff == -0x00800001 mod 2^32)
+    S_IADD3_I           %6, %5, 0xff7fffff, RZ, CTRL_ALU(4)
+    S_ISETP_U32_I       CMP_LT, P1, %6, 0xff000000, CTRL_ALU(1)
+    S_LOP3_I            %6, %2, 0xffffffff, LOP3_XOR, CTRL_ALU(5) ; ~c (P1 gap = 6c)
+    S_SEL_I             %3, %5, 0, P1, CTRL_ALU(1)          ; key_hi (0 if ineligible)
+    S_SEL_I             %4, %6, 0, P1, CTRL_ALU(4)          ; key_lo (0 if ineligible)
 %endmacro
 
-; Rescan per-thread registers R0..R7 -> (R8=best_val, R9=best_idx), strict '>'
-; Expects R24 = tid; clobbers R12, P1.
-%macro DF2R_RESCAN8 0
-    S_MOV_R             R8, R0,  CTRL_ALU(1)
-    S_MOV_R             R9, R24, CTRL_ALU(6)
-    %assign _dj 1
-    %rep 7
-        S_FSETP_R       CMP_GT, P1, _dj, R8, CTRL_ALU(1)
-        S_IADD3_I       R12, R24, (_dj * 256), RZ, CTRL_ALU(6)
-        S_SEL_R         R8, _dj, R8, P1, CTRL_ALU(1)
-        S_SEL_R         R9, R12, R9, P1, CTRL_ALU(6)
-        %assign _dj (_dj + 1)
-    %endrep
+; 1 step of 32-lane 64-bit unsigned (R2=hi, R3=lo) bitonic compare-exchange.
+;   Args: %1=j (1,2,4,8,16), %2=k (2,4,8,16,32; 32 -> descending merge),
+;         %3=log2(j) (0..4), %4=log2(k) (1..5).
+;   Uses R23=const 1 (odd), R26=lane, scratch R16..R21, P2..P4, bars 0..1.
+;   Leaves all bars drained and >= 6c stall on R2, R3 for next SHFL.
+%macro DF2R_BITONIC_STEP 4
+    S_SHFL_BFLY         R16, R2, %1, CTRL_WR(0, 1)          ; partner_hi (bar 0)
+    S_SHFL_BFLY         R17, R3, %1, CTRL_WR(1, 1)          ; partner_lo (bar 1)
+    ; want_min (R18 in {0,1}) overlapped with SHFL latency:
+    ;   k < 32:  ((lane >> log2(j)) ^ (lane >> log2(k))) & 1   (LOP3 0x48 = (A ^ C) & B)
+    ;   k == 32: (lane >> log2(j)) & 1
+    %if %2 < 32
+        %if %3 == 0
+            S_SHF_R_U32_I   R19, R26, %4, CTRL_ALU(4)
+            S_LOP3_3I       R18, R26, 1, R19, 0x48, CTRL_ALU(1)
+        %else
+            S_SHF_R_U32_I   R18, R26, %3, CTRL_ALU(1)
+            S_SHF_R_U32_I   R19, R26, %4, CTRL_ALU(4)
+            S_LOP3_3I       R18, R18, 1, R19, 0x48, CTRL_ALU(1)
+        %endif
+    %else
+        %if %3 == 0
+            S_LOP3_I        R18, R26, 1, LOP3_AND, CTRL_ALU(2)
+        %else
+            S_SHF_R_U32_I   R18, R26, %3, CTRL_ALU(4)
+            S_LOP3_I        R18, R18, 1, LOP3_AND, CTRL_ALU(1)
+        %endif
+    %endif
+    ; pgt = (R16 > R2) || (R16 == R2 && R17 > R3); take_partner = pgt ^ want_min
+    S_ISETP_U32_R       CMP_GT, P2, R16, R2, CTRL_WAIT(3, 1) ; drain bars 0+1
+    S_ISETP_U32_R       CMP_EQ, P3, R16, R2, CTRL_ALU(1)
+    S_ISETP_U32_R       CMP_GT, P4, R17, R3, CTRL_ALU(4)    ; P2,P3,P4 each >= 6c before SEL
+    S_SEL_I             R19, R23, 0, P2, CTRL_ALU(1)        ; hi_gt
+    S_SEL_I             R20, R23, 0, P3, CTRL_ALU(1)        ; hi_eq
+    S_SEL_I             R21, R23, 0, P4, CTRL_ALU(4)        ; lo_gt
+    S_LOP3_3R           R19, R19, R20, R21, LOP3_A_OR_BC, CTRL_ALU(4) ; 2 odd + 1 even (0 bank conflict)
+    S_LOP3_R            R19, R19, R18, LOP3_XOR, CTRL_ALU(4) ; take_partner
+    S_ISETP_U32_I       CMP_NE, P2, R19, 0, CTRL_ALU(6)     ; P2 -> SEL >= 6c
+    S_SEL_R             R2,  R16, R2, P2, CTRL_ALU(1)
+    S_SEL_R             R3,  R17, R3, P2, CTRL_ALU(6)       ; R2=7c, R3=6c >= 6c for SHFL
+%endmacro
+
+; 64-bit unsigned half-cleaner max: (R2, R3) = max((R0, R1), (R16, R17)).
+;   %1 = scoreboard wait mask on first ISETP (0 if already drained).
+;   Uses R19 scratch, P2..P4. Leaves >= 6c stall on R2, R3 for SHFL.
+%macro DF2R_HALF_CLEAN_MAX 1
+    S_ISETP_U32_R       CMP_GT, P2, R16, R0, CTRL_WAIT(%1, 1)
+    S_ISETP_U32_R       CMP_EQ, P3, R16, R0, CTRL_ALU(1)
+    S_ISETP_U32_R       CMP_GT, P4, R17, R1, CTRL_ALU(6)    ; P4 -> SEL >= 6c
+    S_SEL_R             R19, R17, R1,  P4, CTRL_ALU(4)      ; max_lo on tie
+    S_SEL_R             R3,  R19, R1,  P3, CTRL_ALU(4)      ; hi_eq ? max_lo : R1
+    S_SEL_R             R2,  R16, R0,  P2, CTRL_ALU(1)      ; hi_gt ? R16 : R0
+    S_SEL_R             R3,  R17, R3,  P2, CTRL_ALU(6)      ; hi_gt ? R17 : R3
 %endmacro
 
 ; ----------------------------------------------------------------------------
@@ -628,28 +676,32 @@ k_df2_far_score_chunks_sm70:
 
 ; ----------------------------------------------------------------------------
 ; 4. k_df2_far_topk_chunks_sm70
-;    Selects top K <= 32 eligible chunks per local kvh with deterministic
-;    tie-breaking (smaller chunk slot wins), insertion-sorts ascending by
-;    far_cpos (chronological order), and trims any trailing chunk whose cpos
-;    already falls inside the recent local suffix ring [p0 - 2048 + found*16, p0).
+;    Selects top K <= 32 eligible chunks per local kvh via parallel 32-lane
+;    warp-bitonic streaming compaction + 3-barrier SMEM tree merge (8->4->2->1),
+;    parallel 32-lane far_cpos load + ascending bitonic chronological sort,
+;    branchless ballot overlap trim against [p0 - 2048 + found*16, p0), and
+;    parallel 32-lane coalesced output store.
+;    Bit-exact tie-breaking: smaller chunk slot wins equal score (including
+;    -0.0 == +0.0) and equal far_cpos; -FLT_MAX / -inf / NaN safely excluded.
+;    Handles worst-case clustering (all 32 winners inside one warp or 4 threads).
 ;    When p0 <= 2048, writes out_nfar[kh] = 0 and exits immediately.
-;    grid = (4, 1, 1), block = 256, regs = 48 (max GP R39), smem = 0x400
+;    grid = (4, 1, 1), block = 256 (8w), regs = 48 (max GP R38), smem = 0x400
 ;
-;    SMEM layout (1024 B):
-;      +0x000..0x01F: s_wval[8]     f32
-;      +0x020..0x03F: s_widx[8]     u32
-;      +0x040..0x043: s_win_val     f32
-;      +0x044..0x047: s_win_idx     u32
-;      +0x080..0x0FF: s_sel_idx[32] u32
-;      +0x100..0x17F: s_sel_cpos[32] i32
+;    SMEM layout (1,024 B exact, 0-way bank-conflict-free 64-bit access):
+;      4 slots x 32 lanes x 8 B {u32 key_hi, u32 key_lo} (slot*256 + lane*8)
+;      +0x000..0x0FF: slot 0 (W warp 4 -> R warp 0 across BAR #1)
+;      +0x100..0x1FF: slot 1 (W warp 5 -> R warp 1 across BAR #1)
+;      +0x200..0x2FF: slot 2 (W warp 6 -> R warp 2 BAR #1; W warp 2 -> R warp 0 BAR #2)
+;      +0x300..0x3FF: slot 3 (W warp 7 -> R warp 3 BAR #1; W warp 3 -> R warp 1 BAR #2;
+;                             W warp 1 -> R warp 0 BAR #3)
 ;
 ;    c0[0x160] u64 out_topidx_va   ([4, 32] i32; padded with -1 beyond n_far)
 ;    c0[0x168] u64 out_nfar_va     ([4] u32)
 ;    c0[0x170] u64 scores_va       ([4, nc] f32)
 ;    c0[0x178] u64 far_cpos_va     ([nc] i32)
 ;    c0[0x180] u64 state_va        ([+44]=df2_ctx_len p0; 0 -> p0_imm)
-;    c0[0x188] u32 nc              (1..2048)
-;    c0[0x18c] u32 k_ret           (1..32; clamped to 32)
+;    c0[0x188] u32 nc              (0..2048; clamped to 2048)
+;    c0[0x18c] u32 k_ret           (0..32; clamped to 32)
 ;    c0[0x190] u32 p0_imm
 ; ----------------------------------------------------------------------------
 align 256
@@ -689,201 +741,299 @@ k_df2_far_topk_chunks_sm70:
     S_SEL_I             R32, R32, 32,   P0, CTRL_ALU(1)
     S_SEL_I             R31, R31, 2048, P1, CTRL_ALU(6)
 
-    ; Load up to 8 chunk scores into R0..R7 (out-of-range initialized to -FLT_MAX)
+    ; Prefetch up to 8 coalesced chunk scores into R8..R15 in parallel
     S_MOV_C0            R16, 0x170, CTRL_ALU(1)             ; scores_va
     S_MOV_C0            R17, 0x174, CTRL_ALU(6)
-    S_IMAD_R            R12, R25, R31, R24, CTRL_ALU(6)     ; kh*nc + tid
-    S_IMAD_WIDE_U32_I   R16, R12, 4, R16, CTRL_ALU(6)
+    S_IMAD_R            R18, R25, R31, R24, CTRL_ALU(6)     ; kh*nc + tid
+    S_IMAD_WIDE_U32_I   R16, R18, 4, R16, CTRL_ALU(6)
 
     %assign _dj 0
     %rep 8
-        S_MOV_R         _dj, R33, CTRL_ALU(1)
-        S_IADD3_I       R12, R24, (_dj * 256), RZ, CTRL_ALU(6)
-        S_ISETP_U32_R   CMP_LT, P0, R12, R31, CTRL_YLD(13)
-        S_LDG_E         _dj, R16, (_dj * 1024), CTRL_WR(0, 2), PRED_P0
+        S_MOV_R         (8 + _dj), R33, CTRL_ALU(1)
+        S_IADD3_I       R18, R24, (_dj * 256), RZ, CTRL_ALU(4)
+        S_ISETP_U32_R   CMP_LT, P0, R18, R31, CTRL_YLD(13)
+        S_LDG_E         (8 + _dj), R16, (_dj * 1024), CTRL_WR(0, 2), PRED_P0
         %assign _dj (_dj + 1)
     %endrep
+
+    ; Overlap warp state initialization with in-flight score loads
+    S_MOV_I             R0,  0, CTRL_ALU(1)                 ; cur_hi = 0
+    S_MOV_I             R1,  0, CTRL_ALU(1)                 ; cur_lo = 0
+    S_MOV_I             R4,  0, CTRL_ALU(1)                 ; th_hi = lane31(cur_hi)
+    S_MOV_I             R5,  0, CTRL_ALU(1)                 ; has_any = 0 (uniform/warp)
+    S_MOV_R             R6,  R24, CTRL_ALU(1)               ; c = tid + r*256
+    S_MOV_I             R7,  0, CTRL_ALU(1)                 ; r = 0..7
+    S_MOV_I             R23, 1, CTRL_ALU(1)                 ; const 1 (odd bank)
+    S_SHL_I             R38, R27, 5, CTRL_ALU(1)            ; warp_base = wid*32 + r*256
+    S_SHL_I             R35, R26, 3, CTRL_ALU(1)            ; lane_off = lane * 8
+    S_LOP3_I            R34, R26, 31, LOP3_XOR, CTRL_ALU(6) ; lane ^ 31 (INT->IMAD 6c)
+    S_SHL_I             R34, R34, 3, CTRL_WAIT(1, 6)        ; lane_rev_off; drain bar 0!
+
+    ; ========================================================================
+    ; Phase 1: Per-Warp Streaming Bitonic Top-32 (<= 8 rounds, 0 BAR.SYNC!)
+    ;   In round r, every chunk index c >= r*256 + wid*32 strictly exceeds all
+    ;   indices from prior rounds (<= (r-1)*256 + wid*32 + 31), so c_hi > th_hi
+    ;   is both necessary and sufficient for an incoming chunk to beat lane 31.
+    ; ========================================================================
+.dftk_lp:
+    S_ISETP_U32_R       CMP_GE, P0, R38, R31, CTRL_YLD(13)  ; warp_base >= nc? (uniform)
+    S_BRA               .dftk_tree, PRED_P0, CTRL_ALU(5)
+
+    ; 3-level binary mux: R18 = sc[r] from R8..R15 (0 branches)
+    S_LOP3_I            R19, R7, 1, LOP3_AND, CTRL_ALU(1)
+    S_LOP3_I            R20, R7, 2, LOP3_AND, CTRL_ALU(1)
+    S_LOP3_I            R21, R7, 4, LOP3_AND, CTRL_ALU(2)
+    S_ISETP_U32_I       CMP_NE, P1, R19, 0, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_NE, P2, R20, 0, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_NE, P3, R21, 0, CTRL_ALU(4)
+    S_SEL_R             R18, R9,  R8,  P1, CTRL_ALU(1)
+    S_SEL_R             R19, R11, R10, P1, CTRL_ALU(1)
+    S_SEL_R             R20, R13, R12, P1, CTRL_ALU(1)
+    S_SEL_R             R21, R15, R14, P1, CTRL_ALU(4)
+    S_SEL_R             R18, R19, R18, P2, CTRL_ALU(1)
+    S_SEL_R             R20, R21, R20, P2, CTRL_ALU(4)
+    S_SEL_R             R18, R20, R18, P3, CTRL_ALU(4)
+
+    DF2R_ORDER_SCORE    R18, R6, R2, R3, R19, R20
+
+    ; Lossless ballot skip when no lane can enter this warp's sorted Top-32
+    S_ISETP_U32_R       CMP_GT, P1, R2, R4, CTRL_YLD(13)    ; c_hi > th_hi?
+    S_VOTE_ANY          R19, P0, P1, CTRL_YLD(13)           ; uniform warp predicate P0
+    S_BRA               .dftk_lp_nxt, PRED_NP0, CTRL_ALU(5)
+
+    S_MOV_I             R29, 0, CTRL_ALU(1)                 ; ret_id = 0 (.dftk_ret_inc)
+    S_WARPSYNC_ALL      CTRL_ALU(6)
+    S_BRA               .dftk_sort32, PRED_PT, CTRL_ALU(5)
+
+.dftk_ret_inc:
+    S_ISETP_U32_I       CMP_NE, P0, R5, 0, CTRL_YLD(13)     ; has_any != 0? (uniform)
+    S_BRA               .dftk_do_lpmerge, PRED_P0, CTRL_ALU(5)
+
+    ; First non-empty round: adopt inc_desc directly without 5-step merge
+    S_MOV_R             R0, R2, CTRL_ALU(1)
+    S_MOV_R             R1, R3, CTRL_ALU(1)
+    S_MOV_I             R5, 1,  CTRL_ALU(6)                 ; R0 gap = 8c >= 6c
+    S_SHFL_IDX          R4, R0, 31, CTRL_WR(0, 2)           ; th_hi = lane31(R0)
+    S_NOP               CTRL_WAIT(1, 1)
+    S_BRA               .dftk_lp_nxt, PRED_PT, CTRL_ALU(5)
+
+.dftk_do_lpmerge:
+    ; Bitonic merge: max(cur[lane], inc[31 - lane]) -> 5-step descending merge32
+    S_SHFL_BFLY         R16, R2, 31, CTRL_WR(0, 1)          ; inc[31 - lane].hi
+    S_SHFL_BFLY         R17, R3, 31, CTRL_WR(1, 2)          ; inc[31 - lane].lo
+    DF2R_HALF_CLEAN_MAX 3
+    S_MOV_I             R29, 1, CTRL_ALU(1)                 ; ret_id = 1 (.dftk_ret_lpmerge)
+    S_BRA               .dftk_merge32, PRED_PT, CTRL_ALU(5)
+
+.dftk_ret_lpmerge:
+    S_MOV_R             R0, R2, CTRL_ALU(1)
+    S_MOV_R             R1, R3, CTRL_ALU(6)                 ; R0 gap = 7c >= 6c
+    S_SHFL_IDX          R4, R0, 31, CTRL_WR(0, 2)           ; update th_hi
     S_NOP               CTRL_WAIT(1, 1)
 
-    DF2R_RESCAN8
-
-    S_MOV_I             R29, 0, CTRL_ALU(1)                 ; step = 0
-    S_MOV_I             R30, 0, CTRL_ALU(6)                 ; found = 0
-
-.dftk_lp:
-    S_ISETP_U32_R       CMP_GE, P0, R29, R32, CTRL_YLD(13)
-    S_BRA               .dftk_sort, PRED_P0, CTRL_ALU(5)
-
-    ; Warp argmax over (R8, R9) -> (R10, R11)
-    S_MOV_R             R10, R8, CTRL_ALU(1)
-    S_MOV_R             R11, R9, CTRL_ALU(6)
+.dftk_lp_nxt:
     S_WARPSYNC_ALL      CTRL_ALU(6)
-    DF2R_ARGMAX_STEP    R10, R11, R12, R13, 16, R14
-    DF2R_ARGMAX_STEP    R10, R11, R12, R13, 8,  R14
-    DF2R_ARGMAX_STEP    R10, R11, R12, R13, 4,  R14
-    DF2R_ARGMAX_STEP    R10, R11, R12, R13, 2,  R14
-    DF2R_ARGMAX_STEP    R10, R11, R12, R13, 1,  R14
-
-    S_SHL_I             R15, R27, 2, CTRL_ALU(1)            ; wid * 4
-    S_ISETP_U32_I       CMP_EQ, P0, R26, 0, CTRL_YLD(13)
-    S_STS               R15, 0x00, R10, CTRL_RD(5, 1), PRED_P0
-    S_STS               R15, 0x20, R11, CTRL_RD(5, 2), PRED_P0
-    S_BAR_SYNC          CTRL_WAIT(32, 6)
-
-    ; Warp 0 reduces the 8 warp winners -> s_win_val (+0x40), s_win_idx (+0x44)
-    S_ISETP_U32_I       CMP_NE, P0, R27, 0, CTRL_YLD(13)
-    S_BRA               .dftk_bcast, PRED_P0, CTRL_ALU(5)
-
-    S_MOV_R             R10, R33, CTRL_ALU(1)
-    S_MOV_I             R11, 0xffffffff, CTRL_ALU(1)
-    S_SHL_I             R15, R26, 2, CTRL_ALU(1)            ; lane * 4
-    S_ISETP_U32_I       CMP_LT, P1, R26, 8, CTRL_YLD(13)
-    S_LDS               R10, R15, 0x00, CTRL_WR(0, 1), PRED_P1
-    S_LDS               R11, R15, 0x20, CTRL_WR(1, 2), PRED_P1
-    S_WARPSYNC_ALL      CTRL_WAIT(3, 6)
-    DF2R_ARGMAX_STEP    R10, R11, R12, R13, 4, R14
-    DF2R_ARGMAX_STEP    R10, R11, R12, R13, 2, R14
-    DF2R_ARGMAX_STEP    R10, R11, R12, R13, 1, R14
-    S_ISETP_U32_I       CMP_EQ, P1, R26, 0, CTRL_YLD(13)
-    S_STS               RZ, 0x40, R10, CTRL_RD(5, 1), PRED_P1
-    S_STS               RZ, 0x44, R11, CTRL_RD(5, 2), PRED_P1
-    S_NOP               CTRL_WAIT(32, 1)
-
-.dftk_bcast:
-    S_BAR_SYNC          CTRL_ALU(6)
-    S_LDS               R10, RZ, 0x40, CTRL_WR(0, 1)        ; win_val
-    S_LDS               R11, RZ, 0x44, CTRL_WR(1, 2)        ; win_idx
-    ; Ordered GT: stops on -FLT_MAX, -inf, or NaN
-    S_FSETP_R           CMP_GT, P0, R10, R33, CTRL_WAIT_YLD(3, 13)
-    S_BRA               .dftk_sort, PRED_NP0, CTRL_ALU(5)
-
-    ; Thread 0 records winner index into s_sel_idx[found]
-    S_SHL_I             R15, R30, 2, CTRL_ALU(1)
-    S_ISETP_U32_I       CMP_EQ, P1, R24, 0, CTRL_YLD(13)
-    S_STS               R15, 0x80, R11, CTRL_RD(5, 2), PRED_P1
-    S_NOP               CTRL_WAIT(32, 1)
-    S_IADD3_I           R30, R30, 1, RZ, CTRL_ALU(1)        ; found++
-
-    ; Only winning thread masks its slot and rescans R0..R7
-    S_LOP3_I            R12, R11, 255, LOP3_AND, CTRL_ALU(6)
-    S_ISETP_U32_R       CMP_NE, P1, R12, R24, CTRL_YLD(13)
-    S_BRA               .dftk_step_nxt, PRED_P1, CTRL_ALU(5)
-
-    S_SHF_R_U32_I       R13, R11, 8, CTRL_ALU(6)            ; wj (0..7)
-    %assign _dj 0
-    %rep 8
-        S_ISETP_U32_I   CMP_EQ, P2, R13, _dj, CTRL_ALU(6)
-        S_SEL_R         _dj, R33, _dj, P2, CTRL_ALU(1)
-        %assign _dj (_dj + 1)
-    %endrep
-    S_NOP               CTRL_ALU(5)
-    DF2R_RESCAN8
-
-.dftk_step_nxt:
-    S_WARPSYNC_ALL      CTRL_ALU(6)
-    S_BAR_SYNC          CTRL_ALU(6)
-    S_IADD3_I           R29, R29, 1, RZ, CTRL_ALU(6)
+    S_IADD3_I           R7,  R7,  1,   RZ, CTRL_ALU(1)      ; r++
+    S_IADD3_I           R6,  R6,  256, RZ, CTRL_ALU(1)      ; c += 256
+    S_IADD3_I           R38, R38, 256, RZ, CTRL_ALU(4)      ; warp_base += 256
     S_BRA               .dftk_lp, PRED_PT, CTRL_ALU(5)
 
-.dftk_sort:
-    S_BAR_SYNC          CTRL_ALU(6)
-    S_ISETP_U32_I       CMP_NE, P0, R24, 0, CTRL_YLD(13)
+    ; ========================================================================
+    ; Phase 2: 3-Barrier Parallel SMEM Tree Merge (8 -> 4 -> 2 -> 1 warps)
+    ;   All 8 warps execute BAR #1, #2, #3 (deadlock-free; 0 WAW/WAR across slots).
+    ; ========================================================================
+.dftk_tree:
+    S_WARPSYNC_ALL      CTRL_ALU(6)
+    ; Stage 1 store: warps 4..7 store into slots 0..3
+    S_ISETP_U32_I       CMP_LT, P0, R27, 4, CTRL_YLD(13)
+    S_BRA               .dftk_bar1, PRED_P0, CTRL_ALU(5)
+
+    S_IADD3_I           R22, R27, -4, RZ, CTRL_ALU(6)       ; slot = wid - 4
+    S_SHL_I             R22, R22, 8, CTRL_ALU(6)            ; slot * 256
+    S_IADD3_R           R22, R22, R35, RZ, CTRL_ALU(6)      ; + lane * 8
+    S_STS_64            R22, 0, R0, CTRL_RD(5, 2)
+    S_NOP               CTRL_WAIT(32, 1)
+
+.dftk_bar1:
+    S_BAR_SYNC          CTRL_ALU(6)                         ; BAR #1 of 3
+
+    ; Stage 1 merge: warps 0..3 load partner slot wid reversed & merge
+    S_ISETP_U32_I       CMP_GE, P0, R27, 4, CTRL_YLD(13)
+    S_BRA               .dftk_bar2, PRED_P0, CTRL_ALU(5)
+
+    S_SHL_I             R22, R27, 8, CTRL_ALU(6)            ; wid * 256
+    S_IADD3_R           R22, R22, R34, RZ, CTRL_ALU(6)      ; + (lane ^ 31) * 8
+    S_LDS_64            R16, R22, 0, CTRL_WR(0, 2)
+    S_WARPSYNC_ALL      CTRL_WAIT(1, 6)
+    DF2R_HALF_CLEAN_MAX 0
+    S_MOV_I             R29, 2, CTRL_ALU(1)                 ; ret_id = 2 (.dftk_ret_t1)
+    S_BRA               .dftk_merge32, PRED_PT, CTRL_ALU(5)
+
+.dftk_ret_t1:
+    S_MOV_R             R0, R2, CTRL_ALU(1)
+    S_MOV_R             R1, R3, CTRL_ALU(6)
+    ; Warps 2..3 overwrite their own private slot wid (0x200 / 0x300)
+    S_ISETP_U32_I       CMP_LT, P0, R27, 2, CTRL_YLD(13)
+    S_BRA               .dftk_bar2, PRED_P0, CTRL_ALU(5)
+
+    S_SHL_I             R22, R27, 8, CTRL_ALU(6)            ; wid * 256
+    S_IADD3_R           R22, R22, R35, RZ, CTRL_ALU(6)      ; + lane * 8
+    S_WARPSYNC_ALL      CTRL_ALU(6)
+    S_STS_64            R22, 0, R0, CTRL_RD(5, 2)
+    S_NOP               CTRL_WAIT(32, 1)
+
+.dftk_bar2:
+    S_BAR_SYNC          CTRL_ALU(6)                         ; BAR #2 of 3
+
+    ; Stage 2 merge: warps 0..1 load partner slot (wid + 2) reversed & merge
+    S_ISETP_U32_I       CMP_GE, P0, R27, 2, CTRL_YLD(13)
+    S_BRA               .dftk_bar3, PRED_P0, CTRL_ALU(5)
+
+    S_SHL_I             R22, R27, 8, CTRL_ALU(6)            ; wid * 256
+    S_IADD3_R           R22, R22, R34, RZ, CTRL_ALU(6)      ; + (lane ^ 31) * 8
+    S_LDS_64            R16, R22, 0x200, CTRL_WR(0, 2)      ; slot wid + 2
+    S_WARPSYNC_ALL      CTRL_WAIT(1, 6)
+    DF2R_HALF_CLEAN_MAX 0
+    S_MOV_I             R29, 3, CTRL_ALU(1)                 ; ret_id = 3 (.dftk_ret_t2)
+    S_BRA               .dftk_merge32, PRED_PT, CTRL_ALU(5)
+
+.dftk_ret_t2:
+    S_MOV_R             R0, R2, CTRL_ALU(1)
+    S_MOV_R             R1, R3, CTRL_ALU(6)
+    ; Warp 1 overwrites its own private slot 3 (0x300)
+    S_ISETP_U32_I       CMP_EQ, P0, R27, 0, CTRL_YLD(13)
+    S_BRA               .dftk_bar3, PRED_P0, CTRL_ALU(5)
+
+    S_WARPSYNC_ALL      CTRL_ALU(6)
+    S_STS_64            R35, 0x300, R0, CTRL_RD(5, 2)       ; R35 = lane * 8
+    S_NOP               CTRL_WAIT(32, 1)
+
+.dftk_bar3:
+    S_BAR_SYNC          CTRL_ALU(6)                         ; BAR #3 of 3
+
+    ; Warps 1..7 exit; Warp 0 finishes Stage 3, chrono sort, trim & output
+    S_ISETP_U32_I       CMP_NE, P0, R27, 0, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
 
-    ; Thread 0 loads far_cpos[s_sel_idx[m]] -> s_sel_cpos[m] (+0x100)
-    S_MOV_I             R12, 0, CTRL_ALU(6)                 ; m = 0
-.dftk_cp_lp:
-    S_ISETP_U32_R       CMP_GE, P0, R12, R30, CTRL_YLD(13)
-    S_BRA               .dftk_ins_init, PRED_P0, CTRL_ALU(5)
-    S_SHL_I             R15, R12, 2, CTRL_ALU(6)
-    S_LDS               R13, R15, 0x80, CTRL_WR(0, 2)       ; cslot
+    S_LDS_64            R16, R34, 0x300, CTRL_WR(0, 2)      ; R34 = (lane ^ 31) * 8
+    S_WARPSYNC_ALL      CTRL_WAIT(1, 6)
+    DF2R_HALF_CLEAN_MAX 0
+    S_MOV_I             R29, 4, CTRL_ALU(1)                 ; ret_id = 4 (.dftk_ret_t3)
+    S_BRA               .dftk_merge32, PRED_PT, CTRL_ALU(5)
+
+    ; ========================================================================
+    ; Phase 3 (Warp 0): Parallel far_cpos LDG, Bitonic Chrono Sort, Trim & STG
+    ; ========================================================================
+.dftk_ret_t3:
+    ; Global Top-32 descending in (R2, R3); lane selected iff R2 != 0 && lane < k_ret
+    S_ISETP_U32_I       CMP_NE, P1, R2, 0, CTRL_ALU(1)
+    S_ISETP_U32_R       CMP_LT, P2, R26, R32, CTRL_ALU(5)   ; P1=6c, P2=6c at SEL
+    S_SEL_I             R18, R23, 0, P1, CTRL_ALU(1)
+    S_SEL_I             R19, R23, 0, P2, CTRL_ALU(4)
+    S_LOP3_R            R18, R18, R19, LOP3_AND, CTRL_ALU(4)
+    S_ISETP_U32_I       CMP_NE, P5, R18, 0, CTRL_YLD(13)    ; P5 = selected
+    S_VOTE_ANY          R19, P0, P5, CTRL_YLD(13)
+    S_MOV_I             R30, 0, CTRL_ALU(1)                 ; default found = 0
+    S_MOV_I             R15, 0xffffffff, CTRL_ALU(1)        ; default cslot = -1
+    S_BRA               .dftk_write, PRED_NP0, CTRL_ALU(5)
+
+    ; Parallel 32-lane LDG of far_cpos[cslot] (1 round-trip vs 32 serialized)
+    S_LOP3_I            R18, R3, 0xffffffff, LOP3_XOR, CTRL_ALU(1) ; cslot = ~key_lo
     S_MOV_C0            R16, 0x178, CTRL_ALU(1)             ; far_cpos_va
-    S_MOV_C0            R17, 0x17c, CTRL_WAIT(1, 6)
-    S_IMAD_WIDE_U32_I   R16, R13, 4, R16, CTRL_ALU(6)
-    S_LDG_E             R14, R16, 0, CTRL_WR(1, 2)          ; cpos
-    S_STS               R15, 0x100, R14, CTRL_RD_WAIT(5, 2, 2)
-    S_IADD3_I           R12, R12, 1, RZ, CTRL_WAIT(32, 6)
-    S_BRA               .dftk_cp_lp, PRED_PT, CTRL_ALU(5)
+    S_MOV_C0            R17, 0x17c, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R16, R18, 4, R16, CTRL_ALU(6)
+    S_MOV_I             R14, 0, CTRL_ALU(6)
+    S_LDG_E             R14, R16, 0, CTRL_WR(0, 2), PRED_P5 ; cpos (bar 0)
+    ; Descending key for ascending signed far_cpos, tie: smaller cslot first:
+    ;   cp_key_hi = cpos ^ 0x7fffffff (INT32_MIN->0xffffffff .. INT32_MAX->0x00000000)
+    ;   cp_key_lo = ~cslot (>= 0xfffff800 for cslot <= 2047; strictly > invalid 0)
+    S_LOP3_I            R14, R14, 0x7fffffff, LOP3_XOR, CTRL_WAIT(1, 4)
+    S_SEL_I             R2,  R14, 0, P5, CTRL_ALU(1)
+    S_SEL_I             R3,  R3,  0, P5, CTRL_ALU(1)
+    S_MOV_I             R29, 5, CTRL_ALU(1)                 ; ret_id = 5 (.dftk_ret_cp)
+    S_WARPSYNC_ALL      CTRL_ALU(6)
+    S_BRA               .dftk_sort32, PRED_PT, CTRL_ALU(5)
 
-.dftk_ins_init:
-    ; Insertion-sort ascending by signed far_cpos (tie: smaller cslot first)
-    S_MOV_I             R12, 1, CTRL_ALU(6)                 ; i = 1
-.dftk_ins_i:
-    S_ISETP_U32_R       CMP_GE, P0, R12, R30, CTRL_YLD(13)
-    S_BRA               .dftk_trim_init, PRED_P0, CTRL_ALU(5)
-    S_SHL_I             R15, R12, 2, CTRL_ALU(6)
-    S_LDS               R18, R15, 0x100, CTRL_WR(0, 1)      ; key_cp
-    S_LDS               R19, R15, 0x80,  CTRL_WR(1, 2)      ; key_id
-    S_MOV_R             R13, R12, CTRL_WAIT(3, 6)           ; j = i
-.dftk_ins_j:
-    S_ISETP_U32_I       CMP_EQ, P0, R13, 0, CTRL_YLD(13)
-    S_BRA               .dftk_ins_put, PRED_P0, CTRL_ALU(5)
-    S_IADD3_I           R14, R13, -1, RZ, CTRL_ALU(6)       ; j - 1
-    S_SHL_I             R15, R14, 2, CTRL_ALU(6)
-    S_LDS               R20, R15, 0x100, CTRL_WR(0, 1)      ; prev_cp
-    S_LDS               R21, R15, 0x80,  CTRL_WR(1, 2)      ; prev_id
-    S_ISETP_S32_R       CMP_GT, P1, R20, R18, CTRL_WAIT(3, 1)
-    S_ISETP_S32_R       CMP_EQ, P2, R20, R18, CTRL_ALU(1)
-    S_ISETP_U32_R       CMP_GT, P3, R21, R19, CTRL_YLD(13)
-    S_BRA               .dftk_ins_shift, PRED_P1, CTRL_ALU(5)
-    S_BRA               .dftk_ins_put,   PRED_NP2, CTRL_ALU(5)
-    S_BRA               .dftk_ins_put,   PRED_NP3, CTRL_ALU(5)
-.dftk_ins_shift:
-    S_SHL_I             R22, R13, 2, CTRL_ALU(6)
-    S_STS               R22, 0x100, R20, CTRL_RD(5, 1)
-    S_STS               R22, 0x80,  R21, CTRL_RD(5, 2)
-    S_MOV_R             R13, R14, CTRL_WAIT(32, 6)
-    S_BRA               .dftk_ins_j, PRED_PT, CTRL_ALU(5)
-.dftk_ins_put:
-    S_SHL_I             R22, R13, 2, CTRL_ALU(6)
-    S_STS               R22, 0x100, R18, CTRL_RD(5, 1)
-    S_STS               R22, 0x80,  R19, CTRL_RD(5, 2)
-    S_IADD3_I           R12, R12, 1, RZ, CTRL_WAIT(32, 6)
-    S_BRA               .dftk_ins_i, PRED_PT, CTRL_ALU(5)
-
-.dftk_trim_init:
-    ; Pop trailing chunks overlapping local ring suffix [p0 - 2048 + found*16, p0)
-    S_IADD3_I           R34, R28, -2048, RZ, CTRL_ALU(6)    ; p_lo = p0 - 2048
-.dftk_trim_lp:
-    S_ISETP_U32_I       CMP_EQ, P0, R30, 0, CTRL_YLD(13)
-    S_BRA               .dftk_write, PRED_P0, CTRL_ALU(5)
-    S_IADD3_I           R12, R30, -1, RZ, CTRL_ALU(6)
-    S_SHL_I             R15, R12, 2, CTRL_ALU(6)
-    S_LDS               R18, R15, 0x100, CTRL_WR(0, 2)      ; last_cp
-    S_SHL_I             R13, R30, 4, CTRL_ALU(6)            ; found * 16
-    S_IADD3_R           R13, R34, R13, RZ, CTRL_ALU(6)      ; local_start
-    S_ISETP_S32_R       CMP_LT, P1, R18, R13, CTRL_WAIT_YLD(1, 13)
-    S_BRA               .dftk_write, PRED_P1, CTRL_ALU(5)
-    S_MOV_R             R30, R12, CTRL_ALU(6)               ; found--
-    S_BRA               .dftk_trim_lp, PRED_PT, CTRL_ALU(5)
+.dftk_ret_cp:
+    ; Unpack sorted ascending (cpos, cslot); valid lanes have R3 != 0
+    S_LOP3_I            R14, R2, 0x7fffffff, LOP3_XOR, CTRL_ALU(1) ; cpos (i32)
+    S_LOP3_I            R15, R3, 0xffffffff, LOP3_XOR, CTRL_ALU(1) ; cslot (u32)
+    ; Exact parallel trailing overlap trim against [p0 - 2048 + found*16, p0):
+    ;   new_found = max({lane + 1 : valid && cpos <s (p0 - 2048) + (lane + 1)*16}, 0)
+    S_IADD3_I           R18, R28, -2048, RZ, CTRL_ALU(1)    ; p_lo = p0 - 2048
+    S_IADD3_I           R19, R26, 1, RZ, CTRL_ALU(6)        ; lane + 1
+    S_SHL_I             R19, R19, 4, CTRL_ALU(6)            ; (lane + 1) * 16
+    S_IADD3_R           R18, R18, R19, RZ, CTRL_ALU(4)      ; local_start(lane)
+    S_ISETP_U32_I       CMP_NE, P1, R3, 0, CTRL_ALU(1)      ; valid?
+    S_ISETP_S32_R       CMP_LT, P2, R14, R18, CTRL_ALU(5)   ; cpos <s local_start?
+    S_SEL_I             R18, R23, 0, P1, CTRL_ALU(1)
+    S_SEL_I             R19, R23, 0, P2, CTRL_ALU(4)
+    S_LOP3_R            R18, R18, R19, LOP3_AND, CTRL_ALU(4)
+    S_ISETP_U32_I       CMP_NE, P1, R18, 0, CTRL_YLD(13)
+    S_VOTE_ANY          R19, P0, P1, CTRL_ALU(6)            ; keep_ok ballot mask
+    ; Branchless msb_plus_1(R19) -> R30 in 0..32 (0 SMEM, 0 loops)
+    S_MOV_I             R30, 0, CTRL_ALU(6)
+    %assign _ms 16
+    %rep 5
+        S_SHF_R_U32_I   R20, R19, _ms, CTRL_ALU(4)
+        S_ISETP_U32_I   CMP_NE, P1, R20, 0, CTRL_ALU(1)
+        S_IADD3_I       R21, R30, _ms, RZ, CTRL_ALU(5)      ; P1 gap = 6c
+        S_SEL_R         R19, R20, R19, P1, CTRL_ALU(1)
+        S_SEL_R         R30, R21, R30, P1, CTRL_ALU(4)
+        %assign _ms (_ms >> 1)
+    %endrep
+    S_IADD3_R           R30, R30, R19, RZ, CTRL_ALU(4)      ; new_found (0..32)
 
 .dftk_write:
+    ; Parallel 32-lane coalesced 128B write of out_topidx[kh, 0..31] + lane-0 out_nfar[kh]
     S_MOV_C0            R16, 0x168, CTRL_ALU(1)             ; out_nfar_va
     S_MOV_C0            R17, 0x16c, CTRL_ALU(1)
     S_MOV_C0            R36, 0x160, CTRL_ALU(1)             ; out_topidx_va
     S_MOV_C0            R37, 0x164, CTRL_ALU(1)
-    S_MOV_I             R38, 0xffffffff, CTRL_ALU(1)        ; -1 pad
-    S_SHL_I             R14, R25, 5, CTRL_ALU(6)            ; kh * 32
-    S_IMAD_WIDE_U32_I   R16, R25, 4, R16, CTRL_ALU(1)
-    S_IMAD_WIDE_U32_I   R36, R14, 4, R36, CTRL_ALU(6)
-    S_STG_E             R16, 0, R30, CTRL_RD(5, 2)
-    S_MOV_I             R12, 0, CTRL_WAIT(32, 6)
-    S_MOV_I             R39, 1, CTRL_ALU(6)
+    S_IMAD_I            R18, R25, 32, R26, CTRL_ALU(6)      ; kh * 32 + lane
+    S_IMAD_WIDE_U32_I   R16, R25, 4, R16, CTRL_ALU(1)       ; &out_nfar[kh]
+    S_IMAD_WIDE_U32_I   R36, R18, 4, R36, CTRL_ALU(1)       ; &out_topidx[kh, lane]
+    S_ISETP_U32_R       CMP_LT, P1, R26, R30, CTRL_ALU(1)   ; lane < found?
+    S_ISETP_U32_I       CMP_EQ, P0, R26, 0, CTRL_YLD(12)    ; lane == 0?
+    S_SEL_I             R18, R15, 0xffffffff, P1, CTRL_ALU(6) ; cslot or -1 pad
+    S_STG_E             R16, 0, R30, CTRL_RD(5, 1), PRED_P0
+    S_STG_E             R36, 0, R18, CTRL_RD(5, 2)
+    S_EXIT              PRED_PT, CTRL_WAIT(32, 5)
 
-.dftk_wlp:
-    S_ISETP_U32_I       CMP_GE, P0, R12, 32, CTRL_YLD(13)
-    S_BRA               .dftk_done, PRED_P0, CTRL_ALU(5)
-    S_MOV_R             R18, R38, CTRL_ALU(1)               ; default -1
-    S_SHL_I             R15, R12, 2, CTRL_ALU(1)
-    S_ISETP_U32_R       CMP_LT, P1, R12, R30, CTRL_YLD(13)
-    S_LDS               R18, R15, 0x80, CTRL_WR(0, 2), PRED_P1
-    S_STG_E             R36, 0, R18, CTRL_RD_WAIT(5, 1, 2)
-    S_IMAD_WIDE_U32_I   R36, R39, 4, R36, CTRL_WAIT(32, 1)
-    S_IADD3_I           R12, R12, 1, RZ, CTRL_ALU(6)
-    S_BRA               .dftk_wlp, PRED_PT, CTRL_ALU(5)
+    ; ========================================================================
+    ; Shared 15-Step 32-Lane Bitonic Sort / 5-Step Merge (R2=hi, R3=lo desc)
+    ;   Dispatched via R29 in {0..5} to stay well below the 12 KiB L0I$ cliff.
+    ; ========================================================================
+.dftk_sort32:
+    DF2R_BITONIC_STEP   1,  2,  0, 1
+    DF2R_BITONIC_STEP   2,  4,  1, 2
+    DF2R_BITONIC_STEP   1,  4,  0, 2
+    DF2R_BITONIC_STEP   4,  8,  2, 3
+    DF2R_BITONIC_STEP   2,  8,  1, 3
+    DF2R_BITONIC_STEP   1,  8,  0, 3
+    DF2R_BITONIC_STEP   8,  16, 3, 4
+    DF2R_BITONIC_STEP   4,  16, 2, 4
+    DF2R_BITONIC_STEP   2,  16, 1, 4
+    DF2R_BITONIC_STEP   1,  16, 0, 4
+.dftk_merge32:
+    DF2R_BITONIC_STEP   16, 32, 4, 5
+    DF2R_BITONIC_STEP   8,  32, 3, 5
+    DF2R_BITONIC_STEP   4,  32, 2, 5
+    DF2R_BITONIC_STEP   2,  32, 1, 5
+    DF2R_BITONIC_STEP   1,  32, 0, 5
 
-.dftk_done:
-    S_EXIT              PRED_PT, CTRL_ALU(5)
+    S_ISETP_U32_I       CMP_EQ, P0, R29, 0, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_EQ, P1, R29, 1, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_EQ, P2, R29, 2, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_EQ, P3, R29, 3, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_EQ, P4, R29, 4, CTRL_YLD(12)
+    S_BRA               .dftk_ret_inc,     PRED_P0, CTRL_ALU(5)
+    S_BRA               .dftk_ret_lpmerge, PRED_P1, CTRL_ALU(5)
+    S_BRA               .dftk_ret_t1,      PRED_P2, CTRL_ALU(5)
+    S_BRA               .dftk_ret_t2,      PRED_P3, CTRL_ALU(5)
+    S_BRA               .dftk_ret_t3,      PRED_P4, CTRL_ALU(5)
+    S_BRA               .dftk_ret_cp,      PRED_PT, CTRL_ALU(5)
+
     S_END_KERNEL
     S_PAD_256
 
