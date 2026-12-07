@@ -3260,13 +3260,31 @@ pbt_emit_bn_gemm:
     mov     ebx, [rdi + GSLOT_QTYPE]
     cmp     eax, 16
     ja      .pbg_bn32
-    ; BN=16: regs=64, smem=0x4000
-    mov     r14d, 64
     cmp     ebx, QT_I8G64_RD32
     je      .pbg_16_i8
+%ifdef BN16_LEGACY
+    ; Legacy un-pipelined BN=16 VFP6 (A/B compile-time fallback): regs=64, smem=0x4000
+    mov     r14d, 64
     lea     rsi, [rel k_gemv_bn16_hmma_vfp6_sm70]
+%elifdef BN16_NO_PIPE
+    mov     r14d, 64
+    lea     rsi, [rel k_gemv_bn16_hmma_vfp6_sm70]
+%else
+    ; Pipelined BN=16 VFP6 (1-SB-ahead X+W + ping-pong LDS): regs=80 (MaxR=R77, 3 CTAs/SM = 240/wave on 80 SMs).
+    ; Guard M <= 7680 (grid_x <= 240) so M=8704 (gx=272, e.g. under -DBN16_NO_FUSED_SWIGLU) keeps
+    ; regs=64 legacy (4 CTAs/SM = 320/wave) instead of spilling into a 32-CTA second tail wave!
+    cmp     dword [rsp + 24], 7680
+    ja      .pbg_16_vfp6_leg
+    mov     r14d, 80
+    lea     rsi, [rel k_gemv_bn16_hmma_vfp6_pipe_sm70]
+    jmp     .pbg_go
+.pbg_16_vfp6_leg:
+    mov     r14d, 64
+    lea     rsi, [rel k_gemv_bn16_hmma_vfp6_sm70]
+%endif
     jmp     .pbg_go
 .pbg_16_i8:
+    mov     r14d, 64
     lea     rsi, [rel k_gemv_bn16_hmma_i8g64_sm70]
     jmp     .pbg_go
 .pbg_bn32:
@@ -3903,6 +3921,39 @@ pbt_build_graph:
     mov     dword [rdx + 0x1bc], 0
     mov     [rdx + 0x1c0], r13d
 
+%ifndef BN16_LEGACY
+%ifndef BN16_NO_FUSED_SWIGLU
+    ; Fused BN=16 VFP6 gate+up+SiLU(gate)*up -> FP16 in ACT_BUFA_OFF (-128 QMDs, 0 FP32 FFN traffic!)
+    cmp     dword [rsp + 20], 16
+    ja      .pbg_ffn_unfused
+    mov     rdi, [rsp + 32]
+    cmp     dword [rdi + SL_FFN_GATE*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
+    jne     .pbg_ffn_unfused
+    cmp     dword [rdi + SL_FFN_UP*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
+    jne     .pbg_ffn_unfused
+    PBT_Q   k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70, (FFN_LOCAL / 16), 1, 256, 80, 0x4000
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_BUFA_OFF]
+    mov     [rdx + 0x160], r8               ; out_f16_va (disjoint from ACT_XF16_OFF!)
+    mov     rdi, [rsp + 32]
+    mov     r8, [rdi + SL_FFN_GATE*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x168], r8               ; w0_va (gate_proj)
+    lea     r8, [rcx + ACT_XF16_OFF]
+    mov     [rdx + 0x170], r8               ; x_f16_va
+    lea     r8, [rcx + ACT_STATE_OFF]
+    mov     [rdx + 0x178], r8               ; state_va ([+16] = B_tot)
+    mov     dword [rdx + 0x180], FFN_LOCAL  ; M = 8704
+    mov     dword [rdx + 0x184], DIM        ; K = 5120
+    mov     dword [rdx + 0x188], 0          ; swap_gu = 0
+    mov     r8d, [rsp + 20]
+    mov     [rdx + 0x198], r8d              ; B_imm = B_tot
+    mov     r8, [rdi + SL_FFN_UP*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1a0], r8               ; w1_va (up_proj)
+    lea     rdx, [rcx + ACT_BUFA_OFF]       ; ffn_down reads fused FP16 from ACT_BUFA_OFF
+    jmp     .pbg_ffn_down_emit
+.pbg_ffn_unfused:
+%endif
+%endif
     ; FFN gate (M=8704, K=5120 -> ACT_BUFA_OFF)
     mov     eax, [rsp + 20]
     push    rax
@@ -3949,16 +4000,17 @@ pbt_build_graph:
     lea     r8, [rcx + ACT_STATE_OFF]
     mov     [rdx + 0x178], r8
     mov     dword [rdx + 0x180], FFN_LOCAL
+    lea     rdx, [rcx + ACT_XF16_OFF]
 
+.pbg_ffn_down_emit:
     ; FFN down (M=5120, K=8704 -> PEER_PART1_OFF; FP16 layers 0..62, FP32 layer 63)
+    ; rdx = ACT_BUFA_OFF (fused BN=16 VFP6) or ACT_XF16_OFF (unfused BN=32 / fallback)
     mov     eax, [rsp + 20]
     push    rax
     mov     rdi, [rsp + 8 + 32]
     add     rdi, SL_FFN_DOWN * GSLOT_SIZE
     mov     rsi, [r12 + G_PEER_VA]
     add     rsi, PEER_PART1_OFF
-    mov     rdx, [r12 + G_ACT_VA]
-    add     rdx, ACT_XF16_OFF
     mov     ecx, DIM
     mov     r8d, FFN_LOCAL
     mov     r9d, 2

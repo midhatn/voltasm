@@ -140,6 +140,7 @@ extern k_vit_resize_patchify_sm70, k_vit_pos_interp_add_sm70, k_vit_layernorm_f1
 extern k_vit_rope2d_qkv_sm70, k_vit_fa2_d72_varlen_sm70, k_vit_bias_gelu_tanh_sm70
 extern k_vit_bias_res_add_sm70, k_vit_merger_gelu_erf_sm70, k_mrope_3d_interleaved_sm70
 extern k_gemv_bn16_hmma_vfp6_sm70, k_gemv_bn16_hmma_i8g64_sm70
+extern k_gemv_bn16_hmma_vfp6_pipe_sm70, k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70
 extern k_gemv_bn32_hmma_vfp6_sm70, k_gemv_bn32_hmma_i8g64_sm70
 
 global q38_engine_init
