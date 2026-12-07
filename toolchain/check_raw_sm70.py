@@ -103,87 +103,6 @@ def disassemble_chunk(chunk, backend, nv_exe=None, tmp_dir=None, name="kernel"):
     return "\n".join(lines) + "\n"
 
 
-_RAW_REG_MSG_RE = re.compile(
-    r"^R(\d+) from 0x([0-9a-f]+)\(([^)]+)\) gap=(\d+)c < (\d+)c$"
-)
-
-# Pre-existing shipped SM70 FMNMX <6c sites at baseline c173175 (zero FSEL, zero
-# FMA<->FALU, zero MUFU/SHFL/LD/ST, zero FP16x2->ST, zero INT->ST entries).
-# Keyed strictly by (kernel_name, prod_pc, cons_pc, reg, prod_op, cons_op, gap)
-# so any new kernel, shifted PC, or tighter gap fails closed immediately.
-# Remove entries after a follow-up silicon-verified PR raises PR7_CLAMP_F16_VAL
-# and the 3 idp4a FMNMX stalls to >=6c.
-LEGACY_FMNMX_RAW_ALLOWLIST = frozenset({
-    # Cross-pipe FMNMX -> F2F.F16.F32 (<6c; 3 latent sites via PR7_CLAMP_F16_VAL):
-    ("k_pr7_flash_decode_fp16q_q8kv_sm70", 0x1ec0, 0x1ee0, 29, "FMNMX", "F2F.F16.F32", 5),
-    ("k_pr7_kv_pack_fp4_nope_sm70", 0x0ce0, 0x0cf0, 20, "FMNMX", "F2F.F16.F32", 4),
-    ("k_pr7_kv_pack_fp4_nope_sm70", 0x1220, 0x1230, 20, "FMNMX", "F2F.F16.F32", 4),
-    # Same-pipe FMNMX -> FMNMX (<6c; 43 sites: 3 idp4a, 40 via PR7_CLAMP_F16_VAL):
-    ("k_flash_decode_q8_0_64_idp4a_sm70", 0x0540, 0x0560, 37, "FMNMX", "FMNMX", 5),
-    ("k_flash_decode_q8_0_64_idp4a_sm70", 0x0550, 0x0570, 34, "FMNMX", "FMNMX", 5),
-    ("k_flash_decode_q8_0_64_idp4a_sm70", 0x0560, 0x0570, 36, "FMNMX", "FMNMX", 4),
-    ("k_pr7_flash_decode_fp16q_q8kv_sm70", 0x0590, 0x05a0, 4, "FMNMX", "FMNMX", 4),
-    ("k_pr7_flash_decode_fp16q_q8kv_sm70", 0x05d0, 0x05e0, 5, "FMNMX", "FMNMX", 4),
-    ("k_pr7_flash_decode_fp16q_q8kv_sm70", 0x0610, 0x0620, 6, "FMNMX", "FMNMX", 4),
-    ("k_pr7_flash_decode_fp16q_q8kv_sm70", 0x0650, 0x0660, 7, "FMNMX", "FMNMX", 4),
-    ("k_pr7_flash_decode_fp16q_q8kv_sm70", 0x0700, 0x0710, 8, "FMNMX", "FMNMX", 4),
-    ("k_pr7_flash_decode_fp16q_q8kv_sm70", 0x0740, 0x0750, 9, "FMNMX", "FMNMX", 4),
-    ("k_pr7_flash_decode_fp16q_q8kv_sm70", 0x0780, 0x0790, 10, "FMNMX", "FMNMX", 4),
-    ("k_pr7_flash_decode_fp16q_q8kv_sm70", 0x07c0, 0x07d0, 11, "FMNMX", "FMNMX", 4),
-    ("k_pr7_flash_decode_fp16q_q8kv_sm70", 0x1950, 0x1960, 0, "FMNMX", "FMNMX", 4),
-    ("k_pr7_flash_decode_fp16q_q8kv_sm70", 0x1990, 0x19a0, 1, "FMNMX", "FMNMX", 4),
-    ("k_pr7_flash_decode_fp16q_q8kv_sm70", 0x19d0, 0x19e0, 2, "FMNMX", "FMNMX", 4),
-    ("k_pr7_flash_decode_fp16q_q8kv_sm70", 0x1a10, 0x1a20, 3, "FMNMX", "FMNMX", 4),
-    ("k_pr7_flash_decode_fp16q_q8kv_sm70", 0x1ab0, 0x1ac0, 4, "FMNMX", "FMNMX", 4),
-    ("k_pr7_flash_decode_fp16q_q8kv_sm70", 0x1af0, 0x1b00, 5, "FMNMX", "FMNMX", 4),
-    ("k_pr7_flash_decode_fp16q_q8kv_sm70", 0x1b30, 0x1b40, 6, "FMNMX", "FMNMX", 4),
-    ("k_pr7_flash_decode_fp16q_q8kv_sm70", 0x1b70, 0x1b80, 7, "FMNMX", "FMNMX", 4),
-    ("k_pr7_flash_decode_fp16q_q8kv_sm70", 0x1e70, 0x1e80, 28, "FMNMX", "FMNMX", 4),
-    ("k_pr7_flash_decode_fp16q_q8kv_sm70", 0x1eb0, 0x1ec0, 29, "FMNMX", "FMNMX", 4),
-    ("k_pr7_kv_pack_fp4_nope_sm70", 0x0cd0, 0x0ce0, 20, "FMNMX", "FMNMX", 4),
-    ("k_pr7_kv_pack_fp4_nope_sm70", 0x1210, 0x1220, 20, "FMNMX", "FMNMX", 4),
-    ("k_pr7_tap_f32_to_f16_clamped_sm70", 0x01a0, 0x01b0, 8, "FMNMX", "FMNMX", 4),
-    ("k_pr7_tap_f32_to_f16_clamped_sm70", 0x01e0, 0x01f0, 9, "FMNMX", "FMNMX", 4),
-    ("k_pr7_tap_f32_to_f16_clamped_sm70", 0x0220, 0x0230, 10, "FMNMX", "FMNMX", 4),
-    ("k_pr7_tap_f32_to_f16_clamped_sm70", 0x0260, 0x0270, 11, "FMNMX", "FMNMX", 4),
-    ("k_pr7_tap_f32_to_f16_clamped_sm70", 0x0330, 0x0340, 12, "FMNMX", "FMNMX", 4),
-    ("k_pr7_tap_f32_to_f16_clamped_sm70", 0x0370, 0x0380, 13, "FMNMX", "FMNMX", 4),
-    ("k_pr7_tap_f32_to_f16_clamped_sm70", 0x03b0, 0x03c0, 14, "FMNMX", "FMNMX", 4),
-    ("k_pr7_tap_f32_to_f16_clamped_sm70", 0x03f0, 0x0400, 15, "FMNMX", "FMNMX", 4),
-    ("k_pr7_tap_f32_to_f16_clamped_sm70", 0x04b0, 0x04c0, 16, "FMNMX", "FMNMX", 4),
-    ("k_pr7_tap_f32_to_f16_clamped_sm70", 0x04f0, 0x0500, 17, "FMNMX", "FMNMX", 4),
-    ("k_pr7_tap_f32_to_f16_clamped_sm70", 0x0530, 0x0540, 18, "FMNMX", "FMNMX", 4),
-    ("k_pr7_tap_f32_to_f16_clamped_sm70", 0x0570, 0x0580, 19, "FMNMX", "FMNMX", 4),
-    ("k_pr7_tap_f32_to_f16_clamped_sm70", 0x0630, 0x0640, 20, "FMNMX", "FMNMX", 4),
-    ("k_pr7_tap_f32_to_f16_clamped_sm70", 0x0670, 0x0680, 21, "FMNMX", "FMNMX", 4),
-    ("k_pr7_tap_f32_to_f16_clamped_sm70", 0x06b0, 0x06c0, 22, "FMNMX", "FMNMX", 4),
-    ("k_pr7_tap_f32_to_f16_clamped_sm70", 0x06f0, 0x0700, 23, "FMNMX", "FMNMX", 4),
-    ("k_pr7_tap_f32_to_f16_clamped_sm70", 0x07b0, 0x07c0, 24, "FMNMX", "FMNMX", 4),
-    ("k_pr7_tap_f32_to_f16_clamped_sm70", 0x07f0, 0x0800, 25, "FMNMX", "FMNMX", 4),
-    ("k_pr7_tap_f32_to_f16_clamped_sm70", 0x0830, 0x0840, 26, "FMNMX", "FMNMX", 4),
-    ("k_pr7_tap_f32_to_f16_clamped_sm70", 0x0870, 0x0880, 27, "FMNMX", "FMNMX", 4),
-})
-
-
-def _split_legacy_fmnmx(kernel_name, errs):
-    """Partition RAW errors into hard failures and exact allowlisted legacy FMNMX sites."""
-    hard, legacy = set(), set()
-    for err in errs:
-        cpc, ctxt, msg = err
-        m = _RAW_REG_MSG_RE.match(msg)
-        if m:
-            reg = int(m.group(1))
-            ppc = int(m.group(2), 16)
-            pop = m.group(3)
-            gap = int(m.group(4))
-            cop = parse_rw(ctxt)[0]
-            if (kernel_name, ppc, cpc, reg, pop, cop, gap) in LEGACY_FMNMX_RAW_ALLOWLIST:
-                legacy.add(err)
-                continue
-        hard.add(err)
-    return hard, legacy
-
-
 def _mio_store_data_regs(op, ops_str):
     """Return payload register indices read by an STG/STS instruction."""
     if not op.startswith(("STG", "STS")):
@@ -534,7 +453,6 @@ def audit_object(obj, disasm_mode="auto", nvdisasm_override=None):
         raise ValueError(f"{obj}: no k_* kernel symbols found in .rodata")
 
     hard_errs = 0
-    legacy_warns = 0
     mio_war_errs = 0
 
     with tempfile.TemporaryDirectory(prefix="rawchk_") as td:
@@ -550,39 +468,22 @@ def audit_object(obj, disasm_mode="auto", nvdisasm_override=None):
             chunk = blob[off:nxt]
             dis = disassemble_chunk(chunk, backend, nv_exe=nv_exe, tmp_dir=tdp, name=name)
             errs, war_findings = analyze_kernel(chunk, dis)
-            errs, legacy = _split_legacy_fmnmx(name, errs)
             hard_errs += len(errs)
-            legacy_warns += len(legacy)
             mio_war_errs += len(war_findings)
             if errs:
                 print(f"FAIL {name}: {len(errs)} CFG RAW errors!")
                 for pc, txt, msg in sorted(errs)[:10]:
                     print(f"  0x{pc:04x}: {txt} <-- {msg}")
-            if legacy:
-                n_f2f = sum(1 for _, ctxt, _ in legacy if parse_rw(ctxt)[0].startswith("F2F"))
-                n_self = len(legacy) - n_f2f
-                detail = []
-                if n_f2f:
-                    detail.append(f"{n_f2f} FMNMX->F2F")
-                if n_self:
-                    detail.append(f"{n_self} FMNMX->FMNMX")
-                print(
-                    f"WARN {name}: {len(legacy)} pre-existing allowlisted <6c site(s) "
-                    f"({', '.join(detail)})"
-                )
             if war_findings:
                 print(f"FAIL {name}: {len(war_findings)} CFG MIO-addr/src WAR errors!")
                 for pc, txt, msg in sorted(war_findings)[:10]:
                     print(f"  0x{pc:04x}: {txt} <-- {msg}")
 
-    warn_suffix = (
-        f" ({legacy_warns} legacy allowlisted FMNMX <6c warnings)" if legacy_warns else ""
-    )
     print(
         f"check_raw_sm70: {len(syms)} kernels checked, {hard_errs} CFG RAW errors "
         f"(<4c ALU / <6c cross-pipe/IMAD.MOV/FSEL/FMNMX/INT->FP16x2/MIO-addr/MIO-data/SHFL "
         f"/ <9c HADD2/FP16x2->ST/FP64 / <12c pred), "
-        f"{mio_war_errs} CFG MIO-addr/src WAR errors{warn_suffix}."
+        f"{mio_war_errs} CFG MIO-addr/src WAR errors."
     )
     return len(syms), hard_errs, mio_war_errs
 

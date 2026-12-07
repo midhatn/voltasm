@@ -748,9 +748,9 @@ k_flash_decode_q8_0_64_idp4a_sm70:
     S_FMAX_ABS_R        R34, R34, R1, CTRL_ALU(1)           ; max(|q0|, |q1|)
     S_FMAX_ABS_R        R35, R35, R3, CTRL_ALU(1)           ; max(|q2|, |q3|)
     S_FMAX_ABS_R        R36, R36, R5, CTRL_ALU(1)           ; max(|q4|, |q5|)
-    S_FMAX_ABS_R        R37, R37, R7, CTRL_ALU(4)           ; max(|q6|, |q7|)
+    S_FMAX_ABS_R        R37, R37, R7, CTRL_ALU(6)           ; max(|q6|, |q7|)
     S_FMAX_R            R34, R34, R35, CTRL_ALU(1)
-    S_FMAX_R            R36, R36, R37, CTRL_ALU(4)
+    S_FMAX_R            R36, R36, R37, CTRL_ALU(6)
     S_FMAX_R            R34, R34, R36, CTRL_ALU(6)
     DIA_SUB8_MAX_F32    R34, R35                            ; q_amax[grp]
 

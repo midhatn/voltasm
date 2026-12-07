@@ -25,7 +25,7 @@
     "kernel_count": 159,
     "instruction_slots": 80800,
     "rodata_bytes": 1292800,
-    "rodata_sha256": "ed695bb138b3fb837f127838dc438f2a51276cf68b86e3095e5339130706ba8b",
+    "rodata_sha256": "bbfbd4a09630584eb8db93e28b01d40eacd7dd1c1b33aeb41243386ceb227d26",
     "per_module_counts": {
       "kernels_batched_decode_sm70.asm": 4,
       "kernels_decode_hmma_sm70.asm": 14,
