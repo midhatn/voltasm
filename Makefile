@@ -57,7 +57,7 @@ COMMON_OBJS := \
 	$(BUILD)/pretok.o \
 	$(BUILD)/math.o
 
-.PHONY: all prof examples verify-static test emu-ci audit-cpu audit hygiene clean help
+.PHONY: all prof examples verify-static test test-core emu-ci audit-cpu audit hygiene clean help
 
 all: voltasm
 
@@ -137,8 +137,42 @@ verify-static: voltasm $(BUILD)/voltasm-prof $(BUILD)/test_hello $(BUILD)/test_n
 	./voltasm --help | grep -q '^Usage: voltasm '
 	./$(BUILD)/voltasm-prof --help | grep -q '^Usage: voltasm '
 
-test: $(BUILD)/kernels_all_q38.o voltasm | $(BUILD)
-	PYTHONPATH=toolchain:tools $(PYTHON) -B -m unittest discover -s tests -v
+EMU_CI_TESTS := \
+	tests/test_emu_sm70.py \
+	tests/test_qmd_ampere.py \
+	tests/test_sandbox_guard.py \
+	tests/test_sampler_x86.py \
+	tests/test_v100_ext_upgrades.py \
+	tests/test_kv_value_centering.py \
+	tests/test_flash_decode_q8_2cta.py \
+	tests/test_fa_verify_hmma_q8.py \
+	tests/test_serving_coalesce.py \
+	tests/test_df2_retrieve.py \
+	tests/test_df2_swa_hmma.py \
+	tests/test_joint_spec_runtime.py \
+	tests/test_ev_tau.py \
+	tests/test_ops_qa_gate.py \
+	tests/test_serve_concurrent.py \
+	tests/test_fa2_q8_prefill.py \
+	tests/test_fa2_fp4_prefill.py \
+	tests/test_fa_verify_hmma_fp4.py \
+	tests/test_df2_qmd_prune.py \
+	tests/test_b1_barrier_qmd_trim.py \
+	tests/test_bn16_fused.py \
+	tests/test_gdn_multislot_sm70.py \
+	tests/test_attn_multislot_sm70.py \
+	tests/test_nvlink_watchdog.py \
+	tests/test_dlsa_sm70.py \
+	tests/test_dlsa_host_runtime.py \
+	tests/test_diamond_v2_i8g64.py \
+	tests/test_gdn_fp32_decay.py \
+	tests/test_prefill_lmhead_skip.py
+
+# Auto-discover all non-emu-ci tests so CORE_TESTS + EMU_CI_TESTS partitions tests/test_*.py with 0 duplicates.
+CORE_TESTS := $(sort $(filter-out $(EMU_CI_TESTS),$(wildcard tests/test_*.py)))
+
+test-core: $(BUILD)/kernels_all_q38.o voltasm | $(BUILD)
+	PYTHONPATH=toolchain:tools $(PYTHON) -B -m unittest -v $(CORE_TESTS)
 	$(PYTHON) -B toolchain/sass.py asm --arch SM86 examples/hello.sass -o $(BUILD)/hello_sm86.bin
 	$(PYTHON) -B toolchain/sass.py dis --arch SM86 $(BUILD)/hello_sm86.bin > $(BUILD)/hello_sm86.dis.sass
 	$(PYTHON) -B toolchain/sass.py verify --arch SM86 $(BUILD)/hello_sm86.bin
@@ -151,34 +185,9 @@ test: $(BUILD)/kernels_all_q38.o voltasm | $(BUILD)
 	$(PYTHON) -B tests/check_provenance.py $(BUILD)/kernels_all_q38.o
 
 emu-ci: $(BUILD)/kernels_all_q38.o
-	PYTHONPATH=toolchain:tools $(PYTHON) -B -W error -m unittest -v \
-		tests/test_emu_sm70.py \
-		tests/test_qmd_ampere.py \
-		tests/test_sandbox_guard.py \
-		tests/test_sampler_x86.py \
-		tests/test_v100_ext_upgrades.py \
-		tests/test_kv_value_centering.py \
-		tests/test_flash_decode_q8_2cta.py \
-		tests/test_fa_verify_hmma_q8.py \
-		tests/test_serving_coalesce.py \
-		tests/test_df2_retrieve.py \
-		tests/test_df2_swa_hmma.py \
-		tests/test_joint_spec_runtime.py \
-		tests/test_ev_tau.py \
-		tests/test_ops_qa_gate.py \
-		tests/test_serve_concurrent.py \
-		tests/test_fa2_q8_prefill.py \
-		tests/test_fa2_fp4_prefill.py \
-		tests/test_fa_verify_hmma_fp4.py \
-		tests/test_df2_qmd_prune.py \
-		tests/test_b1_barrier_qmd_trim.py \
-		tests/test_bn16_fused.py \
-		tests/test_gdn_multislot_sm70.py \
-		tests/test_attn_multislot_sm70.py \
-		tests/test_nvlink_watchdog.py \
-		tests/test_dlsa_sm70.py \
-		tests/test_dlsa_host_runtime.py \
-		tests/test_diamond_v2_i8g64.py
+	PYTHONPATH=toolchain:tools $(PYTHON) -B -W error -m unittest -v $(EMU_CI_TESTS)
+
+test: test-core emu-ci
 
 audit-cpu: $(BUILD)/kernels_all_q38.o voltasm
 	$(PYTHON) -B toolchain/sass.py verify --arch SM70 $(BUILD)/kernels_all_q38.o
@@ -207,8 +216,9 @@ help:
 	@echo "  make prof          Build QMDv02_02 hardware profiler ELF (build/voltasm-prof)"
 	@echo "  make examples      Build bare-metal NVRM/NVLink smoke ELFs (test_hello, test_nvlink)"
 	@echo "  make verify-static Assert 0 INTERP, 0 DYNAMIC, GNU_STACK RW, stripped static ELFs & --help"
-	@echo "  make test          Run all unit, emulator, QMD, sandbox, runtime, auditor tests, .sass examples & provenance"
-	@echo "  make emu-ci        Zero-GPU SM70 SASS emulator, Ampere QMD v3.0, sandbox, sampler & upgrade tests (82 tests, -W error)"
+	@echo "  make test          Run full disjoint suite (test-core + emu-ci, zero duplicate runs)"
+	@echo "  make test-core     Run non-emu-ci unit/runtime/auditor tests, .sass examples & provenance"
+	@echo "  make emu-ci        Zero-GPU SM70 SASS emulator, Ampere QMD v3.0, sandbox, sampler & upgrade tests (-W error)"
 	@echo "  make audit-cpu     Zero-CUDA 129,280-slot SM70 round-trip + all 3 CFG hazard auditors"
 	@echo "  make audit         CUDA 12.x nvdisasm independent differential oracle audit (fail-closed)"
 	@echo "  make hygiene       Verify LICENSE/NOTICE, zero leaked paths/IPs, valid doc links"

@@ -25,15 +25,15 @@ jobs:
           python3 --version
 
       - name: Build release engine (./voltasm), QMD profiler, and bare-metal hardware examples (-Werror)
-        run: make all prof examples
+        run: make -j"$(nproc)" all prof examples
 
       - name: Verify pure static ELF invariants (0 INTERP, 0 DYNAMIC, GNU_STACK RW) & ./voltasm --help
         run: make verify-static
 
-      - name: Run unit tests, emulator/QMD/sandbox/server/URC/HGCA/batch/tokenizer/auditor tests, .sass examples & provenance gate
-        run: make test
+      - name: Run core unit, runtime, loop, loader & auditor tests, .sass examples & provenance gate (non-emu-ci)
+        run: make test-core
 
-      - name: Run zero-GPU SM70 SASS emulator oracle, KV V-centering, Ampere QMD v3.0, sandbox guard, sampler & upgrade suite (310 tests, -W error)
+      - name: Run zero-GPU SM70 SASS emulator oracle, KV V-centering, Ampere QMD v3.0, sandbox guard, sampler & upgrade suite (319 tests, -W error)
         run: make emu-ci
 
       - name: Run full 91,136-slot SM70 round-trip & 3-layer CFG hazard audit (CPU-only)
