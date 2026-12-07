@@ -53,6 +53,9 @@
 ; Continuous batching QMD arena & static pushbuffer offset inside G_CTRL_VA
 %define PBT_MAX_QMDS            4096
 %define PBT_QMD_ARENA_BYTES     (PBT_MAX_QMDS * QSLOT_STRIDE)  ; 4 MiB BAR1 WC
+%define PBT_GDN_DESC_STRIDE     64          ; sizeof(GdnSlotDesc), 64 B aligned
+%define PBT_GDN_DESC_OFF        0x3D0000    ; Top 192 KiB of 4 MiB BAR1 WC arena (48L x 4 waves x 16 slots x 64 B; +0 B VRAM, leaves 3,904 QMDs!)
+%define PBT_GDN_SPEC_MAX_WAVE   6           ; Law 7 co-residency cap for spec_mode=1 (24*6=144 <= 160 resident CTAs @ blk=512, regs=64)
 %define CTRL_PB_PBT_OFF         0x0580      ; 32 B static compute PB for batched graph
 %define CTRL_PB_ONE_OFF         0x0500      ; 32 B scratch single-QMD PB (HGCA live check)
 %define CTRL_PBT_STATES_OFF     0x7400      ; 16 * 64 B = 1024 B host mirror of slot states
@@ -3512,7 +3515,9 @@ pbt_build_graph:
     call    pbt_emit_bn_gemm
     add     rsp, 8
 
-    ; 3. Per-slot Fused GDN (k_gdn_decode_fused_b8_sm70, chunked by <=8 if Sarathi K_s > 8!)
+    ; 3. Fused GDN: batched multi-slot k_gdn_decode_fused_multislot_sm70 (default: 48 QMDs total!)
+    ;    or -DGDN_MULTISLOT_LEGACY per-slot k_gdn_decode_fused_b8_sm70 (48*n_slots QMDs) for ABBA!
+%ifdef GDN_MULTISLOT_LEGACY
     mov     dword [rsp + 48], 0             ; row_off = 0
     mov     dword [rsp + 52], 0             ; s_idx = 0
 .pbg_gdn_sl_lp:
@@ -3645,6 +3650,263 @@ pbt_build_graph:
 .pbg_gdn_sl_nx:
     inc     dword [rsp + 52]
     jmp     .pbg_gdn_sl_lp
+%else
+    ; Group slots by sub-chunk wave (0..3, <=8 tokens/slot/wave) so Sarathi K_s > 8
+    ; stays strictly ordered per slot via hardware DEP_TYPE_GRID between waves, while
+    ; all active slots in a wave execute in ONE batched multi-slot QMD (+0 B VRAM)!
+    ; Single-slot waves (n_wave == 1) retain 96-CTA k_gdn_decode_fused_b8_sm70 (80/80 SMs).
+    ; Extra stack scratch inside existing 88 B frame:
+    ;   [64]=n_wave, [68]=last_slot_id, [72]=w_desc_va, [80]=last_tok_off, [84]=chunk_off
+    mov     dword [rsp + 60], 0             ; wave = 0..3 (sub_idx)
+.pbg_gdn_wv_lp:
+    mov     eax, [rsp + 60]
+    cmp     eax, 4
+    jae     .pbg_gdn_sl_dn
+    shl     eax, 3                          ; wave_off = wave * 8 (0, 8, 16, 24)
+    mov     [rsp + 56], eax
+
+    ; w_desc_va = g_pbt_qmd_va[rank] + PBT_GDN_DESC_OFF + ((gdn_idx*4 + wave) << 10)
+    mov     eax, [rsp + 40]                 ; gdn_idx (0..47)
+    shl     eax, 2
+    add     eax, [rsp + 60]                 ; 0..191
+    shl     rax, 10                         ; * 1024 B (16 x 64 B GdnSlotDesc)
+    add     rax, PBT_GDN_DESC_OFF
+    lea     rcx, [rel g_pbt_qmd_va]
+    add     rax, [rcx + r13*8]
+    mov     [rsp + 72], rax
+
+    mov     dword [rsp + 48], 0             ; row_base = 0
+    mov     dword [rsp + 52], 0             ; s_idx = 0
+    mov     dword [rsp + 64], 0             ; n_wave = 0
+.pbg_gdn_sc_lp:
+    mov     ebx, [rsp + 52]
+    cmp     ebx, [rsp + 16]
+    jae     .pbg_gdn_sc_dn
+    mov     rax, [rsp + 8]                  ; k_per_slot
+    mov     ecx, [rax + rbx*4]              ; K_s
+    test    ecx, ecx
+    jle     .pbg_gdn_sc_nx                  ; skip zero-length slot cleanly
+    mov     edx, [rsp + 48]                 ; row_base_s
+    add     [rsp + 48], ecx                 ; advance row_base for subsequent slots
+    sub     ecx, [rsp + 56]                 ; rem = K_s - wave*8
+    jle     .pbg_gdn_sc_nx                  ; slot finished in an earlier wave
+    cmp     ecx, 8
+    jbe     .pbg_gdn_bsub_ok
+    mov     ecx, 8
+.pbg_gdn_bsub_ok:
+    add     edx, [rsp + 56]                 ; tok_off = row_base_s + wave*8
+    mov     rax, [rsp + 0]                  ; slot_ids
+    mov     ebp, [rax + rbx*4]              ; slot_id
+    mov     [rsp + 68], ebp                 ; last_slot_id (for n_wave == 1 fast path)
+    mov     [rsp + 80], edx                 ; last_tok_off (for n_wave == 1 fast path)
+
+    mov     r15d, [rsp + 64]
+    cmp     r15d, PAR_MAX_BATCH
+    jae     .pbg_gdn_sc_nx
+    inc     dword [rsp + 64]
+    shl     r15, 6                          ; * PBT_GDN_DESC_STRIDE (64 B)
+    add     r15, [rsp + 72]                 ; &desc[wave_slot_idx] (BAR1 WC write-only!)
+
+    push    rdx
+    push    rcx
+    mov     edi, r13d
+    mov     esi, ebp
+    call    pbt_slot_st_va                  ; rax = slot ST slab base
+    pop     rcx
+    pop     rdx
+
+    mov     r9d, [rsp + 40]                 ; gdn_idx
+    mov     r8, r9
+    imul    r8, ST_CONV_LAYER
+    add     r8, rax
+    mov     [r15 + 0x00], r8                ; conv_st0_va
+    lea     r10, [r8 + ST_CONV1_OFF]
+    mov     [r15 + 0x08], r10               ; conv_st1_va (overridden in Mech-D)
+    mov     r8, r9
+    imul    r8, ST_SSM_LAYER
+    add     r8, ST_SSM_OFF
+    add     r8, rax
+    mov     [r15 + 0x10], r8                ; ssm_state_va
+    mov     r10d, [rsp + 60]                ; wave (= sub_idx)
+    shl     r10, 6
+    lea     r8, [rax + ST_SLOT_STATE_OFF]
+    add     r8, r10
+    mov     [r15 + 0x18], r8                ; state_va (+ wave*64)
+    mov     qword [r15 + 0x20], 0           ; kv_post_va (0 = normal)
+    mov     qword [r15 + 0x28], 0           ; gb_log_va  (0 = normal)
+    mov     r10d, [rsp + 60]                ; wave (= sub_idx)
+    shl     r10, 14
+    lea     r8, [rax + ST_SLOT_SYNC_OFF]
+    add     r8, r10
+    mov     [r15 + 0x30], r8                ; sync_va (+ wave*16 KiB)
+    mov     [r15 + 0x38], edx               ; tok_off
+    mov     [r15 + 0x3c], ecx               ; b_slot_hint (1..8)
+
+    cmp     dword [rel g_jspec_build_mode], 0
+    je      .pbg_gdn_sc_nx
+    mov     edi, r13d
+    mov     esi, ebp
+    mov     edx, r9d
+    call    jspec_slot_mechd_va
+    lea     r8, [rax + MECHD_CONVH_OFF]
+    mov     [r15 + 0x08], r8                ; Mech-D conv_hist_va
+    lea     r8, [rax + MECHD_KVPOST_OFF]
+    mov     [r15 + 0x20], r8                ; Mech-D kv_post_va (spec_mode=1)
+    lea     r8, [rax + MECHD_GBLOG_OFF]
+    mov     [r15 + 0x28], r8                ; Mech-D gb_log_va
+.pbg_gdn_sc_nx:
+    inc     dword [rsp + 52]
+    jmp     .pbg_gdn_sc_lp
+
+.pbg_gdn_sc_dn:
+    mov     ebx, [rsp + 64]                 ; n_wave
+    test    ebx, ebx
+    jz      .pbg_gdn_sl_dn                  ; all slots finished in earlier waves
+    cmp     ebx, 1
+    je      .pbg_gdn_emit_1                 ; single slot -> 96-CTA b8 (80/80 SMs, 0 WC readback)
+
+    ; Batched multi-slot wave (n_wave >= 2): 1 QMD in normal mode (0 spinlocks);
+    ; in Mech-D (spec_mode=1), chunk by <= PBT_GDN_SPEC_MAX_WAVE (6) for Law 7 co-residency.
+    mov     dword [rsp + 84], 0             ; chunk_off = 0
+.pbg_gdn_ck_lp:
+    mov     ebx, [rsp + 64]
+    sub     ebx, [rsp + 84]
+    jle     .pbg_gdn_wv_nx
+    cmp     dword [rel g_jspec_build_mode], 0
+    je      .pbg_gdn_ck_ok
+    cmp     ebx, PBT_GDN_SPEC_MAX_WAVE
+    jbe     .pbg_gdn_ck_ok
+    mov     ebx, PBT_GDN_SPEC_MAX_WAVE
+.pbg_gdn_ck_ok:
+    PBT_Q   k_gdn_decode_fused_multislot_sm70, 24, ebx, 512, 64, 0x4100
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_BUFY_OFF]
+    mov     [rdx + 0x160], r8               ; out_f16_base_va
+    lea     r8, [rcx + ACT_XF16_OFF]
+    mov     [rdx + 0x168], r8               ; x_f16_base_va
+    lea     r8, [rcx + ACT_BUFA_OFF]
+    mov     [rdx + 0x170], r8               ; qkv_in_base_va
+    lea     r8, [rcx + ACT_BUFC_OFF]
+    mov     [rdx + 0x178], r8               ; z_f32_base_va
+    mov     r9, [rsp + 32]
+    mov     r8, [r9 + SL_GDN_ALPHA*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x180], r8
+    mov     r8, [r9 + SL_GDN_BETA*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x188], r8
+    mov     r8, [r9 + SL_GDN_CONV*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x190], r8
+    mov     r8, [r9 + SL_GDN_A*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x198], r8
+    mov     r8, [r9 + SL_GDN_DT*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1a0], r8
+    mov     r8, [r9 + SL_GDN_NORM*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1a8], r8
+    lea     r8, [rcx + ACT_BUFB_OFF]
+    mov     [rdx + 0x1b0], r8               ; qk_buf_base_va ([n_slots, 64 KiB]; spec_mode=1 only)
+    mov     r8d, [rsp + 84]
+    shl     r8, 6
+    add     r8, [rsp + 72]
+    mov     [rdx + 0x1b8], r8               ; desc_va
+    mov     r8d, [rsp + 40]
+    mov     [rdx + 0x1c0], r8d              ; gdn_layer_id
+    mov     [rdx + 0x1c4], ebx              ; n_slots
+    add     [rsp + 84], ebx
+    jmp     .pbg_gdn_ck_lp
+
+.pbg_gdn_emit_1:
+    ; Single-slot wave fallback (B=1 or Sarathi single-prefill tail): 96-CTA b8 kernel
+    mov     ebp, [rsp + 68]                 ; slot_id
+    PBT_Q   k_gdn_decode_fused_b8_sm70, 96, 1, 256, 64, 0x2C00
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     r15d, [rsp + 80]                ; tok_off
+    mov     r8, r15
+    imul    r8, 6144
+    add     r8, ACT_BUFY_OFF
+    add     r8, rcx
+    mov     [rdx + 0x160], r8
+    mov     r8, r15
+    imul    r8, 10240
+    add     r8, ACT_XF16_OFF
+    add     r8, rcx
+    mov     [rdx + 0x168], r8
+    mov     r8, r15
+    imul    r8, 20480
+    add     r8, ACT_BUFA_OFF
+    add     r8, rcx
+    mov     [rdx + 0x170], r8
+    mov     r8, r15
+    imul    r8, 12288
+    add     r8, ACT_BUFC_OFF
+    add     r8, rcx
+    mov     [rdx + 0x178], r8
+    mov     r9, [rsp + 32]
+    mov     r8, [r9 + SL_GDN_ALPHA*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x180], r8
+    mov     r8, [r9 + SL_GDN_BETA*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x188], r8
+    mov     r8, [r9 + SL_GDN_CONV*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x190], r8
+    mov     r8, [r9 + SL_GDN_A*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x198], r8
+    mov     r8, [r9 + SL_GDN_DT*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1a0], r8
+    mov     r8, [r9 + SL_GDN_NORM*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1a8], r8
+    push    rdx
+    mov     edi, r13d
+    mov     esi, ebp
+    call    pbt_slot_st_va
+    pop     rdx
+    mov     r9d, [rsp + 40]                 ; gdn_idx
+    mov     r8, r9
+    imul    r8, ST_CONV_LAYER
+    add     r8, rax
+    mov     [rdx + 0x1b0], r8
+    lea     r10, [r8 + ST_CONV1_OFF]
+    mov     [rdx + 0x1b8], r10
+    mov     r8, r9
+    imul    r8, ST_SSM_LAYER
+    add     r8, ST_SSM_OFF
+    add     r8, rax
+    mov     [rdx + 0x1c0], r8
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_BUFB_OFF]
+    mov     [rdx + 0x1c8], r8
+    mov     r10d, [rsp + 60]
+    shl     r10, 14
+    lea     r8, [rax + ST_SLOT_SYNC_OFF]
+    add     r8, r10
+    mov     [rdx + 0x1d0], r8
+    mov     r10d, [rsp + 60]
+    shl     r10, 6
+    lea     r8, [rax + ST_SLOT_STATE_OFF]
+    add     r8, r10
+    mov     [rdx + 0x1d8], r8
+    mov     qword [rdx + 0x1e0], 0
+    mov     qword [rdx + 0x1e8], 0
+    cmp     dword [rel g_jspec_build_mode], 0
+    je      .pbg_gdn_1md_ok
+    push    rdx
+    push    r9
+    mov     edi, r13d
+    mov     esi, ebp
+    mov     edx, r9d
+    call    jspec_slot_mechd_va
+    pop     r9
+    pop     rdx
+    lea     r8, [rax + MECHD_CONVH_OFF]
+    mov     [rdx + 0x1b8], r8
+    lea     r8, [rax + MECHD_KVPOST_OFF]
+    mov     [rdx + 0x1e0], r8
+    lea     r8, [rax + MECHD_GBLOG_OFF]
+    mov     [rdx + 0x1e8], r8
+.pbg_gdn_1md_ok:
+    mov     [rdx + 0x1f0], r9d
+
+.pbg_gdn_wv_nx:
+    inc     dword [rsp + 60]
+    jmp     .pbg_gdn_wv_lp
+%endif
 .pbg_gdn_sl_dn:
 
     ; 4. gdn_out (M=5120, K=3072, out_flag=2 FP16 -> PEER_PART0_OFF)

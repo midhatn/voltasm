@@ -125,8 +125,8 @@ extern k_lmhead_b8_hmma_q6k_rd32_sm70
 extern k_gemv_bn8_hmma_ffn_swiglu_q5k_rd32_sm70, k_gemv_bn8_hmma_ffn_swiglu_q6k_rd32_sm70, k_gemv_bn8_hmma_ffn_swiglu_iq4_rd32_sm70
 extern k_gemv_bn8_hmma_ffn_swiglu_q5k_q6k_rd32_sm70, k_gemv_bn8_hmma_ffn_swiglu_iq4_q5k_rd32_sm70
 extern k_repack_q8_0_rd32_sm70, k_gemv_bn8_hmma_q8_0_rd32_sm70, k_dq_q8_0_rd32_f16_sm70
-; Q23 (M6-Lite): 1-QMD Fused 24-V-Head Gated DeltaNet Decode Micro-Megakernel
-extern k_gdn_decode_fused_b8_sm70
+; Q23 (M6-Lite): 1-QMD Fused 24-V-Head Gated DeltaNet Decode Micro-Megakernels (single + batched multi-slot)
+extern k_gdn_decode_fused_b8_sm70, k_gdn_decode_fused_multislot_sm70
 ; Q20 Part A: Native Volta HMMA.884.F16.F16 (h884) 256x128 8w HSK kernels (128 RMSNorm'd projections)
 extern k_gemm_mixed_soa16_256x128_8w_hsk_h884_sm70
 extern k_dual_gemm_f16_256x128_8w_hsk_h884_swiglu_sm70
