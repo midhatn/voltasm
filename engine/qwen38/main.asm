@@ -31,6 +31,8 @@ extern g_kv_q8, g_kv_fp16_force, g_max_seq, g_rope_fp64, g_kv_fp16_valid_end
 extern g_kv_fp16q, g_kv_fp4_nope, g_bench_pr7, q38_run_bench_pr7
 extern g_no_b1_qmd_trim
 extern g_kv_v_center_path, g_no_kv_v_center, g_kv_v_center_hash
+extern g_dlsa_enabled, g_dlsa_router_path, g_dlsa_min_seq
+extern g_dlsa_key_int8, g_dlsa_sal_scale_bits, g_dlsa_hash
 extern g_sampling_active, g_sampler_cfg, g_req_rng, g_presence_bitset
 extern g_cli_temp, g_cli_top_p, g_cli_top_k, g_cli_pres_pen, g_cli_seed, g_cli_has_seed
 extern g_df2_last_prob_n_comm, pr7_rng_seed, pr7_presence_reset, pr7_presence_mark
@@ -70,7 +72,7 @@ extern q38_dump_gdn_state
 %endif
 
 section .rodata
-m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--serve-slots 1..4] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--no-b1-qmd-trim] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--ev-tau|--no-ev-tau] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
+m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--serve-slots 1..4] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--attn-dlsa [path.safetensors]] [--attn-dlsa-min-seq N] [--attn-dlsa-key-fmt fp16|int8] [--dlsa-sal-scale F] [--no-b1-qmd-trim] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--ev-tau|--no-ev-tau] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
 m_fl_help:  db "--help", 0
 m_fl_h:     db "-h", 0
 m_def_p:    db "The capital of France is", 0
@@ -157,6 +159,18 @@ m_fl_kv16q: db "--kv-fp16q", 0
 m_fl_kvfp4: db "--kv-fp4-nope", 0
 m_fl_kvvc:  db "--kv-v-center", 0
 m_fl_nokvvc: db "--no-kv-v-center", 0
+m_fl_adlsa: db "--attn-dlsa", 0
+m_fl_adlsa_ms: db "--attn-dlsa-min-seq", 0
+m_fl_adlsa_kf: db "--attn-dlsa-key-fmt", 0
+m_fl_adlsa_ss: db "--dlsa-sal-scale", 0
+m_val_dlsa_f16: db "fp16", 0
+m_val_dlsa_i8:  db "int8", 0
+m_sfx_st:       db ".safetensors", 0
+m_err_dlsa_fp16: db "[ERR] --attn-dlsa requires Q8_0_64 KV (--kv-q8); incompatible with --kv-fp16", 10, 0
+m_err_dlsa_fp4:  db "[ERR] --attn-dlsa v1 requires Q8_0_64 KV (--kv-q8); --kv-fp4-nope sparse attention is not yet wired", 10, 0
+m_err_dlsa_16q:  db "[ERR] --attn-dlsa is incompatible with legacy --kv-fp16q (uses native HMMA.884 Q8_0_64 sparse attention)", 10, 0
+m_err_dlsa_loop: db "[ERR] --attn-dlsa is not supported with --loop-adapter", 10, 0
+m_err_dlsa_ss:   db "[ERR] --attn-dlsa is not supported with --serve-slots >= 2 (single-stream B=1..8 only)", 10, 0
 m_fl_evtau:  db "--ev-tau", 0
 m_fl_noevtau: db "--no-ev-tau", 0
 m_fl_nob1qt: db "--no-b1-qmd-trim", 0
@@ -301,6 +315,12 @@ _start:
     mov     dword [rel g_no_b1_qmd_trim], 0
     mov     qword [rel g_kv_v_center_path], 0
     mov     qword [rel g_kv_v_center_hash], 0
+    mov     dword [rel g_dlsa_enabled], 0
+    mov     qword [rel g_dlsa_router_path], 0
+    mov     dword [rel g_dlsa_min_seq], 20480
+    mov     dword [rel g_dlsa_key_int8], 0
+    mov     dword [rel g_dlsa_sal_scale_bits], 0
+    mov     qword [rel g_dlsa_hash], 0
     mov     dword [rel g_bench_pr7], 0
     mov     dword [rel g_sampling_active], 0
     mov     dword [rel g_cli_temp], 0
@@ -1407,9 +1427,110 @@ _start:
     lea     rsi, [rel m_fl_nokvvc]
     call    str_eq
     test    rax, rax
-    jz      .chk_ev_tau
+    jz      .chk_attn_dlsa
     mov     dword [rel g_no_kv_v_center], 1
     mov     qword [rel g_kv_v_center_path], 0
+    jmp     .arg_next
+.chk_attn_dlsa:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_adlsa]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_attn_dlsa_ms
+    mov     dword [rel g_dlsa_enabled], 1
+    lea     rax, [rbx + 1]
+    cmp     rax, r12
+    jge     .arg_next
+    mov     r15, [r13 + rax*8]
+    cmp     byte [r15], '-'
+    je      .arg_next
+    cmp     byte [r15], 0
+    je      .arg_next
+    ; Consume next arg as explicit router path if model already provided OR it ends in .safetensors
+    cmp     qword [rel cfg_model], 0
+    jne     .adlsa_take_path
+    cmp     qword [rel g_vfp6_dir], 0
+    jne     .adlsa_take_path
+    mov     rdi, r15
+    call    str_len
+    cmp     rax, 12
+    jb      .arg_next
+    lea     rdi, [r15 + rax - 12]
+    lea     rsi, [rel m_sfx_st]
+    call    str_eq
+    test    rax, rax
+    jz      .arg_next
+.adlsa_take_path:
+    inc     rbx
+    mov     [rel g_dlsa_router_path], r15
+    jmp     .arg_next
+.chk_attn_dlsa_ms:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_adlsa_ms]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_attn_dlsa_kf
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    main_parse_u64_strict
+    test    edx, edx
+    jz      .usage
+    cmp     rax, 5120
+    jb      .usage
+    cmp     rax, 262144
+    ja      .usage
+    mov     [rel g_dlsa_min_seq], eax
+    jmp     .arg_next
+.chk_attn_dlsa_kf:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_adlsa_kf]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_dlsa_sal_scale
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     r15, [r13 + rbx*8]
+    mov     rdi, r15
+    lea     rsi, [rel m_val_dlsa_f16]
+    call    str_eq
+    test    rax, rax
+    jz      .adlsa_kf_i8
+    mov     dword [rel g_dlsa_key_int8], 0
+    jmp     .arg_next
+.adlsa_kf_i8:
+    mov     rdi, r15
+    lea     rsi, [rel m_val_dlsa_i8]
+    call    str_eq
+    test    rax, rax
+    jz      .usage
+    mov     dword [rel g_dlsa_key_int8], 1
+    jmp     .arg_next
+.chk_dlsa_sal_scale:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_adlsa_ss]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_ev_tau
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_f32_arg
+    test    edx, edx
+    jz      .usage
+    movd    eax, xmm0
+    mov     ecx, eax
+    and     ecx, 0x7F800000
+    cmp     ecx, 0x7F800000
+    je      .usage
+    test    eax, 0x80000000
+    jnz     .usage
+    test    eax, 0x7FFFFFFF
+    jz      .usage
+    mov     [rel g_dlsa_sal_scale_bits], eax
     jmp     .arg_next
 .chk_ev_tau:
     mov     rdi, r14
@@ -1547,6 +1668,41 @@ _start:
     jae     .ss_cfg_ok
     mov     [rel g_batch_max], eax
 .ss_cfg_ok:
+    ; Early fail-closed validation for opt-in --attn-dlsa (0 B VRAM allocated on error!)
+    cmp     dword [rel g_dlsa_enabled], 0
+    je      .dlsa_cfg_ok
+    cmp     dword [rel g_kv_fp16_force], 0
+    je      .dlsa_chk_fp4
+    lea     rdi, [rel m_err_dlsa_fp16]
+    call    sys_write_str
+    jmp     .die
+.dlsa_chk_fp4:
+    cmp     dword [rel g_kv_fp4_nope], 0
+    je      .dlsa_chk_16q
+    lea     rdi, [rel m_err_dlsa_fp4]
+    call    sys_write_str
+    jmp     .die
+.dlsa_chk_16q:
+    cmp     dword [rel g_kv_fp16q], 0
+    je      .dlsa_chk_loop
+    lea     rdi, [rel m_err_dlsa_16q]
+    call    sys_write_str
+    jmp     .die
+.dlsa_chk_loop:
+    cmp     qword [rel g_loop_path], 0
+    je      .dlsa_chk_ss
+    lea     rdi, [rel m_err_dlsa_loop]
+    call    sys_write_str
+    jmp     .die
+.dlsa_chk_ss:
+    cmp     dword [rel cfg_serve_slots], 2
+    jb      .dlsa_force_q8
+    lea     rdi, [rel m_err_dlsa_ss]
+    call    sys_write_str
+    jmp     .die
+.dlsa_force_q8:
+    mov     dword [rel g_kv_q8], 1
+.dlsa_cfg_ok:
     ; 1. Auto-detect Diamond .safetensors dir/file vs GGUF (zero GGUF regression!)
     cmp     qword [rel g_vfp6_dir], 0
     jne     .load_diamond

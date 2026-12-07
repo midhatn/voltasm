@@ -33,6 +33,7 @@ extern df2_gpu_fc_sc, df2_gpu_5l_kv_sc, df2_gpu_sel_hid_sc, df2_gpu_layers_sc
 extern q38_upload_weights, q38_gguf_estimate_vram_tp2
 extern q38_gpu_layers, q38_gpu_embd, q38_gpu_out_norm, q38_gpu_lmhead
 extern st_vfp6_upload_tp2, st_vfp6_close, st_vfp6_estimate_vram_tp2, st_gpu_embd, st_gpu_out_norm, st_gpu_lmhead, st_gpu_perm_lut, st_gpu_layers, st_perm_host_ptr, st_parse_kv_v_center_file
+extern st_parse_dlsa_router_file, dlsa_compute_vram_layout, dlsa_plan_step
 extern k_dq_vfp6_f16_sm70
 
 extern k_dq_i8g64_f16_sm70
@@ -50,6 +51,8 @@ extern k_frspec_remap_top16_sm70
 extern k_kv_write_q8_0_64_sm70, k_flash_decode_q8_0_64_idp4a_sm70, k_flash_decode_q8_0_64_red_sm70
 extern k_fa_verify_hmma_q8_0_64_sm70
 extern k_fa_verify_hmma_fp4_nope_sm70
+extern k_dlsa_chunk_update_sm70, k_dlsa_chunk_score_sm70
+extern k_dlsa_radix_topk_256_sm70, k_dlsa_sparse_attn_q8_sm70
 extern k_qk_norm_rope_kv_write_q8_0_64_sm70, k_nvlink_ar_f32_res_rmsnorm_b8_sm70
 extern k_qk_norm_rope_kv_write_q8_0_64_ms_sm70, k_fa_verify_hmma_q8_0_64_ms_sm70, k_flash_decode_q8_0_64_red_ms_sm70
 extern k_pr7_tap_f32_to_f16_clamped_sm70, k_pr7_fast_divmod_u32_sm70
@@ -430,6 +433,7 @@ global q38_print_profile
 %define CTRL_PB_VIS_B8_OFF    0x0400
 %define CTRL_PB_T20_OFF       0x0880
 %define CTRL_PB_PR7_BENCH_OFF 0x0900
+%define CTRL_PB_DLSA_REBUILD_OFF 0x0980
 %define CTRL_SEM_OFF          0x1000
 %define CTRL_TOKS_OFF         0x2000
 %define CTRL_OUT_OFF          0x3000
@@ -2516,6 +2520,7 @@ q38_engine_reset:
     call    q38_vision_restore_rope1d
     call    q38_loop_reset
     call    q38_df2_far_reset
+    call    q38_dlsa_invalidate
 
     pop     r13
     pop     r12
@@ -3441,6 +3446,11 @@ q38_engine_init:
 
     ; 3b. Optional FP4-NoPE per-channel V-mean centering sidecar (32 KiB/GPU VRAM, 0 when off/absent)
     call    q38_kv_v_center_init
+    test    rax, rax
+    js      .init_fail
+
+    ; 3c. Optional --attn-dlsa sparse-attention router & chunk-key slab (0 B when off; fail-closed)
+    call    q38_dlsa_init
     test    rax, rax
     js      .init_fail
 
@@ -5753,7 +5763,13 @@ q38_engine_init:
 .b8_pa3_q8:
 %endif
 
-    ; 3. Split-K FlashDecoding: legacy --kv-fp16q OR single-pass T14-Bc32 HMMA.884 default (62.75 KiB SMEM, 96r, sk=40)
+    ; 3. Split-K FlashDecoding: optional --attn-dlsa (dense bypass + sparse path), legacy --kv-fp16q,
+    ;    or single-pass T14-Bc32 HMMA.884 default (62.75 KiB SMEM, 96r, sk=40)
+    cmp     dword [rel g_dlsa_enabled], 0
+    je      .b8_fd_nodlsa
+    call    q38_dlsa_emit_b8_attn
+    jmp     .b8_fd_red
+.b8_fd_nodlsa:
     cmp     dword [rel g_kv_fp16q], 0
     jne     .b8_fd_fp16q
     EMIT_Q  k_fa_verify_hmma_q8_0_64_sm70, 2, 40, 384, 96, 0xFB00
@@ -5786,6 +5802,10 @@ q38_engine_init:
 .b8_fd_red:
     ; 4. Split-K Online LSE Reduce + Attention Gate -> ACT_XF16_OFF
     EMIT_Q  k_flash_decode_q8_0_64_red_sm70, 12, 1, 32, 48, 0
+    cmp     dword [rel g_dlsa_enabled], 0
+    je      .b8_fd_red_nodlsa
+    call    q38_dlsa_link_dense_to_red
+.b8_fd_red_nodlsa:
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_XF16_OFF]
     mov     [rdx + 0x160], r8
@@ -6542,6 +6562,9 @@ q38_engine_init:
     mov     dword [rel g_last_spec_patched_B], 0
     mov     dword [rel g_df2_call_seq], 0
     call    q38_build_t20_graph
+    call    q38_dlsa_build_rebuild_graph
+    test    rax, rax
+    js      .init_fail
     call    q38_vision_init
     test    rax, rax
     js      .init_fail
@@ -7183,6 +7206,16 @@ q38_forward_batch:
 .ce_w_ok:
 %endif
     lfence
+    cmp     dword [rel g_dlsa_enabled], 0
+    je      .pf_dlsa_done
+    mov     edi, ebp
+    mov     esi, r15d
+    call    q38_dlsa_after_prefill
+    test    rax, rax
+    jns     .pf_dlsa_done
+    mov     eax, -1
+    jmp     .fb_ret
+.pf_dlsa_done:
     cmp     dword [rel g_sampling_active], 0
     je      .pf_greedy_cmp
     mov     edi, 1
@@ -7225,6 +7258,17 @@ q38_forward_batch:
     js      .fb_ret
     mov     dword [rel g_vis_chunk_spliced], 1
 .b8_no_vis:
+    cmp     dword [rel g_dlsa_enabled], 0
+    je      .b8_dlsa_ready
+    mov     edi, ebp
+    mov     esi, r15d
+    xor     edx, edx
+    call    q38_dlsa_prepare_step
+    test    rax, rax
+    jns     .b8_dlsa_ready
+    mov     eax, -1
+    jmp     .fb_ret
+.b8_dlsa_ready:
     cmp     r15d, [rel g_last_b8_patched_B]
     je      .b8_skip_pre
     lea     r9d, [r15d + 3]
@@ -7404,6 +7448,11 @@ q38_forward_batch:
     jmp     .fb_ret
 .b8_w1_ok:
     lfence
+    cmp     dword [rel g_dlsa_enabled], 0
+    je      .b8_dlsa_post
+    lea     eax, [ebp + r15d]
+    mov     [rel g_dlsa_last_end_pos], eax
+.b8_dlsa_post:
     cmp     dword [rel g_sampling_active], 0
     je      .b8_greedy_cmp
     mov     edi, r15d
@@ -9047,6 +9096,7 @@ section .text
 %include "sampler_x86.inc"
 %include "ev_tau_runtime.inc"
 %include "dflash2_runtime.inc"
+%include "dlsa_runtime.inc"
 %include "vision_runtime.inc"
 %include "vision_engine.inc"
 %include "prefix_cache_x86.inc"
