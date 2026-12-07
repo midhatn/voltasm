@@ -2027,13 +2027,8 @@ _start:
     jbe     .pp_sz2
     mov     rax, rdx
 .pp_sz2:
-    ; Under --kv-fp4-nope: cap prefill chunk <= 8 for exact B<=8 FP4-NoPE KV & DFlash2 tap ingestion!
-    ; (--kv-q8 uses native B<=512 FA2 across 0..g_max_seq with full DF2_TAP_OFF[0..B-1] preserved!)
-    cmp     dword [rel g_kv_fp4_nope], 0
-    je      .pp_sz3
-    cmp     rax, 8
-    jbe     .pp_sz3
-    mov     rax, 8
+    ; Both --kv-fp4-nope (g_kv_fp4_nope) and --kv-q8 use native B<=512 FA2 across 0..g_max_seq
+    ; with full DF2_TAP_OFF[0..B-1] preserved (no B<=8 prefill fallback needed!).
 .pp_sz3:
     ; Looped mode: cap chunk <= 8 (exact DFlash2 tap ingest) & honor causal <think>/<\/think> boundaries!
     lea     rdi, [prompt_buf + rbp*4]

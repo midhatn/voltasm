@@ -97,6 +97,7 @@ extern k_df2_far_score_chunks_sm70, k_df2_far_topk_chunks_sm70, k_df2_far_gather
 extern k_df2_swiglu_q8_1_sm70, k_df2_quant_f32_to_q8_1_sm70
 extern k_gdn_ab_f16_sk10_sm70, k_ab_gates_sk10_reduce_sm70
 extern k_kv_norm_rope_256_sm70, k_attn_gate_256_fa2_v2_32_sm70, k_attn_gate_256_fa2_q8_32_sm70
+extern k_attn_gate_256_fa2_fp4_nope_32_sm70
 extern k_nvlink_ar_last_tok_f32_sm70, k_nvlink_rs_f16_res_rmsnorm_f16_sp256_b1_sm70, k_df2_l33_sp_tap_copy_sm70
 
 extern k_repack_q5k_soa16_sm70, k_repack_q6k_soa16_sm70, k_repack_q5k_q6fmt_soa16_sm70
@@ -4156,7 +4157,9 @@ q38_engine_init:
 .npa2:
 %endif
 
-    ; 4: KV cache write (when --kv-q8 active, write Q8_0_64 directly & skip 4K-bounded FP16 G_KV_VA!)
+    ; 4: KV cache write (when --kv-fp4-nope or --kv-q8 active, skip 4K-bounded FP16 G_KV_VA!)
+    cmp     dword [rel g_kv_fp4_nope], 0
+    jne     .pf_do_kvfp4
     cmp     dword [rel g_kv_q8], 0
     jne     .pf_do_kvq8
     EMIT_Q  k_kv_norm_rope_256_sm70, 2, 1, 128, 48, 0x400
@@ -4207,6 +4210,32 @@ q38_engine_init:
     mov     rdi, rax
     mov     esi, PT_GRID_Y_B
     call    add_patch
+    jmp     .pf_kv_wr_done
+.pf_do_kvfp4:
+    EMIT_Q  k_pr7_kv_pack_fp4_nope_sm70, 2, 1, 256, 48, 0x400
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_BUFC_OFF]
+    mov     [rdx + 0x160], r8                   ; k_in_f32_va
+    lea     r8, [rcx + ACT_BUFY_OFF]
+    mov     [rdx + 0x168], r8                   ; v_in_f32_va
+    mov     esi, 0x170
+    call    fill_kv_fp4_ptrs                    ; 0x170..0x198: k_rope/sc, k_nope/sc, v/sc
+    lea     r8, [rcx + ACT_STATE_OFF]
+    mov     [rdx + 0x1a0], r8                   ; state_va
+    mov     dword [rdx + 0x1a8], 0
+    mov     dword [rdx + 0x1ac], 0
+    mov     r9, [rsp + 8]
+    mov     r8, [r9 + SL_ATT_KNORM*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1b0], r8                   ; k_norm_va (fused K-norm + RoPE64!)
+    mov     r8, [r12 + G_ROPE_VA]
+    mov     [rdx + 0x1b8], r8                   ; rope_cos_va
+    add     r8, [rel g_rope_sin_off]
+    mov     [rdx + 0x1c0], r8                   ; rope_sin_va
+    call    get_kv_v_center_layer_va
+    mov     [rdx + 0x1c8], r8                   ; v_center_va ([2, 256] f32; 0 -> uncentered)
+    mov     rdi, rax
+    mov     esi, PT_GRID_Y_B
+    call    add_patch
 .pf_kv_wr_done:
 %ifdef PROFILE_QMD
     cmp     r14d, 3
@@ -4216,7 +4245,9 @@ q38_engine_init:
 .npa3:
 %endif
 
-    ; 5: Br=32 2-CTA/SM D=256 Gated FA2 + Fused Q-Norm/RoPE64 (native Q8_0_64 up to 256K or FP16 <=4K)
+    ; 5: Br=32 2-CTA/SM D=256 Gated FA2 + Fused Q-Norm/RoPE64 (native FP4-NoPE <=512K, Q8 <=256K, or FP16 <=4K)
+    cmp     dword [rel g_kv_fp4_nope], 0
+    jne     .pf_fa2_fp4
     cmp     dword [rel g_kv_q8], 0
     jne     .pf_fa2_q8
     EMIT_Q  k_attn_gate_256_fa2_v2_32_sm70, 12, 1, 128, 128, 0x8000
@@ -4260,6 +4291,28 @@ q38_engine_init:
     add     r8, [rel g_rope_sin_off]
     mov     [rdx + 0x1a8], r8                   ; rope_sin_va
     mov     dword [rdx + 0x1b0], 0              ; kv_start_imm = 0 (full causal attention)
+    jmp     .pf_fa2_patch
+.pf_fa2_fp4:
+    EMIT_Q  k_attn_gate_256_fa2_fp4_nope_32_sm70, 12, 1, 128, 128, 0x8000
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_XF16_OFF]
+    mov     [rdx + 0x160], r8                   ; out_f16_va ([B, 12, 256] f16)
+    lea     r8, [rcx + ACT_BUFA_OFF]
+    mov     [rdx + 0x168], r8                   ; qg_f32_va ([B, 6144]: raw Q + gate!)
+    mov     r9, [rsp + 8]
+    mov     r8, [r9 + SL_ATT_QNORM*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x170], r8                   ; q_norm_va ([256] f32)
+    mov     esi, 0x178
+    call    fill_kv_fp4_ptrs                    ; 0x178..0x1a0: k_rope/sc, k_nope/sc, v/sc
+    lea     r8, [rcx + ACT_STATE_OFF]
+    mov     [rdx + 0x1a8], r8                   ; state_va
+    mov     r8, [r12 + G_ROPE_VA]
+    mov     [rdx + 0x1b0], r8                   ; rope_cos_va
+    add     r8, [rel g_rope_sin_off]
+    mov     [rdx + 0x1b8], r8                   ; rope_sin_va
+    call    get_kv_v_center_layer_va
+    mov     [rdx + 0x1c0], r8                   ; v_mu_va ([2, 256] f32; 0 -> uncentered)
+    mov     dword [rdx + 0x1c8], 0              ; kv_start_imm = 0 (full causal attention)
 .pf_fa2_patch:
     mov     rdi, rax
     mov     esi, PT_GRID_Y_CEIL32
@@ -6491,10 +6544,12 @@ q38_forward_batch:
     mov     eax, -1
     jmp     .fb_ret
 .fb_no_loop:
-    ; Under --kv-fp4-nope with B > 8: route through B<=8 asymmetric FP4-NoPE KV graph!
+    ; Under --kv-fp4-nope: prefill graph reads/writes g_kv_fp4_va natively via
+    ; k_attn_gate_256_fa2_fp4_nope_32_sm70 across 0..g_max_seq (up to 512K, exact --kv-v-center & DFlash2 taps).
+    ; Chunk into <=512 only if a direct caller passes B > 512.
     cmp     dword [rel g_kv_fp4_nope], 0
     je      .fb_no_fp4_chunk
-    cmp     r15d, 8
+    cmp     r15d, 512
     jle     .fb_no_fp4_chunk
     mov     r13d, [rel g_sampling_active]
     xor     ebx, ebx
@@ -6503,9 +6558,9 @@ q38_forward_batch:
     mov     eax, r15d
     sub     eax, ebx
     jle     .fb_fp4_dn
-    cmp     eax, 8
+    cmp     eax, 512
     jle     .fb_fp4_sz
-    mov     eax, 8
+    mov     eax, 512
 .fb_fp4_sz:
     xor     edx, edx
     lea     ecx, [ebx + eax]

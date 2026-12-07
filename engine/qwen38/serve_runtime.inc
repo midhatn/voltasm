@@ -2676,12 +2676,7 @@ serve_handle_one_request:
     jbe     .sho_pp_c2
     mov     eax, ecx
 .sho_pp_c2:
-    ; Respect --kv-fp4-nope B<=8 chunking invariant (--kv-q8 uses native B<=512 FA2 up to g_max_seq!)
-    cmp     dword [rel g_kv_fp4_nope], 0
-    je      .sho_pp_go
-    cmp     eax, 8
-    jbe     .sho_pp_go
-    mov     eax, 8
+    ; Both --kv-fp4-nope (g_kv_fp4_nope) and --kv-q8 use native B<=512 FA2 up to g_max_seq!
 .sho_pp_go:
     lea     rdi, [prompt_buf + rbx*4]
     mov     esi, eax
