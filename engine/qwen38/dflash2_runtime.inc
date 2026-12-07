@@ -2298,6 +2298,8 @@ q38_df2_step:
 
     cmp     r15d, [rel g_last_spec_patched_B]
     je      .sp_pt_done
+    or      dword [rbx + 5*4],  QMD_DW5_INV_CONST
+    or      dword [rbx + 33*4], QMD_DW33_CBUF0_INV
     mov     ecx, [r12 + G_SPEC_NPATCH]
     mov     rax, r13
     shl     rax, 11
@@ -2315,6 +2317,10 @@ q38_df2_step:
     je      .sp_yb
     cmp     eax, PT_GRID_X_SWIGLU
     je      .sp_sw
+    cmp     eax, PT_FD_Q8_IDP4A
+    je      .sp_pfd
+    cmp     eax, PT_FD_Q8_RED
+    je      .sp_pfdr
     mov     [rdi + 13*4], r9d
     jmp     .sp_nxt
 .sp_xb:
@@ -2325,6 +2331,43 @@ q38_df2_step:
     jmp     .sp_nxt
 .sp_sw:
     mov     [rdi + 12*4], r10d
+    jmp     .sp_nxt
+.sp_pfd:
+    lea     eax, [r15d + 1]
+    shr     eax, 1
+    cmp     eax, 4
+    jbe     .sp_pfd_kc
+    mov     eax, 4
+.sp_pfd_kc:
+    mov     [rdi + 12*4], eax
+    mov     edx, 80
+    cmp     eax, 1
+    je      .sp_pfd_sk
+    mov     edx, 60
+    cmp     eax, 2
+    je      .sp_pfd_sk
+    mov     edx, 40
+    cmp     eax, 3
+    je      .sp_pfd_sk
+    mov     edx, 30
+.sp_pfd_sk:
+    mov     [rdi + 14*4], edx
+    mov     [rdi + QSLOT_CBUF_OFF + 0x198], edx
+    jmp     .sp_nxt
+.sp_pfdr:
+    mov     [rdi + 13*4], r15d
+    mov     edx, 80
+    cmp     r15d, 2
+    jbe     .sp_pfdr_sk
+    mov     edx, 60
+    cmp     r15d, 4
+    jbe     .sp_pfdr_sk
+    mov     edx, 40
+    cmp     r15d, 6
+    jbe     .sp_pfdr_sk
+    mov     edx, 30
+.sp_pfdr_sk:
+    mov     [rdi + QSLOT_CBUF_OFF + 0x180], edx
 .sp_nxt:
     add     rbx, 16
     dec     ecx

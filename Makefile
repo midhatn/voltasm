@@ -156,6 +156,7 @@ emu-ci: $(BUILD)/kernels_all_q38.o
 		tests/test_sampler_x86.py \
 		tests/test_v100_ext_upgrades.py \
 		tests/test_kv_value_centering.py \
+		tests/test_flash_decode_q8_2cta.py \
 		tests/test_serving_coalesce.py \
 		tests/test_df2_retrieve.py \
 		tests/test_joint_spec_runtime.py \

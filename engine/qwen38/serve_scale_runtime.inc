@@ -3796,8 +3796,26 @@ pbt_build_graph:
     mov     dword [rdx + 0x1b0], 0
     mov     dword [rdx + 0x1b4], 0
 
-    ; (c) Split-K=40 Volta IDP4A FlashDecoding
-    PBT_Q   k_flash_decode_q8_0_64_idp4a_sm70, 2, 40, 384, 64, 0xE400
+    ; (c) Split-K Volta IDP4A FlashDecoding (3 CTAs/SM: 8.5 KiB SMEM, 56r, gx=ceil(sub_k/2), gy=2, gz=sk)
+    ;     sub_k is chunked <= 8; sk={80,60,40,30} fills exact 160/240-CTA waves (live <= 2.83 MiB, peak <= 7.52 MiB).
+    mov     eax, [rsp + 8]                  ; sub_k (1..8)
+    inc     eax
+    shr     eax, 1                          ; k_cnt = ceil(sub_k / 2) in 1..4
+    PBT_Q   k_flash_decode_q8_0_64_idp4a_sm70, eax, 2, 384, 56, 0x2200
+    mov     r8d, 80
+    cmp     dword [rsp + 8], 2
+    jbe     .pbg_fd_sk_ok
+    mov     r8d, 60
+    cmp     dword [rsp + 8], 4
+    jbe     .pbg_fd_sk_ok
+    mov     r8d, 40
+    cmp     dword [rsp + 8], 6
+    jbe     .pbg_fd_sk_ok
+    mov     r8d, 30
+.pbg_fd_sk_ok:
+    mov     [rax + 14*4], r8d               ; grid_z = split_k ({80,60,40,30})
+    or      dword [rax + 5*4],  QMD_DW5_INV_CONST
+    or      dword [rax + 33*4], QMD_DW33_CBUF0_INV
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_SK_OFF]
     mov     [rdx + 0x160], r8
@@ -3811,13 +3829,26 @@ pbt_build_graph:
     pop     rbp
     mov     r8, [rsp + 0]
     mov     [rdx + 0x190], r8
-    mov     dword [rdx + 0x198], 40
+    mov     r8d, 80
+    cmp     dword [rsp + 8], 2
+    jbe     .pbg_fd_cb_sk_ok
+    mov     r8d, 60
+    cmp     dword [rsp + 8], 4
+    jbe     .pbg_fd_cb_sk_ok
+    mov     r8d, 40
+    cmp     dword [rsp + 8], 6
+    jbe     .pbg_fd_cb_sk_ok
+    mov     r8d, 30
+.pbg_fd_cb_sk_ok:
+    mov     [rdx + 0x198], r8d
     mov     dword [rdx + 0x19c], 0
     mov     dword [rdx + 0x1a0], 0
 
     ; (d) Split-K LSE Reduce + Attention Gate -> ACT_XF16_OFF + row_off * 3072 * 2
     mov     ecx, [rsp + 8]
     PBT_Q   k_flash_decode_q8_0_64_red_sm70, 12, ecx, 32, 48, 0
+    or      dword [rax + 5*4],  QMD_DW5_INV_CONST
+    or      dword [rax + 33*4], QMD_DW33_CBUF0_INV
     mov     rcx, [r12 + G_ACT_VA]
     mov     r8, r15
     imul    r8, 6144
@@ -3833,7 +3864,18 @@ pbt_build_graph:
     mov     [rdx + 0x170], r8
     mov     r8, [rsp + 0]
     mov     [rdx + 0x178], r8
-    mov     dword [rdx + 0x180], 40
+    mov     r8d, 80
+    cmp     dword [rsp + 8], 2
+    jbe     .pbg_fdr_sk_ok
+    mov     r8d, 60
+    cmp     dword [rsp + 8], 4
+    jbe     .pbg_fdr_sk_ok
+    mov     r8d, 40
+    cmp     dword [rsp + 8], 6
+    jbe     .pbg_fdr_sk_ok
+    mov     r8d, 30
+.pbg_fdr_sk_ok:
+    mov     [rdx + 0x180], r8d
     mov     dword [rdx + 0x184], 0
     mov     dword [rdx + 0x188], 0
     mov     dword [rdx + 0x18c], 0
@@ -5791,10 +5833,12 @@ q38_run_bench_hgca:
     mov     r12, rax                        ; qmd_ptr
 
     lea     rsi, [rel k_flash_decode_q8_0_64_idp4a_sm70]
-    mov     r9d, 0xE400
+    mov     r8d, 56
+    mov     r9d, 0x2200
     cmp     dword [rel g_kv_fp16q], 0
     je      .rbh_k_ok
     lea     rsi, [rel k_pr7_flash_decode_fp16q_q8kv_sm70]
+    mov     r8d, 64
     mov     r9d, 0x9F00
 .rbh_k_ok:
     lea     rax, [rel sass_kernels_start]
@@ -5803,7 +5847,6 @@ q38_run_bench_hgca:
     mov     rdi, r12
     mov     rdx, 4096
     lea     rcx, [r12 + QSLOT_CBUF_OFF]
-    mov     r8d, 64
     call    gpu_fill_qmd_base
     mov     eax, [r12 + 17*4]
     and     eax, ~(0x7f << 18)
@@ -5813,16 +5856,18 @@ q38_run_bench_hgca:
     and     eax, ~(0x7f << 17)
     or      eax, (0x11 << 17)
     mov     [r12 + 20*4], eax
-    mov     eax, 2
+    mov     eax, 1                          ; grid_x = k_cnt = 1 (idp4a: B=1)
+    mov     edx, 2                          ; grid_y = kh    = 2 (idp4a)
     mov     ecx, ((384 << 16) | QMD_VERSION_V02_02)
     cmp     dword [rel g_kv_fp16q], 0
     je      .rbh_g_ok
-    mov     eax, 4
+    mov     eax, 4                          ; grid_x = 4 (fp16q)
+    mov     edx, 1                          ; grid_y = split_k = 1 (fp16q)
     mov     ecx, ((128 << 16) | QMD_VERSION_V02_02)
 .rbh_g_ok:
-    mov     [r12 + 12*4], eax               ; grid_x = 2 (idp4a) or 4 (fp16q)
-    mov     dword [r12 + 13*4], 1           ; grid_y = split_k = 1
-    mov     dword [r12 + 14*4], 1
+    mov     [r12 + 12*4], eax               ; grid_x = 1 (idp4a) or 4 (fp16q)
+    mov     [r12 + 13*4], edx               ; grid_y = 2 (idp4a) or 1 (fp16q)
+    mov     dword [r12 + 14*4], 1           ; grid_z = split_k = 1
     mov     [r12 + 18*4], ecx
     or      dword [r12 + 5*4], QMD_DW5_INV_CONST
     or      dword [r12 + 33*4], QMD_DW33_CBUF0_INV

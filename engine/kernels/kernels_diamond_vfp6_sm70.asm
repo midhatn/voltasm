@@ -27,10 +27,10 @@
 ;        - Quantizes K & V (D=256 -> 4 exact g=64 blocks isolating RoPE[0..63] from NoPE[64..255])
 ;        - 17.00 KiB/tok/GPU (256K context = 4.25 GiB/GPU), FP32 scales (0 FP16 overflow!)
 ;        - Optional fused K-RMSNorm(256, 1e-6) + split-half RoPE64 when k_norm_va != 0
-;     7. k_flash_decode_q8_0_64_idp4a_sm70  grid=(2, split_k, 1),   blk=384(12w), regs=64, smem=0xE400
-;        - Cooperative TILE_P=16 LDG.E.128.EF wave -> 48x KV reuse (6 GQA heads x B<=8)
+;     7. k_flash_decode_q8_0_64_idp4a_sm70  grid=(ceil(B/2), 2, split_k), blk=384(12w), regs=56 (max R47), smem=0x2200
+;        - Cooperative TILE_P=16 LDG.E.128 wave (.EF for B<=2, L2-cached for B>=3) -> up to 3 CTAs/SM
 ;        - Native Volta IDP.4A.S8.S8 Q*K^T + Magic-Float INT->FP32 + online softmax + P*V
-;        - Zero O-SMEM fast path for B<=2; tiled O-SMEM (57 KiB <= 64 KiB carveout) for B=3..8
+;        - 100% in-register O[0..7], m, l (zero O-SMEM spill); SMSP-balanced th=(warp_id>=6)
 ;     8. k_flash_decode_q8_0_64_red_sm70    grid=(12, B, 1),        blk=32  (1w), regs=48, smem=0x0
 ;        - Online log-sum-exp Split-K combine + optional * sigmoid(gate) -> FP16 [B, 12, 256]
 ; ============================================================================
@@ -637,16 +637,24 @@ k_kv_write_q8_0_64_sm70:
 
 ; ============================================================================
 ; 7. k_flash_decode_q8_0_64_idp4a_sm70 (Split-K Volta IDP.4A.S8.S8 FlashDecoding)
-;    grid = (2, split_k, 1) [ctaid.x=kh in 0..1, ctaid.y=split_id in 0..split_k-1]
-;    block = 384 (12 warps = 6 GQA Q-heads x 2 token-halves), regs = 64, smem = 0xE400
-;    SMEM Layout (57.0 KiB <= 64 KiB default carveout):
-;      0x0000..0x0FFF: K_q8[16][256] s8      (cooperative LDG.E.128.EF -> 48x reuse!)
-;      0x1000..0x1FFF: V_q8[16][256] s8      (cooperative LDG.E.128.EF -> 48x reuse!)
+;    grid = (ceil(B/2), 2, split_k)
+;      [ctaid.x=k_pair in 0..3, ctaid.y=kh in 0..1, ctaid.z=split_id in 0..split_k-1]
+;      Ascending ctaid.x co-schedules sibling k_pair CTAs in the same wave for L2 KV reuse.
+;      Default caller policy (0x11 64 KiB SMEM / 64 KiB L1 carveout, regs=56 -> 3 CTAs/SM on 80 SMs):
+;        B = 1..2 -> (1, 2, 80) [160 CTAs, 2/SM, split_k=80, <= 1.89 MiB live, <= 7.52 MiB peak]
+;        B = 3..4 -> (2, 2, 60) [240 CTAs, 3/SM, split_k=60, <= 2.83 MiB live, <= 5.65 MiB peak]
+;        B = 5..6 -> (3, 2, 40) [240 CTAs, 3/SM, split_k=40, <= 2.83 MiB live, <= 3.78 MiB peak]
+;        B = 7..8 -> (4, 2, 30) [240 CTAs, 3/SM, split_k=30, <= 2.83 MiB live, <= 2.83 MiB peak]
+;    block = 384 (12 warps = 6 GQA Q-heads x 2 token-halves), regs = 56 (max R47), smem = 0x2200
+;    SMSP warp mapping (Volta maps warp_id % 4 -> SMSP 0..3):
+;      warps 0..5  -> th=0, qh_loc=0..5  (odd-B active SMSP load [2,2,1,1] vs old [3,0,3,0])
+;      warps 6..11 -> th=1, qh_loc=0..5  (even-B active SMSP load [3,3,3,3])
+;    SMEM Layout (8,704 B = 8.50 KiB = 0x2200; 2 CTAs/SM = 17 KiB inside 64 KiB carveout):
+;      0x0000..0x0FFF: K_q8[16][256] s8      (cooperative LDG.E.128, .EF if B<=2 else cached)
+;      0x1000..0x1FFF: V_q8[16][256] s8      (cooperative LDG.E.128, .EF if B<=2 else cached)
 ;      0x2000..0x20FF: K_sc[16][4]   f32     (FP32 scales, 0 FP16 overflow!)
 ;      0x2100..0x21FF: V_sc[16][4]   f32
-;      0x2200..0xE1FF: O_smem[12w][4k][2 planes][32l][4 f32] (0-way bank-conflict-free! unused when B<=2)
-;      0xE200..0xE3FF: ml_smem[12w][4k][2 f32]     (unused when B <= 2!)
-;    cbuf0 ABI:
+;    cbuf0 ABI (100% preserved, 100% compatible with k_flash_decode_q8_0_64_red_sm70):
 ;      0x160 u64 sk_buf_va      0x168 u64 q_f32_va       0x170 u64 kv_k_q8_va
 ;      0x178 u64 kv_k_sc_va     0x180 u64 kv_v_q8_va     0x188 u64 kv_v_sc_va
 ;      0x190 u64 state_va       0x198 u32 split_k (0->32)
@@ -654,90 +662,86 @@ k_kv_write_q8_0_64_sm70:
 ; ============================================================================
 align 256
 k_flash_decode_q8_0_64_idp4a_sm70:
-    S_S2R               R56, SR_TID_X,   CTRL_WR(0, 1)      ; tid (0..383)
-    S_S2R               R60, SR_CTAID_X, CTRL_WR(1, 1)      ; kh  (0..1)
-    S_S2R               R61, SR_CTAID_Y, CTRL_WR(2, 1)      ; split_id
-    S_S2R               R57, SR_LANEID,  CTRL_WR(3, 1)      ; lane (0..31)
+    S_S2R               R13, SR_TID_X,   CTRL_WR(0, 1)      ; tid      (0..383)
+    S_S2R               R17, SR_CTAID_X, CTRL_WR(1, 1)      ; k_pair   (0..ceil(B/2)-1)
+    S_S2R               R16, SR_CTAID_Y, CTRL_WR(2, 1)      ; kh       (0..1)
+    S_S2R               R15, SR_CTAID_Z, CTRL_WR(3, 1)      ; split_id (ODD! 0..split_k-1)
+    S_S2R               R14, SR_LANEID,  CTRL_WR(4, 1)      ; lane     (0..31)
 
-    S_MOV_C0            R42, 0x190, CTRL_ALU(1)             ; state_va
-    S_MOV_C0            R43, 0x194, CTRL_ALU(1)
-    S_MOV_C0            R48, 0x19c, CTRL_ALU(1)             ; start_pos_imm
-    S_MOV_C0            R49, 0x1a0, CTRL_ALU(1)             ; B_imm
+    S_MOV_C0            R28, 0x190, CTRL_ALU(1)             ; state_va lo (2-aligned)
+    S_MOV_C0            R29, 0x194, CTRL_ALU(1)             ; state_va hi
+    S_MOV_C0            R19, 0x19c, CTRL_ALU(1)             ; start_pos_imm
+    S_MOV_C0            R20, 0x1a0, CTRL_ALU(1)             ; B_imm
     S_MOV_C0            R44, 0x198, CTRL_ALU(6)             ; split_k
 
-    S_LOP3_R            R45, R42, R43, LOP3_OR, CTRL_ALU(1)
-    S_ISETP_U32_I       CMP_NE, P1, R44, 0, CTRL_ALU(4)
-    S_ISETP_U32_I       CMP_NE, P0, R45, 0, CTRL_YLD(12)
-    S_LDG_E             R48, R42, 0,  CTRL_WR(4, 1), PRED_P0 ; start_pos (bar 4)
-    S_LDG_E             R49, R42, 16, CTRL_WR(4, 2), PRED_P0 ; B         (bar 4)
-    S_SEL_I             R44, R44, 32, P1, CTRL_WAIT(15, 6)  ; split_k (default 32), wait S2R!
+    S_LOP3_R            R30, R28, R29, LOP3_OR, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_NE, P1, R44, 0, CTRL_ALU(5)     ; R30 -> ISETP = 6c
+    S_ISETP_U32_I       CMP_NE, P0, R30, 0, CTRL_YLD(12)    ; P0 -> @P0 LDG = 12c
+    S_LDG_E             R19, R28, 0,  CTRL_WR(5, 1), PRED_P0 ; start_pos (bar 5)
+    S_LDG_E             R20, R28, 16, CTRL_WR(5, 2), PRED_P0 ; B         (bar 5)
+    S_SEL_I             R44, R44, 32, P1, CTRL_WAIT(31, 6)  ; split_k (default 32), wait S2R bars 0..4!
 
-    S_SHF_R_U32_I       R58, R56, 5, CTRL_ALU(1)            ; warp_id (0..11)
-    S_MOV_I             R55, 1, CTRL_ALU(1)                 ; const 1 (ODD!)
-    S_ISETP_U32_I       CMP_EQ, P0, R49, 0, CTRL_WAIT_YLD(16, 13) ; wait bar 4!
+    S_SHF_R_U32_I       R31, R13, 5, CTRL_ALU(1)            ; warp_id (0..11)
+    S_ISETP_U32_I       CMP_EQ, P0, R20, 0, CTRL_WAIT_YLD(32, 13) ; wait bar 5 (start_pos, B)!
     S_EXIT              PRED_P0, CTRL_ALU(4)
-    S_ISETP_U32_I       CMP_LE, P0, R49, 8, CTRL_YLD(13)
-    S_SEL_I             R49, R49, 8, P0, CTRL_ALU(6)        ; clamp B <= 8
+    S_ISETP_U32_I       CMP_LE, P0, R20, 8, CTRL_YLD(13)
+    S_SEL_I             R20, R20, 8, P0, CTRL_ALU(6)        ; clamp B <= 8 (match red_sm70!)
 
-    ; max_end (R46) = start_pos + B; chunk (R47) = max(16, ceil(max_end / split_k))
-    S_IADD3_R           R46, R48, R49, RZ, CTRL_ALU(6)      ; max_end
-    DIA_CEIL_DIV_U32    R47, R46, R44, R30, R31, R32, R33
-    S_ISETP_U32_I       CMP_GE, P0, R47, 16, CTRL_YLD(13)
-    S_SEL_I             R47, R47, 16, P0, CTRL_ALU(6)       ; chunk = max(chunk, 16)
-    S_IMAD_R            R59, R61, R47, RZ, CTRL_ALU(6)      ; p_start = split_id * chunk
-    S_ISETP_U32_R       CMP_GE, P0, R59, R46, CTRL_YLD(13)  ; CTA-wide early exit!
+    ; CTA-wide early exit if k_pair*2 >= B (protects ACT_SK_OFF even if grid_x oversized)
+    S_IADD3_R           R30, R17, R17, RZ, CTRL_ALU(6)      ; k_pair * 2
+    S_ISETP_U32_R       CMP_GE, P0, R30, R20, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
 
-    S_IADD3_R           R45, R59, R47, RZ, CTRL_ALU(6)
-    S_IMIN_U32_R        R45, R45, R46, CTRL_ALU(6)          ; p_end_cta = min(p_start+chunk, max_end)
+    ; max_end = start_pos + B; chunk = max(16, ceil(max_end / split_k)) [must match red_sm70!]
+    S_IADD3_R           R22, R19, R20, RZ, CTRL_ALU(6)      ; max_end
+    DIA_CEIL_DIV_U32    R32, R22, R44, R33, R34, R35, R36   ; ceil(max_end / split_k)
+    S_ISETP_U32_I       CMP_GE, P0, R32, 16, CTRL_YLD(13)
+    S_SEL_I             R32, R32, 16, P0, CTRL_ALU(6)       ; chunk = max(chunk, 16)
+    S_IMAD_R            R21, R15, R32, RZ, CTRL_ALU(6)      ; p_start = split_id * chunk
 
-    ; Token assignment for warp_id (0..11): qh_loc = warp_id>>1 (0..5), th = warp_id&1 (0..1)
-    ; Tokens owned by this warp: t = k*2 + th for k = 0..k_cnt-1
-    ; k_cnt (R51) = (B > th) ? (((B - 1 - th) >> 1) + 1) : 0
-    S_LOP3_I            R30, R58, 1, LOP3_AND, CTRL_ALU(6)  ; th
-    S_ISETP_U32_R       CMP_GT, P1, R49, R30, CTRL_ALU(1)   ; B > th
-    S_ISUB_R            R31, R49, R30, CTRL_ALU(6)
-    S_IADD3_I           R31, R31, -1, RZ, CTRL_ALU(6)
-    S_SHF_R_U32_I       R31, R31, 1,  CTRL_ALU(6)
-    S_IADD3_I           R31, R31, 1,  RZ, CTRL_YLD(12)
-    S_SEL_I             R51, R31, 0,  P1, CTRL_ALU(6)       ; k_cnt (0..4)
+    ; cta_max_end (R22) = start_pos + min(k_pair*2 + 2, B) (100% CTA-uniform causal bound)
+    S_IADD3_I           R33, R30, 2, RZ, CTRL_ALU(6)        ; k_pair*2 + 2
+    S_IMIN_U32_R        R33, R33, R20, CTRL_ALU(6)          ; min(k_pair*2 + 2, B)
+    S_IADD3_R           R22, R19, R33, RZ, CTRL_ALU(6)      ; cta_max_end
+    S_ISETP_U32_R       CMP_GE, P0, R21, R22, CTRL_YLD(13)  ; CTA-wide early exit!
+    S_EXIT              PRED_P0, CTRL_ALU(4)
 
-    ; Pre-quantize Q[t, qh, lane*8..+7] into registers R10..R17 (Q_i8) & R18..R21 (Q_sc_eff)
-    ; Also zero O_smem / init ml_smem when k_cnt > 1!
-    S_MOV_I             R10, 0, CTRL_ALU(1)
-    S_MOV_I             R11, 0, CTRL_ALU(1)
-    S_MOV_I             R12, 0, CTRL_ALU(1)
-    S_MOV_I             R13, 0, CTRL_ALU(1)
-    S_MOV_I             R14, 0, CTRL_ALU(1)
-    S_MOV_I             R15, 0, CTRL_ALU(1)
-    S_MOV_I             R16, 0, CTRL_ALU(1)
-    S_MOV_I             R17, 0, CTRL_ALU(1)
-    S_MOV_I             R18, 0, CTRL_ALU(1)
-    S_MOV_I             R19, 0, CTRL_ALU(1)
-    S_MOV_I             R20, 0, CTRL_ALU(1)
-    S_MOV_I             R21, 0, CTRL_ALU(1)
-    S_MOV_I             R50, 0, CTRL_ALU(6)                 ; k = 0
+    S_IADD3_R           R33, R21, R32, RZ, CTRL_ALU(6)      ; p_start + chunk
+    S_IMIN_U32_R        R22, R33, R22, CTRL_ALU(6)          ; p_end_cta = min(p_start+chunk, cta_max_end)
 
-.fd_qlp:
-    S_ISETP_U32_R       CMP_GE, P0, R50, R51, CTRL_YLD(13)
+    ; SMSP-balanced warp assignment: th = (warp_id >= 6), qh_loc = warp_id - (th ? 6 : 0)
+    ;   warps 0..5 -> SMSPs {0,1,2,3,0,1} = [2,2,1,1] at odd B (all 4 SMSPs active!)
+    S_ISETP_U32_I       CMP_GE, P1, R31, 6, CTRL_ALU(1)
+    S_MOV_I             R32, 1, CTRL_ALU(1)
+    S_IADD3_I           R33, R31, -6, RZ, CTRL_YLD(12)      ; P1->SEL gap = 14c >= 12c
+    S_SEL_I             R32, R32, 0, P1, CTRL_ALU(1)        ; th (0 or 1)
+    S_SEL_R             R33, R33, R31, P1, CTRL_ALU(6)      ; qh_loc (0..5)
+    S_IADD3_R           R17, R30, R32, RZ, CTRL_ALU(6)      ; t = k_pair*2 + th
+    S_IMAD_I            R18, R16, 6, R33, CTRL_ALU(6)       ; qh = kh*6 + qh_loc (0..11)
+    S_IADD3_R           R24, R19, R17, RZ, CTRL_ALU(6)      ; start_pos + t
+    S_IADD3_I           R24, R24, 1,   RZ, CTRL_ALU(6)      ; end_pos = start_pos + t + 1
+
+    ; Pre-quantize this warp's single token Q[t, qh, lane*8..+7] -> (R10, R11, R12)
+    ; Inactive warps (t >= B or p_start >= end_pos) skip Q load but join KV loads + BAR.SYNC!
+    S_MOV_I             R10, 0, CTRL_ALU(1)                 ; q_i8[0..3] (EVEN)
+    S_MOV_I             R11, 0, CTRL_ALU(1)                 ; q_i8[4..7] (ODD)
+    S_MOV_I             R12, 0, CTRL_ALU(1)                 ; q_sc_eff   (EVEN)
+    S_ISETP_U32_R       CMP_GE, P0, R17, R20, CTRL_YLD(13)  ; t >= B?
+    S_BRA               .fd_qdone, PRED_P0, CTRL_ALU(5)
+    S_ISETP_U32_R       CMP_GE, P0, R21, R24, CTRL_YLD(13)  ; empty split for this t?
     S_BRA               .fd_qdone, PRED_P0, CTRL_ALU(5)
 
-    ; t = k*2 + th; qh = kh*6 + (warp_id>>1)
-    S_LOP3_I            R30, R58, 1, LOP3_AND, CTRL_ALU(1)  ; th
-    S_SHF_R_U32_I       R31, R58, 1, CTRL_ALU(6)            ; qh_loc (0..5)
-    S_IMAD_I            R30, R50, 2, R30, CTRL_ALU(1)       ; t
-    S_IMAD_I            R31, R60, 6, R31, CTRL_ALU(6)       ; qh (0..11)
-    S_IMAD_I            R32, R30, 3072, RZ, CTRL_ALU(6)
-    S_IMAD_I            R32, R31, 256,  R32, CTRL_ALU(6)
-    S_IMAD_I            R32, R57, 8,    R32, CTRL_ALU(1)    ; t*3072 + qh*256 + lane*8
-    S_MOV_C0            R42, 0x168, CTRL_ALU(1)             ; q_f32_va
-    S_MOV_C0            R43, 0x16c, CTRL_ALU(6)
-    S_IMAD_WIDE_U32_I   R42, R32, 4, R42, CTRL_ALU(6)
-    S_LDG_E_128         R0, R42, 0,  CTRL_WR(0, 1)          ; q[0..3] (bar 0)
-    S_LDG_E_128         R4, R42, 16, CTRL_WR(0, 2)          ; q[4..7] (bar 0)
+    S_IMAD_I            R32, R17, 3072, RZ, CTRL_ALU(6)
+    S_IMAD_I            R32, R18, 256,  R32, CTRL_ALU(6)
+    S_IMAD_I            R32, R14, 8,    R32, CTRL_ALU(1)    ; t*3072 + qh*256 + lane*8
+    S_MOV_C0            R28, 0x168, CTRL_ALU(1)             ; q_f32_va
+    S_MOV_C0            R29, 0x16c, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R28, R32, 4, R28, CTRL_ALU(6)
+    S_LDG_E_128         R0, R28, 0,  CTRL_WR(0, 1)          ; q[0..3] (bar 0)
+    S_LDG_E_128         R4, R28, 16, CTRL_WR(0, 2)          ; q[4..7] (bar 0)
 
     ; Exact g=64 absmax across 8 lanes (lane >> 3 = grp 0..3!)
-    S_FMAX_ABS_R        R34, RZ,  R0, CTRL_WAIT(1, 1)       ; |q0| (100% isa.py S_FMAX_ABS_R!)
+    S_FMAX_ABS_R        R34, RZ,  R0, CTRL_WAIT(1, 1)       ; |q0|
     S_FMAX_ABS_R        R35, RZ,  R2, CTRL_ALU(1)           ; |q2|
     S_FMAX_ABS_R        R36, RZ,  R4, CTRL_ALU(1)           ; |q4|
     S_FMAX_ABS_R        R37, RZ,  R6, CTRL_ALU(4)           ; |q6|
@@ -750,17 +754,17 @@ k_flash_decode_q8_0_64_idp4a_sm70:
     S_FMAX_R            R34, R34, R36, CTRL_ALU(6)
     DIA_SUB8_MAX_F32    R34, R35                            ; q_amax[grp]
 
-    ; q_sc_eff (R24) = (q_amax / 127.0f) * 0.0625f; q_inv (R35) = (q_amax > 0) ? (127.0f/q_amax) : 0
-    S_FMUL_I            R24, R34, DIA_F32_INV_127, CTRL_ALU(1)
+    ; q_sc_eff (R12) = (q_amax / 127.0f) * 0.0625f; q_inv (R35) = (q_amax > 0) ? (127.0f/q_amax) : 0
+    S_FMUL_I            R12, R34, DIA_F32_INV_127, CTRL_ALU(1)
     S_MOV_I             R36, F32_ZERO, CTRL_ALU(1)
     S_MUFU              MUFU_RCP, R35, R34, CTRL_WR(0, 5)   ; 1 / q_amax (bar 0; R36->FSETP = 6c!)
     S_FSETP_R           CMP_GT, P2, R34, R36, CTRL_ALU(1)
-    S_FMUL_I            R24, R24, F32_INV_SQRT256, CTRL_YLD(11) ; P2 >= 12c!
+    S_FMUL_I            R12, R12, F32_INV_SQRT256, CTRL_YLD(11) ; P2 >= 12c!
     S_FMUL_I            R35, R35, DIA_F32_127, CTRL_WAIT(1, 6)
     S_FSEL_R            R35, R35, R36, P2, CTRL_ALU(6)      ; q_inv
 
-    ; Quantize q[0..7] -> signed int8 [-127..+127] & pack via 6 PRMTs -> (R22, R23)!
-    ; Use distinct XU write barriers 0..3 per group of 4 F2I (zero XU barrier reuse!)
+    ; Quantize q[0..7] -> signed int8 [-127..+127] & pack via 6 PRMTs -> (R10, R11)!
+    ; Distinct XU write barriers 0..3 per group of 4 F2I (zero XU barrier reuse!)
     S_FMUL_R            R0, R0, R35, CTRL_ALU(1)
     S_FMUL_R            R1, R1, R35, CTRL_ALU(1)
     S_FMUL_R            R2, R2, R35, CTRL_ALU(1)
@@ -785,7 +789,7 @@ k_flash_decode_q8_0_64_idp4a_sm70:
     S_IMAX_S32_I        R3, R3, -127, CTRL_ALU(6)
     S_PRMT_I            R34, R0, 0x0040, R1, CTRL_ALU(1)
     S_PRMT_I            R35, R2, 0x0040, R3, CTRL_ALU(4)
-    S_PRMT_I            R22, R34, 0x5410, R35, CTRL_ALU(1)  ; q_i8[0..3]
+    S_PRMT_I            R10, R34, 0x5410, R35, CTRL_ALU(1)  ; q_i8[0..3]
 
     S_F2I_S32_RN        R4, R4, CTRL_WR(0, 1)
     S_F2I_S32_RN        R5, R5, CTRL_WR(1, 1)
@@ -802,126 +806,99 @@ k_flash_decode_q8_0_64_idp4a_sm70:
     S_IMAX_S32_I        R7, R7, -127, CTRL_ALU(6)
     S_PRMT_I            R34, R4, 0x0040, R5, CTRL_ALU(1)
     S_PRMT_I            R35, R6, 0x0040, R7, CTRL_ALU(4)
-    S_PRMT_I            R23, R34, 0x5410, R35, CTRL_ALU(1)  ; q_i8[4..7]
-
-    ; Commit (R22, R23, R24) into slot k in {0,1,2,3}
-    S_ISETP_U32_I       CMP_EQ, P1, R50, 0, CTRL_ALU(1)
-    S_ISETP_U32_I       CMP_EQ, P2, R50, 1, CTRL_ALU(1)
-    S_ISETP_U32_I       CMP_EQ, P3, R50, 2, CTRL_ALU(1)
-    S_ISETP_U32_I       CMP_EQ, P4, R50, 3, CTRL_YLD(12)
-    S_MOV_R             R10, R22, CTRL_ALU(1), PRED_P1
-    S_MOV_R             R11, R23, CTRL_ALU(1), PRED_P1
-    S_MOV_R             R18, R24, CTRL_ALU(1), PRED_P1
-    S_MOV_R             R12, R22, CTRL_ALU(1), PRED_P2
-    S_MOV_R             R13, R23, CTRL_ALU(1), PRED_P2
-    S_MOV_R             R19, R24, CTRL_ALU(1), PRED_P2
-    S_MOV_R             R14, R22, CTRL_ALU(1), PRED_P3
-    S_MOV_R             R15, R23, CTRL_ALU(1), PRED_P3
-    S_MOV_R             R20, R24, CTRL_ALU(1), PRED_P3
-    S_MOV_R             R16, R22, CTRL_ALU(1), PRED_P4
-    S_MOV_R             R17, R23, CTRL_ALU(1), PRED_P4
-    S_MOV_R             R21, R24, CTRL_ALU(1), PRED_P4
-
-    ; If k_cnt > 1, zero O_smem[warp, k] and init ml_smem[warp, k] = {-big, 0}
-    S_ISETP_U32_I       CMP_GT, P1, R51, 1, CTRL_YLD(13)
-    S_BRA               .fd_qnxt, PRED_NP1, CTRL_ALU(5)
-
-    S_MOV_I             R0, 0, CTRL_ALU(1)
-    S_MOV_I             R1, 0, CTRL_ALU(1)
-    S_MOV_I             R2, 0, CTRL_ALU(1)
-    S_MOV_I             R3, 0, CTRL_ALU(1)
-    S_MOV_I             R8, F32_NEG_BIG, CTRL_ALU(1)
-    S_MOV_I             R9, 0, CTRL_ALU(1)
-    S_IMAD_I            R53, R58, 4, R50, CTRL_ALU(6)       ; wk = warp_id*4 + k
-    S_SHF_R_U32_2R      R54, RZ, 29, R53, CTRL_ALU(1)       ; wk * 8
-    S_SHF_R_U32_2R      R53, RZ, 22, R53, CTRL_ALU(1)       ; wk * 1024
-    S_SHF_R_U32_2R      R30, RZ, 28, R57, CTRL_ALU(4)       ; lane * 16 (0-way STS.128!)
-    S_IADD3_R           R53, R53, R30, RZ, CTRL_ALU(1)
-    S_ISETP_U32_I       CMP_EQ, P2, R57, 0, CTRL_YLD(12)
-    S_STS_128           R53, 0x2200, R0, CTRL_RD(5, 1)
-    S_STS_128           R53, 0x2400, R0, CTRL_RD(5, 1)
-    S_STS_64            R54, 0xE200, R8, CTRL_RD(5, 2), PRED_P2
-    S_NOP               CTRL_WAIT(32, 1)
-
-.fd_qnxt:
-    S_WARPSYNC_ALL      CTRL_ALU(6)
-    S_IADD3_I           R50, R50, 1, RZ, CTRL_ALU(6)
-    S_BRA               .fd_qlp, PRED_PT, CTRL_ALU(5)
+    S_PRMT_I            R11, R34, 0x5410, R35, CTRL_ALU(1)  ; q_i8[4..7]
 
 .fd_qdone:
     S_WARPSYNC_ALL      CTRL_ALU(6)
-    ; Initialize in-register O[0..7], m, l (used directly without O_smem when k_cnt == 1!)
+    ; Initialize resident in-register O[0..7], m, l (zero O_smem / ml_smem traffic!)
     %assign _fdz 0
     %rep 8
         S_MOV_I         _fdz, F32_ZERO, CTRL_ALU(1)
         %assign _fdz (_fdz + 1)
     %endrep
-    S_MOV_I             R8, F32_NEG_BIG, CTRL_ALU(1)
-    S_MOV_I             R9, F32_ZERO,    CTRL_ALU(1)
-    S_MOV_R             R44, R59,        CTRL_ALU(6)        ; p_tile = p_start
+    S_MOV_I             R8,  F32_NEG_BIG, CTRL_ALU(1)
+    S_MOV_I             R9,  F32_ZERO,    CTRL_ALU(1)
+    S_MOV_R             R23, R21,         CTRL_ALU(1)       ; p_tile = p_start
+    S_SHF_R_U32_2R      R42, RZ, 29, R14, CTRL_ALU(1)       ; lane * 8 (SMEM KV col)
+    S_SHF_R_U32_I       R43, R14, 3,      CTRL_ALU(4)       ; grp = lane >> 3
+    S_SHF_R_U32_2R      R43, RZ, 30, R43, CTRL_ALU(6)       ; grp * 4  (SMEM scale col)
 
     ; ========================================================================
-    ; Main Cooperative KV Tile Loop (TILE_P = 16 -> 1x HBM2 read, 48x reuse!)
+    ; Main Cooperative KV Tile Loop (TILE_P = 16, 8.50 KiB SMEM = 0x2200)
     ; ========================================================================
 .fd_tilelp:
-    S_ISETP_U32_R       CMP_GE, P0, R44, R45, CTRL_YLD(13)  ; p_tile >= p_end_cta?
+    S_ISETP_U32_R       CMP_GE, P0, R23, R22, CTRL_YLD(13)  ; p_tile >= p_end_cta?
     S_BRA               .fd_ep, PRED_P0, CTRL_ALU(5)
 
-    ; tile_len (R47) = min(16, p_end_cta - p_tile)
-    S_ISUB_R            R47, R45, R44, CTRL_ALU(6)
-    S_ISETP_U32_I       CMP_LT, P0, R47, 16, CTRL_YLD(13)
-    S_SEL_I             R47, R47, 16, P0, CTRL_ALU(6)
+    ; tile_len (R44) = min(16, p_end_cta - p_tile)
+    S_ISUB_R            R44, R22, R23, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_LT, P0, R44, 16, CTRL_YLD(13)
+    S_SEL_I             R44, R44, 16, P0, CTRL_ALU(6)
 
-    ; Cooperative LDG.E.128.EF wave across all 384 threads:
+    ; Cooperative LDG.E.128 wave across all 384 threads:
     ;   tid 0..255:   K_q8[p_loc, vec16*16] & V_q8[p_loc, vec16*16] -> SMEM 0x0000 / 0x1000
     ;   tid 256..271: K_sc[sc_p, 0..3]                              -> SMEM 0x2000
     ;   tid 272..287: V_sc[sc_p, 0..3]                              -> SMEM 0x2100
-    S_ISETP_U32_I       CMP_LT, P1, R56, 256, CTRL_YLD(13)
+    ;   B <= 2 uses .EF (streaming single read); B >= 3 uses cached LDG for k_pair L2 sharing.
+    S_ISETP_U32_I       CMP_LT, P1, R13, 256, CTRL_YLD(13)
     S_BRA               .fd_ld_sc, PRED_NP1, CTRL_ALU(5)
 
     ; Volta ITS-safe predicated KV load (ZERO intra-warp branch divergence before BAR.SYNC!)
-    S_SHF_R_U32_I       R30, R56, 4,  CTRL_ALU(1)           ; p_loc = tid >> 4 (0..15)
-    S_LOP3_I            R31, R56, 15, LOP3_AND, CTRL_ALU(6) ; vec16 = tid & 15
-    S_ISETP_U32_R       CMP_LT, P2, R30, R47, CTRL_ALU(6)   ; p_loc < tile_len? (warp-converged!)
+    S_SHF_R_U32_I       R30, R13, 4,  CTRL_ALU(1)           ; p_loc = tid >> 4 (0..15)
+    S_LOP3_I            R31, R13, 15, LOP3_AND, CTRL_ALU(6) ; vec16 = tid & 15
+    S_ISETP_U32_R       CMP_LT, P2, R30, R44, CTRL_ALU(6)   ; p_loc < tile_len?
 
-    S_IADD3_R           R30, R44, R30, RZ, CTRL_ALU(6)      ; p_glob = p_tile + p_loc
+    S_IADD3_R           R30, R23, R30, RZ, CTRL_ALU(6)      ; p_glob = p_tile + p_loc
     S_IMAD_I            R30, R30, 512, RZ, CTRL_ALU(6)
-    S_IMAD_I            R30, R60, 256, R30, CTRL_ALU(6)     ; p_glob*512 + kh*256
+    S_IMAD_I            R30, R16, 256, R30, CTRL_ALU(6)     ; p_glob*512 + kh*256
     S_IMAD_I            R30, R31, 16,  R30, CTRL_ALU(1)     ; + vec16*16
-    S_MOV_C0            R42, 0x170, CTRL_ALU(1)             ; kv_k_q8_va
-    S_MOV_C0            R43, 0x174, CTRL_ALU(1)
+    S_MOV_C0            R28, 0x170, CTRL_ALU(1)             ; kv_k_q8_va
+    S_MOV_C0            R29, 0x174, CTRL_ALU(1)
     S_MOV_C0            R26, 0x180, CTRL_ALU(1)             ; kv_v_q8_va
     S_MOV_C0            R27, 0x184, CTRL_ALU(6)
-    S_IMAD_WIDE_U32_I   R42, R30, 1, R42, CTRL_ALU(1)
-    S_IMAD_WIDE_U32_I   R26, R30, 1, R26, CTRL_ALU(6)
-    S_LDG_E_128_EF      R32, R42, 0, CTRL_WR(0, 1), PRED_P2 ; K_q8 (bar 0, predicated!)
-    S_LDG_E_128_EF      R36, R26, 0, CTRL_WR(1, 1), PRED_P2 ; V_q8 (bar 1, predicated!)
-    S_SHF_R_U32_2R      R31, RZ, 28, R56, CTRL_ALU(6)       ; tid * 16
+    S_IMAD_WIDE_U32_I   R28, R30, 1, R28, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R26, R30, 1, R26, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_GT, P5, R20, 2, CTRL_YLD(12)    ; CTA-uniform: B > 2?
+    S_BRA               .fd_ld_kv_l2, PRED_P5, CTRL_ALU(5)
+    S_LDG_E_128_EF      R32, R28, 0, CTRL_WR(0, 1), PRED_P2 ; K_q8 streaming (B<=2, bar 0)
+    S_LDG_E_128_EF      R36, R26, 0, CTRL_WR(1, 1), PRED_P2 ; V_q8 streaming (B<=2, bar 1)
+    S_BRA               .fd_ld_kv_sts, PRED_PT, CTRL_ALU(5)
+.fd_ld_kv_l2:
+    S_LDG_E_128         R32, R28, 0, CTRL_WR(0, 1), PRED_P2 ; K_q8 L2-cached (B>=3, bar 0)
+    S_LDG_E_128         R36, R26, 0, CTRL_WR(1, 1), PRED_P2 ; V_q8 L2-cached (B>=3, bar 1)
+.fd_ld_kv_sts:
+    S_SHF_R_U32_2R      R31, RZ, 28, R13, CTRL_ALU(6)       ; tid * 16
     S_STS_128           R31, 0x0000, R32, CTRL_RD_WAIT(5, 1, 1), PRED_P2
     S_STS_128           R31, 0x1000, R36, CTRL_RD_WAIT(5, 2, 2), PRED_P2
     S_BRA               .fd_ld_sync, PRED_PT, CTRL_ALU(5)
 
 .fd_ld_sc:
-    S_IADD3_I           R30, R56, -256, RZ, CTRL_ALU(6)     ; sc_idx (0..127; warp 8 is 0..31 uniform!)
+    S_IADD3_I           R30, R13, -256, RZ, CTRL_ALU(6)     ; sc_idx (0..127; warp 8 is 0..31 uniform!)
     S_ISETP_U32_I       CMP_LT, P2, R30, 32, CTRL_YLD(13)   ; warp-uniform: warp 8 vs warps 9..11!
     S_BRA               .fd_ld_sync, PRED_NP2, CTRL_ALU(5)
 
     S_LOP3_I            R31, R30, 15, LOP3_AND, CTRL_ALU(1) ; sc_p (0..15)
     S_SHF_R_U32_I       R32, R30, 4,  CTRL_ALU(6)           ; is_v (0 or 1)
-    S_ISETP_U32_R       CMP_LT, P3, R31, R47, CTRL_ALU(6)   ; sc_p < tile_len? (predicated, 0 ITS split!)
+    S_ISETP_U32_R       CMP_LT, P3, R31, R44, CTRL_ALU(6)   ; sc_p < tile_len? (predicated, 0 ITS split!)
 
-    S_IADD3_R           R33, R44, R31, RZ, CTRL_ALU(6)      ; p_glob
+    S_IADD3_R           R33, R23, R31, RZ, CTRL_ALU(6)      ; p_glob
     S_IMAD_I            R33, R33, 8, RZ, CTRL_ALU(6)
-    S_IMAD_I            R33, R60, 4, R33, CTRL_ALU(6)       ; (p_glob*2 + kh)*4 floats
+    S_IMAD_I            R33, R16, 4, R33, CTRL_ALU(6)       ; (p_glob*2 + kh)*4 floats
     S_ISETP_U32_I       CMP_EQ, P4, R32, 0, CTRL_ALU(1)
-    S_MOV_C0            R42, 0x178, CTRL_ALU(1)             ; kv_k_sc_va
-    S_MOV_C0            R43, 0x17c, CTRL_ALU(1)
+    S_MOV_C0            R28, 0x178, CTRL_ALU(1)             ; kv_k_sc_va
+    S_MOV_C0            R29, 0x17c, CTRL_ALU(1)
     S_MOV_C0            R26, 0x188, CTRL_ALU(1)             ; kv_v_sc_va
-    S_MOV_C0            R27, 0x18c, CTRL_YLD(10)
-    S_SEL_R             R42, R42, R26, P4, CTRL_ALU(1)
-    S_SEL_R             R43, R43, R27, P4, CTRL_ALU(6)
-    S_IMAD_WIDE_U32_I   R42, R33, 4, R42, CTRL_ALU(6)
-    S_LDG_E_128_EF      R36, R42, 0, CTRL_WR(0, 1), PRED_P3 ; 4 FP32 scales (bar 0, predicated!)
+    S_MOV_C0            R27, 0x18c, CTRL_YLD(10)            ; P4->SEL = 14c >= 12c
+    S_SEL_R             R28, R28, R26, P4, CTRL_ALU(1)
+    S_SEL_R             R29, R29, R27, P4, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R28, R33, 4, R28, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_GT, P5, R20, 2, CTRL_YLD(12)    ; CTA-uniform: B > 2?
+    S_BRA               .fd_ld_sc_l2, PRED_P5, CTRL_ALU(5)
+    S_LDG_E_128_EF      R36, R28, 0, CTRL_WR(0, 1), PRED_P3 ; 4 FP32 scales streaming (B<=2)
+    S_BRA               .fd_ld_sc_sts, PRED_PT, CTRL_ALU(5)
+.fd_ld_sc_l2:
+    S_LDG_E_128         R36, R28, 0, CTRL_WR(0, 1), PRED_P3 ; 4 FP32 scales L2-cached (B>=3)
+.fd_ld_sc_sts:
     S_SHF_R_U32_2R      R30, RZ, 28, R30, CTRL_ALU(6)       ; sc_idx * 16 (0..511)
     S_STS_128           R30, 0x2000, R36, CTRL_RD_WAIT(5, 1, 2), PRED_P3
 
@@ -930,69 +907,21 @@ k_flash_decode_q8_0_64_idp4a_sm70:
     S_BAR_SYNC          CTRL_ALU(6)
 
     ; ========================================================================
-    ; Per-Warp Compute Loop over k = 0..k_cnt-1 (0 O-SMEM touches when k_cnt==1!)
+    ; Per-Warp Single-Token Compute (0 O-SMEM / ml-SMEM touches for all B=1..8!)
     ; ========================================================================
-    S_MOV_I             R50, 0, CTRL_ALU(6)                 ; k = 0
-
-.fd_klp:
-    S_ISETP_U32_R       CMP_GE, P0, R50, R51, CTRL_YLD(13)
+    S_ISETP_U32_R       CMP_GE, P0, R17, R20, CTRL_YLD(13)  ; t >= B?
+    S_BRA               .fd_tilenxt, PRED_P0, CTRL_ALU(5)
+    S_ISETP_U32_R       CMP_GE, P0, R23, R24, CTRL_YLD(13)  ; whole tile past causal end?
     S_BRA               .fd_tilenxt, PRED_P0, CTRL_ALU(5)
 
-    ; t = k*2 + th; causal limit p_end_tok (R52) = min(p_tile + tile_len, start_pos + t + 1)
-    S_LOP3_I            R30, R58, 1, LOP3_AND, CTRL_ALU(6)
-    S_IMAD_I            R30, R50, 2, R30, CTRL_ALU(6)       ; t
-    S_IADD3_R           R52, R48, R30, RZ, CTRL_ALU(6)
-    S_IADD3_I           R52, R52, 1,   RZ, CTRL_ALU(6)      ; end_pos = start_pos + t + 1
-    S_ISETP_U32_R       CMP_GE, P0, R44, R52, CTRL_YLD(13)  ; whole tile past causal end?
-    S_BRA               .fd_knxt, PRED_P0, CTRL_ALU(5)
-
-    S_IADD3_R           R30, R44, R47, RZ, CTRL_ALU(6)      ; p_tile + tile_len
-    S_IMIN_U32_R        R52, R30, R52, CTRL_ALU(6)          ; p_end_tok
-    S_ISUB_R            R52, R52, R44, CTRL_ALU(6)          ; p_cnt_tok (1..tile_len)
-
-    ; Select active token's (cur_q0=R22, cur_q1=R23, cur_qsc=R24) from R10..R21!
-    S_ISETP_U32_I       CMP_EQ, P1, R50, 0, CTRL_ALU(1)
-    S_ISETP_U32_I       CMP_EQ, P2, R50, 1, CTRL_ALU(1)
-    S_ISETP_U32_I       CMP_EQ, P3, R50, 2, CTRL_ALU(1)
-    S_ISETP_U32_I       CMP_EQ, P4, R50, 3, CTRL_YLD(12)
-    S_MOV_R             R22, R10, CTRL_ALU(1), PRED_P1
-    S_MOV_R             R23, R11, CTRL_ALU(1), PRED_P1
-    S_MOV_R             R24, R18, CTRL_ALU(1), PRED_P1
-    S_MOV_R             R22, R12, CTRL_ALU(1), PRED_P2
-    S_MOV_R             R23, R13, CTRL_ALU(1), PRED_P2
-    S_MOV_R             R24, R19, CTRL_ALU(1), PRED_P2
-    S_MOV_R             R22, R14, CTRL_ALU(1), PRED_P3
-    S_MOV_R             R23, R15, CTRL_ALU(1), PRED_P3
-    S_MOV_R             R24, R20, CTRL_ALU(1), PRED_P3
-    S_MOV_R             R22, R16, CTRL_ALU(1), PRED_P4
-    S_MOV_R             R23, R17, CTRL_ALU(1), PRED_P4
-    S_MOV_R             R24, R21, CTRL_ALU(1), PRED_P4
-
-    ; If k_cnt > 1, load (O[0..7], m, l) from O_smem / ml_smem
-    S_ISETP_U32_I       CMP_GT, P5, R51, 1, CTRL_YLD(13)
-    S_BRA               .fd_pinit, PRED_NP5, CTRL_ALU(5)
-
-    S_IMAD_I            R53, R58, 4, R50, CTRL_ALU(6)
-    S_SHF_R_U32_2R      R54, RZ, 29, R53, CTRL_ALU(1)       ; ml_smem_off
-    S_SHF_R_U32_2R      R53, RZ, 22, R53, CTRL_ALU(1)       ; wk * 1024
-    S_SHF_R_U32_2R      R30, RZ, 28, R57, CTRL_ALU(4)       ; lane * 16 (0-way LDS.128!)
-    S_IADD3_R           R53, R53, R30, RZ, CTRL_ALU(6)      ; o_smem_off
-    S_LDS_128           R0, R53, 0x2200, CTRL_WR(0, 1)
-    S_LDS_128           R4, R53, 0x2400, CTRL_WR(0, 1)
-    S_LDS_64            R8, R54, 0xE200, CTRL_WR(0, 2)
-    S_NOP               CTRL_WAIT(1, 1)
-
-.fd_pinit:
-    ; Inner loop over p_loc = 0..p_cnt_tok-1:
-    ;   R46 = p_loc, R42 = lane*8 (KV SMEM col), R43 = (lane>>3)*4 (scale SMEM col)
-    S_MOV_I             R46, 0, CTRL_ALU(1)
-    S_SHF_R_U32_2R      R42, RZ, 29, R57, CTRL_ALU(1)       ; lane * 8
-    S_SHF_R_U32_I       R43, R57, 3,  CTRL_ALU(4)           ; grp = lane >> 3
-    S_SHF_R_U32_2R      R43, RZ, 30, R43, CTRL_ALU(6)       ; grp * 4
+    S_IADD3_R           R30, R23, R44, RZ, CTRL_ALU(6)      ; p_tile + tile_len
+    S_IMIN_U32_R        R45, R30, R24, CTRL_ALU(6)          ; p_end_tok
+    S_ISUB_R            R45, R45, R23, CTRL_ALU(6)          ; p_cnt_tok (1..tile_len)
+    S_MOV_I             R46, 0, CTRL_ALU(6)                 ; p_loc = 0
 
 .fd_plp:
-    S_ISETP_U32_R       CMP_GE, P0, R46, R52, CTRL_YLD(13)
-    S_BRA               .fd_pdone, PRED_P0, CTRL_ALU(5)
+    S_ISETP_U32_R       CMP_GE, P0, R46, R45, CTRL_YLD(13)
+    S_BRA               .fd_tilenxt, PRED_P0, CTRL_ALU(5)
 
     ; Dedicated SMEM address regs R34=kv_off, R35=sc_off (0 MIO-addr WAR: untouched until bar 0 & 1 waited!)
     S_SHF_R_U32_2R      R34, RZ, 24, R46, CTRL_ALU(1)       ; p_loc * 256
@@ -1007,9 +936,9 @@ k_flash_decode_q8_0_64_idp4a_sm70:
     S_LDS               R25, R35, 0x2100, CTRL_WR(1, 2)     ; v_sc=R25
 
     ; Native Volta IDP.4A.S8.S8 (0 bank conflicts; interleaved FMUL gives >=6c IDP->IADD3!)
-    S_IDP4A_S8          R32, R22, R26, RZ,  CTRL_WAIT(1, 4) ; dp0 = dot4(q0, k0)
-    S_IDP4A_S8          R32, R23, R27, R32, CTRL_ALU(1)     ; dp  = dp0 + dot4(q1, k1)
-    S_FMUL_R            R31, R24, R30, CTRL_ALU(5)          ; q_sc_eff[g] * k_sc[g] (IDP->IADD3 = 6c!)
+    S_IDP4A_S8          R32, R10, R26, RZ,  CTRL_WAIT(1, 4) ; dp0 = dot4(q0, k0)
+    S_IDP4A_S8          R32, R11, R27, R32, CTRL_ALU(1)     ; dp  = dp0 + dot4(q1, k1)
+    S_FMUL_R            R31, R12, R30, CTRL_ALU(5)          ; q_sc_eff[g] * k_sc[g] (IDP->IADD3 = 6c!)
 
     ; Exact 2-inst Magic-Float INT32 -> FP32 (bit-exact for |dp| <= 129,032 << 4,194,303, 0 XU!)
     S_IADD3_I           R32, R32, 0x4b400000, RZ, CTRL_ALU(6) ; INT->FP32 >= 6c!
@@ -1074,88 +1003,44 @@ k_flash_decode_q8_0_64_idp4a_sm70:
     S_IADD3_I           R46, R46, 1, RZ, CTRL_ALU(6)
     S_BRA               .fd_plp, PRED_PT, CTRL_ALU(5)
 
-.fd_pdone:
-    S_WARPSYNC_ALL      CTRL_ALU(6)
-    ; If k_cnt > 1, store (O[0..7], m, l) back to O_smem / ml_smem
-    S_ISETP_U32_I       CMP_GT, P5, R51, 1, CTRL_YLD(13)
-    S_BRA               .fd_knxt, PRED_NP5, CTRL_ALU(5)
-
-    S_ISETP_U32_I       CMP_EQ, P2, R57, 0, CTRL_YLD(13)
-    S_STS_128           R53, 0x2200, R0, CTRL_RD(5, 1)
-    S_STS_128           R53, 0x2400, R4, CTRL_RD(5, 1)
-    S_STS_64            R54, 0xE200, R8, CTRL_RD(5, 2), PRED_P2
-    S_NOP               CTRL_WAIT(32, 1)
-
-.fd_knxt:
-    S_WARPSYNC_ALL      CTRL_ALU(6)
-    S_IADD3_I           R50, R50, 1, RZ, CTRL_ALU(6)
-    S_BRA               .fd_klp, PRED_PT, CTRL_ALU(5)
-
 .fd_tilenxt:
+    S_WARPSYNC_ALL      CTRL_ALU(6)
     S_BAR_SYNC          CTRL_ALU(6)                         ; protect KV SMEM before next tile!
-    S_IADD3_I           R44, R44, 16, RZ, CTRL_ALU(6)       ; p_tile += TILE_P
+    S_IADD3_I           R23, R23, 16, RZ, CTRL_ALU(6)       ; p_tile += TILE_P
     S_BRA               .fd_tilelp, PRED_PT, CTRL_ALU(5)
 
     ; ========================================================================
-    ; Epilogue: Write Split-K partials (o_part, ml_part) to sk_buf_va
+    ; Epilogue: Write Split-K partials (o_part, ml_part) directly from R0..R9
     ;   slot = (t*12 + qh)*split_k + split_id; ml_base = split_k * 98304 (96*1024)
     ; ========================================================================
 .fd_ep:
+    S_ISETP_U32_R       CMP_GE, P0, R17, R20, CTRL_YLD(13)  ; t >= B?
+    S_BRA               .fd_exit, PRED_P0, CTRL_ALU(5)
+    S_ISETP_U32_R       CMP_GE, P0, R21, R24, CTRL_YLD(13)  ; empty split for this t?
+    S_BRA               .fd_exit, PRED_P0, CTRL_ALU(5)
+
     S_MOV_C0            R44, 0x198, CTRL_ALU(6)             ; split_k
     S_ISETP_U32_I       CMP_NE, P1, R44, 0, CTRL_YLD(13)
     S_SEL_I             R44, R44, 32, P1, CTRL_ALU(6)       ; split_k (default 32)
-    S_MOV_I             R50, 0, CTRL_ALU(6)                 ; k = 0
+    S_MOV_I             R47, 1, CTRL_ALU(1)                 ; const 1 (ODD!)
 
-.fd_eplp:
-    S_ISETP_U32_R       CMP_GE, P0, R50, R51, CTRL_YLD(13)
-    S_BRA               .fd_exit, PRED_P0, CTRL_ALU(5)
-
-    S_LOP3_I            R30, R58, 1, LOP3_AND, CTRL_ALU(1)  ; th
-    S_SHF_R_U32_I       R31, R58, 1, CTRL_ALU(6)            ; qh_loc
-    S_IMAD_I            R30, R50, 2, R30, CTRL_ALU(1)       ; t
-    S_IMAD_I            R31, R60, 6, R31, CTRL_ALU(6)       ; qh (0..11)
-    S_IADD3_R           R32, R48, R30, RZ, CTRL_ALU(6)
-    S_IADD3_I           R32, R32, 1,   RZ, CTRL_ALU(6)      ; end_pos = start_pos + t + 1
-    S_ISETP_U32_R       CMP_GE, P0, R59, R32, CTRL_YLD(13)  ; empty split for this t?
-    S_BRA               .fd_epnxt, PRED_P0, CTRL_ALU(5)
-
-    ; Load final (O, m, l) from SMEM if k_cnt > 1
-    S_ISETP_U32_I       CMP_GT, P5, R51, 1, CTRL_YLD(13)
-    S_BRA               .fd_epst, PRED_NP5, CTRL_ALU(5)
-
-    S_IMAD_I            R53, R58, 4, R50, CTRL_ALU(6)
-    S_SHF_R_U32_2R      R54, RZ, 29, R53, CTRL_ALU(1)
-    S_SHF_R_U32_2R      R53, RZ, 22, R53, CTRL_ALU(1)
-    S_SHF_R_U32_2R      R33, RZ, 28, R57, CTRL_ALU(4)       ; lane * 16 (0-way LDS.128!)
-    S_IADD3_R           R53, R53, R33, RZ, CTRL_ALU(6)
-    S_LDS_128           R0, R53, 0x2200, CTRL_WR(0, 1)
-    S_LDS_128           R4, R53, 0x2400, CTRL_WR(0, 1)
-    S_LDS_64            R8, R54, 0xE200, CTRL_WR(0, 2)
-    S_NOP               CTRL_WAIT(1, 1)
-
-.fd_epst:
     ; slot (R34) = (t*12 + qh)*split_k + split_id
-    S_IMAD_I            R34, R30, 12,  R31, CTRL_ALU(6)
-    S_IMAD_R            R34, R34, R44, R61, CTRL_ALU(1)     ; {R34(E),R44(E),R61(O)} -> 0 conflict!
-    S_MOV_C0            R42, 0x160, CTRL_ALU(1)             ; sk_buf_va -> o_ptr
-    S_MOV_C0            R43, 0x164, CTRL_ALU(1)
+    S_IMAD_I            R34, R17, 12,  R18, CTRL_ALU(6)
+    S_IMAD_R            R34, R34, R44, R15, CTRL_ALU(1)     ; {R34(E),R44(E),R15(O)} -> 0 conflict!
+    S_MOV_C0            R28, 0x160, CTRL_ALU(1)             ; sk_buf_va -> o_ptr
+    S_MOV_C0            R29, 0x164, CTRL_ALU(1)
     S_MOV_C0            R26, 0x160, CTRL_ALU(1)             ; sk_buf_va -> ml_ptr
     S_MOV_C0            R27, 0x164, CTRL_ALU(6)
-    S_IMAD_WIDE_U32_I   R42, R34, 1024, R42, CTRL_ALU(6)
-    S_IMAD_WIDE_U32_I   R42, R57, 32,   R42, CTRL_ALU(1)    ; &o_part[slot, lane*8]
+    S_IMAD_WIDE_U32_I   R28, R34, 1024, R28, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R28, R14, 32,   R28, CTRL_ALU(1)    ; &o_part[slot, lane*8]
     S_IMAD_I            R35, R44, 98304, RZ, CTRL_ALU(6)    ; ml_off = split_k * 96 * 1024
-    S_IMAD_WIDE_U32_R   R26, R55, R35, R26, CTRL_ALU(6)     ; {R55(O),R35(O),R26(E)} -> 0 conflict!
+    S_IMAD_WIDE_U32_R   R26, R47, R35, R26, CTRL_ALU(6)     ; {R47(O),R35(O),R26(E)} -> 0 conflict!
     S_IMAD_WIDE_U32_I   R26, R34, 8,   R26, CTRL_ALU(1)     ; &ml_part[slot]
-    S_ISETP_U32_I       CMP_EQ, P2, R57, 0, CTRL_YLD(12)
-    S_STG_E_128         R42, 0,  R0, CTRL_RD(5, 1)
-    S_STG_E_128         R42, 16, R4, CTRL_RD(5, 1)
+    S_ISETP_U32_I       CMP_EQ, P2, R14, 0, CTRL_YLD(12)
+    S_STG_E_128         R28, 0,  R0, CTRL_RD(5, 1)
+    S_STG_E_128         R28, 16, R4, CTRL_RD(5, 1)
     S_STG_E_64          R26, 0,  R8, CTRL_RD(5, 2), PRED_P2
     S_NOP               CTRL_WAIT(32, 1)
-
-.fd_epnxt:
-    S_WARPSYNC_ALL      CTRL_ALU(6)
-    S_IADD3_I           R50, R50, 1, RZ, CTRL_ALU(6)
-    S_BRA               .fd_eplp, PRED_PT, CTRL_ALU(5)
 
 .fd_exit:
     S_EXIT              PRED_PT, CTRL_ALU(5)
