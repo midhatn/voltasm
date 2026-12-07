@@ -56,6 +56,11 @@
 %define PBT_GDN_DESC_STRIDE     64          ; sizeof(GdnSlotDesc), 64 B aligned
 %define PBT_GDN_DESC_OFF        0x3D0000    ; Top 192 KiB of 4 MiB BAR1 WC arena (48L x 4 waves x 16 slots x 64 B; +0 B VRAM, leaves 3,904 QMDs!)
 %define PBT_GDN_SPEC_MAX_WAVE   6           ; Law 7 co-residency cap for spec_mode=1 (24*6=144 <= 160 resident CTAs @ blk=512, regs=64)
+%define PBT_ATTN_DESC_STRIDE    64          ; sizeof(AttnSlotDesc), 64 B aligned
+%define PBT_ATTN_DESC_OFF       0x3A0000    ; 64 KiB inside 4 MiB BAR1 WC arena (16L x 4 waves x 16 slots x 64 B; disjoint from 0x3D0000 GDN desc!)
+%define PBT_ATTN_SPLIT_K        40          ; static T14-Bc32 split_k (exact 0-ULP match vs single-slot B=1..8)
+%define PBT_ATTN_SK_ACT_MAX_B   20          ; 20 * 12 * 40 * 1032 = 9.45 MiB <= 10.0 MiB ACT_SK_OFF
+%define PBT_ATTN_SK_OVF_OFF     (ACT_BUFB_OFF + 0x100000) ; 16.0 MiB free tail for 21 <= B_wave <= 32 (15.12 MiB)
 %define CTRL_PB_PBT_OFF         0x0580      ; 32 B static compute PB for batched graph
 %define CTRL_PB_ONE_OFF         0x0500      ; 32 B scratch single-QMD PB (HGCA live check)
 %define CTRL_PBT_STATES_OFF     0x7400      ; 16 * 64 B = 1024 B host mirror of slot states
@@ -227,6 +232,12 @@ g_pbt_cache_ks:         resd 16
 g_pbt_slot_pos:         resd 16
 g_pbt_slot_cseq:        resd 16
 g_pbt_slot_cpar:        resd 16
+%ifndef ATTN_MULTISLOT_LEGACY
+alignb 8
+g_pbt_fa_qmd_ptrs:      resq (2 * 4 * 16)   ; [rank][wave][fa_idx] Stage-1 FA QMD VA for dynamic grid_y trim
+g_pbt_fa_qmd_cnt:       resd (2 * 4)        ; [rank][wave] recorded Stage-1 FA QMD count (0..16)
+g_pbt_fa_last_gy:       resd (2 * 4)        ; [rank][wave] last written grid_y (init PBT_ATTN_SPLIT_K)
+%endif
 alignb 64
 g_par_ctx:              resb PCTX_SIZE
 alignb 64
@@ -3403,6 +3414,20 @@ pbt_build_graph:
 
     lea     rcx, [rel g_pbt_nqmd]
     mov     dword [rcx + r13*4], 0
+%ifndef ATTN_MULTISLOT_LEGACY
+    mov     rax, r13
+    shl     rax, 2
+    lea     rcx, [rel g_pbt_fa_qmd_cnt]
+    lea     r8,  [rel g_pbt_fa_last_gy]
+    xor     edx, edx
+.pbg_fa_rst:
+    mov     dword [rcx + rax*4], 0
+    mov     dword [r8  + rax*4], PBT_ATTN_SPLIT_K
+    inc     rax
+    inc     edx
+    cmp     edx, 4
+    jb      .pbg_fa_rst
+%endif
 
     ; --- QMD 0: k_embed_*_batch_q38 (exact emit_embed_q38 ABI: grid=(5, B_tot, 1), blk=128, regs=48, smem=0x400!) ---
     mov     eax, [rel q38_gpu_embd + GSLOT_QTYPE]
@@ -3979,7 +4004,10 @@ pbt_build_graph:
     call    pbt_emit_bn_gemm
     add     rsp, 8
 
-    ; 4. Per-slot Q-RoPE + Q8_0_64 KV write + IDP4A Split-K=40 FlashDecode + Reduce!
+    ; 4. Full-Attention Q/K norm+RoPE + Q8_0_64 KV write + HMMA.884 Split-K FlashDecode + Reduce!
+    ;    Default: batched multi-slot waves (16L x 3 = 48 QMDs at B=16, -976 QMDs, 0-ULP bit-exact).
+    ;    Opt-out via -DATTN_MULTISLOT_LEGACY restores 16L * n_slots * 4 serial QMDs for ABBA.
+%ifdef ATTN_MULTISLOT_LEGACY
     mov     dword [rsp + 48], 0             ; row_off = 0
     mov     dword [rsp + 52], 0             ; s_idx = 0
 .pbg_fa_sl_lp:
@@ -4133,6 +4161,307 @@ pbt_build_graph:
 .pbg_fa_sl_nx:
     inc     dword [rsp + 52]
     jmp     .pbg_fa_sl_lp
+%else
+    ; Group active slots by sub-chunk wave (0..3, <=8 tokens/slot/wave) so Sarathi K_s > 8
+    ; stays strictly ordered per slot via hardware DEP_TYPE_GRID between waves, while all
+    ; active slots in a wave execute in 3 batched multi-slot QMDs (+0 B VRAM, 0 spinlocks!).
+    ; Single-slot waves (n_wave == 1) emit fused k_qk_norm_rope_kv_write_q8_0_64_sm70 +
+    ; single-slot HMMA FlashDecode + red (3 QMDs/layer instead of 4, zero WC readback).
+    ; Stack scratch inside existing 88 B frame:
+    ;   [48]=row_base, [52]=s_idx, [56]=wave_off, [60]=wave, [64]=n_wave,
+    ;   [68]=last_slot_id, [72]=w_desc_va (or slot_state_va in n_wave==1),
+    ;   [80]=last_tok_off, [84]=max_sub_k (u16), [86]=b_wave (u16)
+    mov     dword [rsp + 60], 0             ; wave = 0..3 (sub_idx)
+.pbg_fa_wv_lp:
+    mov     eax, [rsp + 60]
+    cmp     eax, 4
+    jae     .pbg_fa_sl_dn
+    shl     eax, 3                          ; wave_off = wave * 8 (0, 8, 16, 24)
+    mov     [rsp + 56], eax
+
+    ; w_desc_va = g_pbt_qmd_va[rank] + PBT_ATTN_DESC_OFF + ((fa_idx*4 + wave) << 10)
+    mov     eax, [rsp + 44]                 ; fa_idx (0..15)
+    shl     eax, 2
+    add     eax, [rsp + 60]                 ; 0..63
+    shl     rax, 10                         ; * 1024 B (16 x 64 B AttnSlotDesc)
+    add     rax, PBT_ATTN_DESC_OFF
+    lea     rcx, [rel g_pbt_qmd_va]
+    add     rax, [rcx + r13*8]
+    mov     [rsp + 72], rax
+
+    mov     dword [rsp + 48], 0             ; row_base = 0
+    mov     dword [rsp + 52], 0             ; s_idx = 0
+    mov     dword [rsp + 64], 0             ; n_wave = 0
+    mov     dword [rsp + 84], 0             ; max_sub_k = 0 (lo16), b_wave = 0 (hi16)
+.pbg_fa_sc_lp:
+    mov     ebx, [rsp + 52]
+    cmp     ebx, [rsp + 16]
+    jae     .pbg_fa_sc_dn
+    mov     rax, [rsp + 8]                  ; k_per_slot
+    mov     ecx, [rax + rbx*4]              ; K_s
+    test    ecx, ecx
+    jle     .pbg_fa_sc_nx                   ; skip zero-length slot cleanly
+    mov     edx, [rsp + 48]                 ; row_base_s
+    add     [rsp + 48], ecx                 ; advance row_base for subsequent slots
+    sub     ecx, [rsp + 56]                 ; rem = K_s - wave*8
+    jle     .pbg_fa_sc_nx                   ; slot finished in an earlier wave
+    cmp     ecx, 8
+    jbe     .pbg_fa_bsub_ok
+    mov     ecx, 8
+.pbg_fa_bsub_ok:
+    add     edx, [rsp + 56]                 ; tok_off = row_base_s + wave*8
+    mov     rax, [rsp + 0]                  ; slot_ids
+    mov     ebp, [rax + rbx*4]              ; slot_id
+
+    mov     r15d, [rsp + 64]
+    cmp     r15d, PAR_MAX_BATCH
+    jae     .pbg_fa_sc_nx
+    inc     dword [rsp + 64]
+    mov     [rsp + 68], ebp                 ; last_slot_id (for n_wave == 1)
+    mov     [rsp + 80], edx                 ; last_tok_off (for n_wave == 1)
+    cmp     cx, [rsp + 84]
+    jbe     .pbg_fa_msk_ok
+    mov     [rsp + 84], cx                  ; max_sub_k
+.pbg_fa_msk_ok:
+    movzx   eax, word [rsp + 86]            ; sk_tok_off for this slot
+    add     word [rsp + 86], cx             ; b_wave += sub_k
+
+    shl     r15, 6                          ; * PBT_ATTN_DESC_STRIDE (64 B)
+    add     r15, [rsp + 72]                 ; &desc[wave_slot_idx] (BAR1 WC write-only!)
+
+    ; Write kv_k_q8_va, kv_k_sc_va, kv_v_q8_va, kv_v_sc_va at [r15 + 0x00..0x18]
+    push    rax                             ; sk_tok_off
+    push    rdx                             ; tok_off
+    push    rcx                             ; sub_k
+    push    rbp                             ; slot_id
+    mov     edi, ebp                        ; slot_id
+    mov     ebp, [rsp + 32 + 44]            ; fa_idx
+    mov     rdx, r15                        ; desc entry ptr
+    xor     esi, esi                        ; base_off = 0
+    call    pbt_fill_slot_kv_q8
+    pop     rbp                             ; slot_id
+    mov     edi, r13d                       ; rank
+    mov     esi, ebp                        ; slot_id
+    call    pbt_slot_st_va                  ; rax = slot ST slab base
+    mov     r10d, [rsp + 24 + 60]           ; wave (= sub_idx)
+    shl     r10, 6
+    lea     r8, [rax + ST_SLOT_STATE_OFF]
+    add     r8, r10
+    mov     [r15 + 0x20], r8                ; state_va (+ wave*64)
+    pop     rcx                             ; sub_k
+    pop     rdx                             ; tok_off
+    pop     rax                             ; sk_tok_off
+    mov     [r15 + 0x28], edx               ; tok_off
+    mov     [r15 + 0x2c], eax               ; sk_tok_off
+    mov     dword [r15 + 0x30], 0           ; start_pos_imm (unused when state_va != 0)
+    mov     [r15 + 0x34], ecx               ; b_slot_imm (hint 1..8)
+    mov     qword [r15 + 0x38], 0           ; _reserved
+.pbg_fa_sc_nx:
+    inc     dword [rsp + 52]
+    jmp     .pbg_fa_sc_lp
+
+.pbg_fa_sc_dn:
+    mov     ebx, [rsp + 64]                 ; n_wave
+    test    ebx, ebx
+    jz      .pbg_fa_sl_dn                   ; all slots finished in earlier waves
+    cmp     ebx, 1
+    je      .pbg_fa_emit_1
+
+    ; --- Multi-slot batched wave (n_wave >= 2): 3 QMDs total (0 spinlocks, 0-ULP exact!) ---
+    ; (a)+(b) Fused multi-slot Q-RMSNorm+RoPE64 + K-RMSNorm+RoPE64 + Q8_0_64 KV Write
+    movzx   ecx, word [rsp + 84]            ; max_sub_k (1..8)
+    PBT_Q   k_qk_norm_rope_kv_write_q8_0_64_ms_sm70, 14, ecx, 128, 48, 0x400
+    mov     [rax + 14*4], ebx               ; grid_z = n_wave
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_BUFC_OFF]
+    mov     [rdx + 0x160], r8               ; k_in_base_va
+    lea     r8, [rcx + ACT_BUFY_OFF]
+    mov     [rdx + 0x168], r8               ; v_in_base_va
+    lea     r8, [rcx + ACT_BUFA_OFF]
+    mov     [rdx + 0x170], r8               ; qg_base_va
+    lea     r8, [rcx + ACT_BUFB_OFF]
+    mov     [rdx + 0x178], r8               ; q_out_base_va
+    mov     r9, [rsp + 32]
+    mov     r8, [r9 + SL_ATT_QNORM*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x180], r8               ; q_norm_va
+    mov     r8, [r9 + SL_ATT_KNORM*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x188], r8               ; k_norm_va
+    mov     r8, [r12 + G_ROPE_VA]
+    mov     [rdx + 0x190], r8               ; rope_cos_va
+    add     r8, [rel g_rope_sin_off]
+    mov     [rdx + 0x198], r8               ; rope_sin_va
+    mov     r8, [rsp + 72]
+    mov     [rdx + 0x1a0], r8               ; desc_va
+    mov     [rdx + 0x1a8], ebx              ; n_slots = n_wave
+    mov     dword [rdx + 0x1ac], 0
+
+    ; Select tight sk_buf_va: ACT_SK_OFF (10 MiB) for b_wave <= 20, else ACT_BUFB_OFF+1 MiB (16 MiB free tail)
+    movzx   r15d, word [rsp + 86]           ; b_wave (2..32)
+    mov     rbp, ACT_SK_OFF
+    cmp     r15d, PBT_ATTN_SK_ACT_MAX_B
+    jbe     .pbg_fa_sk_ok
+    mov     rbp, PBT_ATTN_SK_OVF_OFF
+.pbg_fa_sk_ok:
+    add     rbp, [r12 + G_ACT_VA]           ; sk_base_va
+
+    ; (c) Multi-slot Single-Pass T14-Bc32 HMMA.884 FlashDecoding (grid=(2, active_sk, n_wave))
+    PBT_Q   k_fa_verify_hmma_q8_0_64_ms_sm70, 2, PBT_ATTN_SPLIT_K, 384, 96, 0xFB00
+    mov     [rax + 14*4], ebx               ; grid_z = n_wave
+    mov     r8d, r13d
+    shl     r8d, 2
+    add     r8d, [rsp + 60]                 ; rw = rank*4 + wave
+    lea     r9,  [rel g_pbt_fa_qmd_cnt]
+    mov     r10d, [r9 + r8*4]
+    cmp     r10d, 16
+    jae     .pbg_fa_rec_ms_sk
+    inc     dword [r9 + r8*4]
+    shl     r8, 4
+    add     r8, r10
+    lea     r9,  [rel g_pbt_fa_qmd_ptrs]
+    mov     [r9 + r8*8], rax
+.pbg_fa_rec_ms_sk:
+    mov     [rdx + 0x160], rbp              ; sk_buf_va
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_BUFB_OFF]
+    mov     [rdx + 0x168], r8               ; q_base_f32_va
+    mov     r8, [rsp + 72]
+    mov     [rdx + 0x170], r8               ; desc_va
+    mov     [rdx + 0x178], ebx              ; n_slots = n_wave
+    mov     dword [rdx + 0x17c], PBT_ATTN_SPLIT_K
+    mov     [rdx + 0x180], r15d             ; b_wave_stride
+    mov     dword [rdx + 0x184], 0
+
+    ; (d) Multi-slot Split-K LSE Reduce + Attention Gate -> ACT_XF16_OFF
+    movzx   ecx, word [rsp + 84]            ; max_sub_k (1..8)
+    PBT_Q   k_flash_decode_q8_0_64_red_ms_sm70, 12, ecx, 32, 48, 0
+    mov     [rax + 14*4], ebx               ; grid_z = n_wave
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_XF16_OFF]
+    mov     [rdx + 0x160], r8               ; out_f16_base_va
+    mov     [rdx + 0x168], rbp              ; sk_buf_va
+    lea     r8, [rcx + ACT_BUFA_OFF]
+    mov     [rdx + 0x170], r8               ; qg_base_f32_va
+    mov     r8, [rsp + 72]
+    mov     [rdx + 0x178], r8               ; desc_va
+    mov     [rdx + 0x180], ebx              ; n_slots = n_wave
+    mov     dword [rdx + 0x184], PBT_ATTN_SPLIT_K
+    mov     [rdx + 0x188], r15d             ; b_wave_stride
+    mov     dword [rdx + 0x18c], 0
+    mov     qword [rdx + 0x190], 0          ; v_center_va
+    jmp     .pbg_fa_wv_nx
+
+.pbg_fa_emit_1:
+    ; --- Single-slot wave fast path (n_wave == 1): 3 fused QMDs, zero descriptor indirection ---
+    mov     ebp, [rsp + 68]                 ; slot_id
+    mov     r15d, [rsp + 80]                ; tok_off
+    mov     edi, r13d
+    mov     esi, ebp
+    call    pbt_slot_st_va
+    mov     r10d, [rsp + 60]                ; wave
+    shl     r10, 6
+    lea     r8, [rax + ST_SLOT_STATE_OFF]
+    add     r8, r10
+    mov     [rsp + 72], r8                  ; slot_state_va (w_desc_va no longer needed)
+
+    movzx   ecx, word [rsp + 84]            ; sub_k (1..8)
+    PBT_Q   k_qk_norm_rope_kv_write_q8_0_64_sm70, 14, ecx, 128, 48, 0x400
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     r8, r15
+    shl     r8, 11                          ; tok_off * 512 * 4
+    add     r8, ACT_BUFC_OFF
+    add     r8, rcx
+    mov     [rdx + 0x160], r8               ; k_in_f32_va
+    mov     r8, r15
+    shl     r8, 11
+    add     r8, ACT_BUFY_OFF
+    add     r8, rcx
+    mov     [rdx + 0x168], r8               ; v_in_f32_va
+    push    rbp
+    mov     edi, ebp
+    mov     ebp, [rsp + 8 + 44]             ; fa_idx
+    mov     esi, 0x170
+    call    pbt_fill_slot_kv_q8
+    pop     rbp
+    mov     r9, [rsp + 32]
+    mov     r8, [r9 + SL_ATT_KNORM*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x190], r8               ; k_norm_va
+    mov     r8, [r12 + G_ROPE_VA]
+    mov     [rdx + 0x198], r8               ; rope_cos_va
+    add     r8, [rel g_rope_sin_off]
+    mov     [rdx + 0x1a0], r8               ; rope_sin_va
+    mov     r8, [rsp + 72]
+    mov     [rdx + 0x1a8], r8               ; state_va
+    mov     dword [rdx + 0x1b0], 0
+    mov     dword [rdx + 0x1b4], 0
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     r8, r15
+    imul    r8, 24576                       ; tok_off * 6144 * 4
+    add     r8, ACT_BUFA_OFF
+    add     r8, rcx
+    mov     [rdx + 0x1b8], r8               ; qg_f32_va
+    lea     r8, [rcx + ACT_BUFB_OFF]
+    mov     [rdx + 0x1c0], r8               ; q_out_f32_va
+    mov     r8, [r9 + SL_ATT_QNORM*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1c8], r8               ; q_norm_va
+
+    PBT_Q   k_fa_verify_hmma_q8_0_64_sm70, 2, PBT_ATTN_SPLIT_K, 384, 96, 0xFB00
+    mov     r8d, r13d
+    shl     r8d, 2
+    add     r8d, [rsp + 60]
+    lea     r9,  [rel g_pbt_fa_qmd_cnt]
+    mov     r10d, [r9 + r8*4]
+    cmp     r10d, 16
+    jae     .pbg_fa_rec_1_sk
+    inc     dword [r9 + r8*4]
+    shl     r8, 4
+    add     r8, r10
+    lea     r9,  [rel g_pbt_fa_qmd_ptrs]
+    mov     [r9 + r8*8], rax
+.pbg_fa_rec_1_sk:
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_SK_OFF]
+    mov     [rdx + 0x160], r8
+    lea     r8, [rcx + ACT_BUFB_OFF]
+    mov     [rdx + 0x168], r8
+    push    rbp
+    mov     edi, ebp
+    mov     ebp, [rsp + 8 + 44]
+    mov     esi, 0x170
+    call    pbt_fill_slot_kv_q8
+    pop     rbp
+    mov     r8, [rsp + 72]
+    mov     [rdx + 0x190], r8
+    mov     dword [rdx + 0x198], PBT_ATTN_SPLIT_K
+    mov     dword [rdx + 0x19c], 0
+    mov     dword [rdx + 0x1a0], 0
+
+    movzx   ecx, word [rsp + 84]
+    PBT_Q   k_flash_decode_q8_0_64_red_sm70, 12, ecx, 32, 48, 0
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     r8, r15
+    imul    r8, 6144
+    add     r8, ACT_XF16_OFF
+    add     r8, rcx
+    mov     [rdx + 0x160], r8
+    lea     r8, [rcx + ACT_SK_OFF]
+    mov     [rdx + 0x168], r8
+    mov     r8, r15
+    imul    r8, 24576
+    add     r8, ACT_BUFA_OFF
+    add     r8, rcx
+    mov     [rdx + 0x170], r8
+    mov     r8, [rsp + 72]
+    mov     [rdx + 0x178], r8
+    mov     dword [rdx + 0x180], PBT_ATTN_SPLIT_K
+    mov     dword [rdx + 0x184], 0
+    mov     dword [rdx + 0x188], 0
+    mov     dword [rdx + 0x18c], 0
+    mov     qword [rdx + 0x190], 0
+
+.pbg_fa_wv_nx:
+    inc     dword [rsp + 60]
+    jmp     .pbg_fa_wv_lp
+%endif
 .pbg_fa_sl_dn:
 
     ; 5. att_o (M=5120, K=3072, out_flag=2 FP16 -> PEER_PART0_OFF)
@@ -4519,8 +4848,9 @@ q38_batch_forward_ragged:
     push    r13
     push    r14
     push    r15
-    ; Stack (48 B): [0]=slot_ids, [8]=tok_ids, [16]=k_per_slot, [24]=n_active, [28]=B_tot, [32]=out_toks
-    sub     rsp, 48
+    ; Stack (56 B, 16B aligned): [0]=slot_ids, [8]=tok_ids, [16]=k_per_slot,
+    ;   [24]=n_active, [28]=B_tot, [32]=out_toks, [40..55]=max_end_wave[0..3]
+    sub     rsp, 56
 
     mov     [rsp + 0], rdi
     mov     [rsp + 8], rsi
@@ -4617,6 +4947,10 @@ q38_batch_forward_ragged:
     ; Also copy B_tot tok_ids into CTRL_TOKS_OFF and patch QMD 0 call_seq + last QMD sem!
     xor     r13d, r13d
 .bfr_rk_prep:
+%ifndef ATTN_MULTISLOT_LEGACY
+    mov     qword [rsp + 40], 0             ; max_end_wave[0..1]
+    mov     qword [rsp + 48], 0             ; max_end_wave[2..3]
+%endif
     mov     rax, r13
     imul    rax, G_STRIDE
     lea     r12, [rel g_dev]
@@ -4687,6 +5021,14 @@ q38_batch_forward_ragged:
     pop     rax
 .bfr_sub_md_ok:
     add     r10d, eax
+%ifndef ATTN_MULTISLOT_LEGACY
+    cmp     ecx, 4
+    jae     .bfr_me_skip
+    cmp     r10d, [rsp + 8 + 40 + rcx*4]
+    jbe     .bfr_me_skip
+    mov     [rsp + 8 + 40 + rcx*4], r10d    ; max_end_wave[sub_idx] = max(start_pos + B_sub)
+.bfr_me_skip:
+%endif
     xor     edx, 1
     sub     r9d, eax
     add     r15, 64
@@ -4751,6 +5093,48 @@ q38_batch_forward_ragged:
     lea     rcx, [rel g_pbt_last_qmd]
     mov     rbx, [rcx + r13*8]
     mov     [rbx + QMD_REL0_PAYLOAD_OFF], eax
+%ifndef ATTN_MULTISLOT_LEGACY
+    ; Dynamic 0-ULP Stage-1 FA grid_y trim: split_k=40 unchanged in cbuf0,
+    ; grid_y = (max_end < 640) ? max(1, (max_end + 15) >> 4) : 40.
+    ; Only writes BAR1 WC when active_sk[w] changes (0 writes on 15/16 decode steps).
+    xor     ecx, ecx
+.bfr_fagy_lp:
+    mov     r8d, r13d
+    shl     r8d, 2
+    add     r8d, ecx                        ; rw = rank*4 + wave
+    lea     r9,  [rel g_pbt_fa_qmd_cnt]
+    mov     r10d, [r9 + r8*4]
+    test    r10d, r10d
+    jz      .bfr_fagy_nx
+    mov     eax, [rsp + 40 + rcx*4]         ; max_end_wave[wave]
+    mov     edx, 1
+    test    eax, eax
+    jz      .bfr_fagy_got
+    mov     edx, PBT_ATTN_SPLIT_K
+    cmp     eax, (PBT_ATTN_SPLIT_K * 16)
+    jae     .bfr_fagy_got
+    lea     edx, [rax + 15]
+    shr     edx, 4
+.bfr_fagy_got:
+    lea     r9,  [rel g_pbt_fa_last_gy]
+    cmp     edx, [r9 + r8*4]
+    je      .bfr_fagy_nx
+    mov     [r9 + r8*4], edx
+    shl     r8, 4                           ; rw * 16
+    lea     r9,  [rel g_pbt_fa_qmd_ptrs]
+    xor     r11d, r11d
+.bfr_fagy_wr:
+    mov     rsi, [r9 + r8*8]
+    mov     [rsi + 13*4], edx               ; QMD grid_y = active_sk
+    inc     r8
+    inc     r11d
+    cmp     r11d, r10d
+    jb      .bfr_fagy_wr
+.bfr_fagy_nx:
+    inc     ecx
+    cmp     ecx, 4
+    jb      .bfr_fagy_lp
+%endif
     mfence
     mov     eax, [rbx + QMD_REL0_PAYLOAD_OFF]
     lfence
@@ -4849,7 +5233,7 @@ q38_batch_forward_ragged:
 .bfr_err:
     mov     eax, -1
 .bfr_ret:
-    add     rsp, 48
+    add     rsp, 56
     pop     r15
     pop     r14
     pop     r13
