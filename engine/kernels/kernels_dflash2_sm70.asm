@@ -758,25 +758,20 @@ k_nvlink_ar_f16_res_rmsnorm_b8_sm70:
     S_LDG_E_64          R16, R34, 8192,  CTRL_WR(3, 2), PRED_P2 ; self c2 (bar 3)
 
     ; 2. Fused Barrier Spin (tid==0 polls LOCAL my_flag_va if P4!)
-    S_BRA               .ar512_bar, PRED_NP4, CTRL_ALU(5)
+    S_BRA               .ar512_after_bar, PRED_NP4, CTRL_ALU(5)
     S_ISETP_U32_I       CMP_NE, P0, R38, 0, CTRL_YLD(13)
     S_BRA               .ar512_bar, PRED_P0, CTRL_ALU(5)
     S_MOV_C0            R20, 0x1a8, CTRL_ALU(6)
     S_IMAD_I            R21, R19, 128, R20, CTRL_ALU(6)
 
-.ar512_spin:
-    S_LDG_E_STRONG_SYS  R26, R22, CTRL_WR(0, 4)
-    S_ISETP_U32_R       CMP_LT, P1, R26, R21, CTRL_WAIT_YLD(1, 13)
-    S_BRA               .ar512_bar, PRED_NP1, CTRL_ALU(5)
-    S_NOP               CTRL_YLD(15)
-    S_NOP               CTRL_YLD(15)
-    S_NOP               CTRL_YLD(15)
-    S_NOP               CTRL_YLD(15)
-    S_BRA               .ar512_spin, PRED_PT, CTRL_ALU(5)
+    S_NVL_SPIN_WATCHDOG ar512, .ar512_bar, R22, R21, R26, R24, R27, R28, 4, 1
 
 .ar512_bar:
     S_WARPSYNC_ALL      CTRL_ALU(6)
     S_BAR_SYNC          CTRL_ALU(6)
+    S_NVL_BAR_CHECK_ABORT ar512, R26, 12
+
+.ar512_after_bar:
 
     ; 3. Load peer_part FP16 (bar 0) -> R18:19 (c0), R20:21 (c1), R22:23 (c2)
     TD_PEER_LDG64       R18, R36, 0,    CTRL_WR(0, 1)
@@ -1898,24 +1893,20 @@ k_df2_ar_conv_res_norm_f32_sm70:
     S_LDG_E_128         R20, R48, 16, CTRL_WR(4, 2), PRED_P3
 
     ; 2. Fused Barrier Spin (tid==0 polls LOCAL my_flag_va if P5)
-    S_BRA               .dfar_bar, PRED_NP5, CTRL_ALU(5)
+    S_BRA               .dfar_after_bar, PRED_NP5, CTRL_ALU(5)
     S_ISETP_U32_I       CMP_NE, P0, R56, 0, CTRL_YLD(13)
     S_BRA               .dfar_bar, PRED_P0, CTRL_ALU(5)
     S_MOV_C0            R42, 0x1c0, CTRL_ALU(6)
     S_IMAD_I            R43, R60, 16, R42, CTRL_ALU(6)
-.dfar_spin:
-    S_LDG_E_STRONG_SYS  R45, R46, CTRL_WR(0, 4)
-    S_ISETP_U32_R       CMP_LT, P1, R45, R43, CTRL_WAIT_YLD(1, 13)
-    S_BRA               .dfar_bar, PRED_NP1, CTRL_ALU(5)
-    S_NOP               CTRL_YLD(15)
-    S_NOP               CTRL_YLD(15)
-    S_NOP               CTRL_YLD(15)
-    S_NOP               CTRL_YLD(15)
-    S_BRA               .dfar_spin, PRED_PT, CTRL_ALU(5)
+    S_NVL_SPIN_WATCHDOG dfar, .dfar_bar, R46, R43, R45, R24, R26, R27, 4, 1
 
 .dfar_bar:
-    S_WARPSYNC_ALL      CTRL_WAIT(28, 6)                    ; wait self(2), res(3), self_prev(4) before reusing R52:53!
+    S_WARPSYNC_ALL      CTRL_ALU(6)
     S_BAR_SYNC          CTRL_ALU(6)
+    S_NVL_BAR_CHECK_ABORT dfar, R45, 28
+
+.dfar_after_bar:
+    S_WARPSYNC_ALL      CTRL_WAIT(28, 6)                    ; wait self(2), res(3), self_prev(4) before reusing R52:53!
 
     ; 3. FP32 AllReduce: load peer_part_f32[t] (and [t-1] if P3) if peer_part_va != 0!
     S_MOV_C0            R52, 0x188, CTRL_ALU(1)             ; peer_part_va

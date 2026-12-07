@@ -3238,6 +3238,25 @@ pbt_emit_qmd:
 
     mov     rax, rbx
     lea     rdx, [rbx + QSLOT_CBUF_OFF]
+%ifndef CTRL_NVL_ABORT_OFF
+%define CTRL_NVL_ABORT_OFF      0xA400
+%endif
+%ifndef NVL_WD_ABORT_C0
+%define NVL_WD_ABORT_C0         0x2f0
+%endif
+%ifndef NVL_WD_TIMEOUT_C0
+%define NVL_WD_TIMEOUT_C0       0x2f8
+%endif
+    mov     rcx, r13
+    imul    rcx, G_STRIDE
+    lea     rsi, [rel g_dev]
+    mov     rcx, [rsi + rcx + G_CTRL_VA]
+    test    rcx, rcx
+    jz      .peq_no_nvl_ab
+    add     rcx, CTRL_NVL_ABORT_OFF
+.peq_no_nvl_ab:
+    mov     [rdx + NVL_WD_ABORT_C0], rcx
+    mov     qword [rdx + NVL_WD_TIMEOUT_C0], 0
     pop     r15
     pop     r14
     pop     r12

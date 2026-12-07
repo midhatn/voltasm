@@ -96,12 +96,15 @@ global g_gpu
 global g_gpu1
 global g_peer_enabled
 global g_gpu_poisoned
+global g_nvl_abort_ptrs
 g_gpu:          resb GPU_CTX_SIZE
 alignb 64
 g_gpu1:         resb GPU_CTX_SIZE
 g_active_gpu:   resq 1
 g_peer_enabled: resd 1
 g_gpu_poisoned: resd 1              ; sticky 1 once any rank hits gpu_wait_u64 timeout
+alignb 8
+g_nvl_abort_ptrs: resq 2            ; per-rank host-mapped sysmem u32 NVLink watchdog abort word VAs
 
 ; Static ioctl scratch buffers (zero stack bloat!)
 alignb 64
@@ -844,8 +847,19 @@ gpu_wait_u64:
     syscall
     cmp     [rsp + 16], rbx
     jb      .spin
-    ; Timeout! Set sticky poison flag atomically, warn on stderr, and return -1
+    ; Timeout! Set sticky poison flag atomically, signal NVLink abort words, warn on stderr, and return -1
     lock or dword [rel g_gpu_poisoned], 1
+    mov     rax, [rel g_nvl_abort_ptrs]
+    test    rax, rax
+    jz      .to_ab1
+    mov     dword [rax], 1
+.to_ab1:
+    mov     rax, [rel g_nvl_abort_ptrs + 8]
+    test    rax, rax
+    jz      .to_ab_dn
+    mov     dword [rax], 1
+.to_ab_dn:
+    sfence
     mov     edi, 2
     lea     rsi, [rel str_gpu_timeout]
     mov     edx, str_gpu_timeout_len
@@ -862,7 +876,48 @@ gpu_wait_u64:
     ret
 .done:
     lfence
+    ; Detect GPU-side NVLink spin-wait watchdog timeout (2) or host abort (1)
+    mov     rax, [rel g_nvl_abort_ptrs]
+    test    rax, rax
+    jz      .done_chk1
+    cmp     dword [rax], 0
+    jne     .done_nvl_aborted
+.done_chk1:
+    mov     rax, [rel g_nvl_abort_ptrs + 8]
+    test    rax, rax
+    jz      .done_ok
+    cmp     dword [rax], 0
+    jne     .done_nvl_aborted
+.done_ok:
     xor     eax, eax
+    add     rsp, 32
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.done_nvl_aborted:
+    lock or dword [rel g_gpu_poisoned], 1
+    mov     rax, [rel g_nvl_abort_ptrs]
+    test    rax, rax
+    jz      .dna_1
+    cmp     dword [rax], 0
+    jne     .dna_1
+    mov     dword [rax], 1
+.dna_1:
+    mov     rax, [rel g_nvl_abort_ptrs + 8]
+    test    rax, rax
+    jz      .dna_msg
+    cmp     dword [rax], 0
+    jne     .dna_msg
+    mov     dword [rax], 1
+.dna_msg:
+    sfence
+    mov     edi, 2
+    lea     rsi, [rel str_nvl_wd_abort]
+    mov     edx, str_nvl_wd_abort_len
+    mov     eax, SYS_write
+    syscall
+    mov     rax, -1
     add     rsp, 32
     pop     r13
     pop     r12
@@ -2313,4 +2368,6 @@ g_gpu_wait_poll_fn: resq 1
 section .rodata
 str_gpu_timeout: db "[ERR] GPU wait timeout (3s)!", 10
 str_gpu_timeout_len equ $ - str_gpu_timeout
+str_nvl_wd_abort: db "[ERR] NVLink P2P spin-wait watchdog abort/timeout!", 10
+str_nvl_wd_abort_len equ $ - str_nvl_wd_abort
 section .text

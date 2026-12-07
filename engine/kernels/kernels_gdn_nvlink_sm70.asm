@@ -339,20 +339,13 @@ k_nvlink_ar_f16_res_rmsnorm_f16_v2_640:
     S_MOV_C0            R23, 0x194, CTRL_ALU(6)
     S_IMAD_I            R21, R19, 128, R20, CTRL_ALU(6)     ; expected_step
 
-.ar640_spin:
-    S_LDG_E_STRONG_SYS  R26, R22, CTRL_WR(0, 4)
-    S_ISETP_U32_R       CMP_LT, P1, R26, R21, CTRL_WAIT_YLD(1, 13)
-    S_BRA               .ar640_bar, PRED_NP1, CTRL_ALU(5)
-    S_NOP               CTRL_YLD(15)
-    S_NOP               CTRL_YLD(15)
-    S_NOP               CTRL_YLD(15)
-    S_NOP               CTRL_YLD(15)
-    S_BRA               .ar640_spin, PRED_PT, CTRL_ALU(5)
+    S_NVL_SPIN_WATCHDOG ar640, .ar640_bar, R22, R21, R26, R24, R27, R28, 4, 1
 
 .ar640_bar:
     ; Reconverge warp 0 BEFORE BAR.SYNC under Volta ITS (prevents divergent BAR.SYNC race!)
     S_WARPSYNC_ALL      CTRL_ALU(6)
     S_BAR_SYNC          CTRL_ALU(6)
+    S_NVL_BAR_CHECK_ABORT ar640, R26, 12
 
     ; 3. Issue peer_part FP16 load (bar 0) + preload norm_w pointers!
     S_AR_PEER_LDG128    R12, R36, 0, CTRL_WR(0, 2)          ; peer_part[0..7] f16 (bar 0)
@@ -558,20 +551,13 @@ k_nvlink_allreduce_batch_add_v2:
     S_MOV_C0            R33, 0x18c, CTRL_ALU(6)
     S_IMAD_I            R31, R29, 128, R30, CTRL_ALU(6)     ; expected_step
 
-.arb2_spin:
-    S_LDG_E_STRONG_SYS  R28, R32, CTRL_WR(0, 4)
-    S_ISETP_U32_R       CMP_LT, P1, R28, R31, CTRL_WAIT_YLD(1, 13)
-    S_BRA               .arb2_bar, PRED_NP1, CTRL_ALU(5)
-    S_NOP               CTRL_YLD(15)
-    S_NOP               CTRL_YLD(15)
-    S_NOP               CTRL_YLD(15)
-    S_NOP               CTRL_YLD(15)
-    S_BRA               .arb2_spin, PRED_PT, CTRL_ALU(5)
+    S_NVL_SPIN_WATCHDOG arb2, .arb2_bar, R32, R31, R28, R24, R26, R27, 4, 1
 
 .arb2_bar:
     ; Reconverge warp 0 BEFORE BAR.SYNC under Volta ITS (prevents divergent BAR.SYNC race!)
     S_WARPSYNC_ALL      CTRL_ALU(6)
     S_BAR_SYNC          CTRL_ALU(6)
+    S_NVL_BAR_CHECK_ABORT arb2, R28, 24
 
     ; Finish iter 0 (uses already-prefetched X in R16..19 [bar 3] & self in R20..23 [bar 4]!)
     S_BRA               .arb2_done, PRED_NP2, CTRL_ALU(5)

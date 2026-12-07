@@ -2060,17 +2060,11 @@ global k_gemv_bn8_i8g64_16w_sm70
     S_BRA               .%2_bar, PRED_P0, CTRL_ALU(5)
     S_MOV_C0            R170, %1, CTRL_ALU(1)
     S_MOV_C0            R171, (%1 + 4), CTRL_ALU(6)
-.%2_spin:
-    S_LDG_E_STRONG_SYS  R172, R170, CTRL_WR(0, 4)
-    S_ISETP_U32_R       CMP_LT, P1, R172, R181, CTRL_WAIT_YLD(1, 13)
-    S_BRA               .%2_bar, PRED_NP1, CTRL_ALU(5)
-    %rep 16
-        S_NOP           CTRL_YLD(15)
-    %endrep
-    S_BRA               .%2_spin, PRED_PT, CTRL_ALU(5)
+    S_NVL_SPIN_WATCHDOG %2, .%2_bar, R170, R181, R172, R174, R176, R177, 16, 1
 .%2_bar:
     S_WARPSYNC_ALL      CTRL_ALU(6)
     S_BAR_SYNC          CTRL_ALU(6)
+    S_NVL_BAR_CHECK_ABORT %2, R172, 32
     S_CCTL_IVALL        CTRL_ALU(6)
     S_BAR_SYNC          CTRL_ALU(6)
     S_LOP3_I            R178, R178, 2, LOP3_OR, CTRL_ALU(6)

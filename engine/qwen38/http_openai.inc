@@ -396,13 +396,14 @@
 %define BW_SIZE                     24
 
 ; ============================================================================
-; Static Signal State (16 bytes .bss)
+; Static Signal State (32 bytes .bss)
 ; ============================================================================
 section .bss
 align 8
 http_sig_stop_flag:     resq 1
 http_sig_wake_efd:      resd 1
 http_sig_pad0:          resd 1
+http_sig_abort_ptrs:    resq 2      ; optional host-mapped GPU NVLink abort word VAs (0 = unused)
 
 ; ============================================================================
 ; Read-Only Data: Bjoern Hoehrmann 364B UTF-8 DFA + NUL-Terminated Templates
@@ -736,6 +737,18 @@ section .text
 
 _http_sig_handler:
     mov     qword [rel http_sig_stop_flag], 1
+    ; Async-signal-safe wakeup for any GPU SM70 NVLink P2P spin-wait watchdog
+    mov     rax, [rel http_sig_abort_ptrs]
+    test    rax, rax
+    jz      .hsh_ab1
+    mov     dword [rax], 1
+.hsh_ab1:
+    mov     rax, [rel http_sig_abort_ptrs + 8]
+    test    rax, rax
+    jz      .hsh_wake
+    mov     dword [rax], 1
+.hsh_wake:
+    sfence
     mov     edi, [rel http_sig_wake_efd]
     jmp     _http_efd_wake
 

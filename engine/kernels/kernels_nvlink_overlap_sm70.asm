@@ -189,19 +189,12 @@ k_nvlink_ar_last_tok_f32_sm70:
     S_MOV_C0            R26, 0x198, CTRL_ALU(6)             ; ar_slot_id
     S_IMAD_I            R27, R29, 128, R26, CTRL_ALU(6)     ; expected_step
 
-.lt_spin:
-    S_LDG_E_STRONG_SYS  R26, R10, CTRL_WR(0, 4)
-    S_ISETP_U32_R       CMP_LT, P1, R26, R27, CTRL_WAIT_YLD(1, 13)
-    S_BRA               .lt_bar, PRED_NP1, CTRL_ALU(5)
-    S_NOP               CTRL_YLD(15)
-    S_NOP               CTRL_YLD(15)
-    S_NOP               CTRL_YLD(15)
-    S_NOP               CTRL_YLD(15)
-    S_BRA               .lt_spin, PRED_PT, CTRL_ALU(5)
+    S_NVL_SPIN_WATCHDOG lt, .lt_bar, R10, R27, R26, R16, R18, R19, 4, 1
 
 .lt_bar:
     S_WARPSYNC_ALL      CTRL_ALU(6)
     S_BAR_SYNC          CTRL_ALU(6)
+    S_NVL_BAR_CHECK_ABORT lt, R26, 0
 
     ; 2. Reduce token (B - 1) across ch = (cta*256 + tid)*4 (+ 5120 stride if dim > 5120)
     ;    Note: R28:R29 (B, call_seq) are dead after .lt_bar -> safe for src_x_ptr!
@@ -404,19 +397,12 @@ k_nvlink_rs_f16_res_rmsnorm_f16_sp256_b1_sm70:
     S_MOV_C0            R43, 0x1a8, CTRL_ALU(6)
     S_IMAD_I            R45, R42, 128, R43, CTRL_ALU(6)     ; expected_step
 
-.spb1_spin:
-    S_LDG_E_STRONG_SYS  R43, R32, CTRL_WR(0, 4)
-    S_ISETP_U32_R       CMP_LT, P1, R43, R45, CTRL_WAIT_YLD(1, 13)
-    S_BRA               .spb1_bar, PRED_NP1, CTRL_ALU(5)
-    S_NOP               CTRL_YLD(15)
-    S_NOP               CTRL_YLD(15)
-    S_NOP               CTRL_YLD(15)
-    S_NOP               CTRL_YLD(15)
-    S_BRA               .spb1_spin, PRED_PT, CTRL_ALU(5)
+    S_NVL_SPIN_WATCHDOG spb1, .spb1_bar, R32, R45, R43, R0, R2, R3, 4, 1
 
 .spb1_bar:
     S_WARPSYNC_ALL      CTRL_ALU(6)
     S_BAR_SYNC          CTRL_ALU(6)
+    S_NVL_BAR_CHECK_ABORT spb1, R43, 60
 
 .spb1_after_bar:
     ; 4. Issue peer_part[0..7] NVLink load -> R8..R11 (bar 0)

@@ -3167,6 +3167,14 @@ serve_run_concurrent_loop:
     test    eax, eax
     js      .srcl_init_fail
 
+%ifdef HAVE_NVL_ABORT_PTRS
+    ; Register host-mapped GPU NVLink watchdog abort words with SIGINT/SIGTERM handler
+    mov     rax, [rel g_nvl_abort_ptrs]
+    mov     [rel http_sig_abort_ptrs], rax
+    mov     rax, [rel g_nvl_abort_ptrs + 8]
+    mov     [rel http_sig_abort_ptrs + 8], rax
+%endif
+
     ; Startup banner including live serve_slots & nominal R
     lea     rdi, [rel m_srv_listen1]
     call    sys_write_str
@@ -3224,6 +3232,8 @@ serve_run_concurrent_loop:
 
     lea     rdi, [rel m_srv_bye]
     call    sys_write_str
+    mov     qword [rel http_sig_abort_ptrs], 0
+    mov     qword [rel http_sig_abort_ptrs + 8], 0
     lea     rdi, [rel g_http_srv]
     call    http_server_destroy
     call    q38_pr4_shutdown

@@ -22,7 +22,7 @@ default rel
 %include "async_ce_nvrm.inc"
 
 extern gpu_init, gpu_init_peer, gpu_set_active, gpu_get_fb_size, gpu_alloc, gpu_free
-extern gpu_submit_compute, gpu_wait_u64, gpu_fill_qmd_base, gpu_dma_copy, g_gpu_poisoned
+extern gpu_submit_compute, gpu_wait_u64, gpu_fill_qmd_base, gpu_dma_copy, g_gpu_poisoned, g_nvl_abort_ptrs
 extern sys_write_str, sys_print_u64, sys_print_hex64, sys_clock_ns, sys_mmap_anon, sys_openat_wr, sys_write_all, sys_close
 extern log_f64, exp_f64
 extern df2_enabled, df2_mask_tok, df2_mode, df2_fp8_scale_is_f16, df2_upload_weights
@@ -446,6 +446,9 @@ global q38_print_profile
 %define CTRL_DF2_T16_VAL_OFF  0x9800    ; [7, 16] f32 = 448 B DFlash2 draft Top-16 logits
 %define CTRL_DF2_T16_ID_OFF   0x9C00    ; [7, 16] u32 = 448 B DFlash2 draft Top-16 canonical IDs
 %define CTRL_DF2_FAR_ROPE_OFF 0xA000    ; [2, 64] f32 = 512 B Far-KV base RoPE cos/sin(p0-2048)
+%define CTRL_NVL_ABORT_OFF    0xA400    ; u32 host-mapped NVLink spin-wait watchdog abort word (0=ok, 1=host, 2=timeout)
+%define NVL_WD_ABORT_C0       0x2f0     ; uniform cbuf0 u64 abort_va trailer slot
+%define NVL_WD_TIMEOUT_C0     0x2f8     ; uniform cbuf0 u32 timeout_us override slot (0=default ~2.5s)
 
 ; VRAM mirrors inside G_ACT_VA free gap (0x41E0000..0x4200000 = 128 KiB -> 900 GB/s HBM2 + L2!)
 %define ACT_DF2_RCOS_CTX_OFF  0x41E0100
@@ -943,6 +946,13 @@ emit_qmd:
 
     mov     rax, rbx
     lea     rdx, [rbx + QSLOT_CBUF_OFF]
+    mov     rcx, [r12 + G_CTRL_VA]
+    test    rcx, rcx
+    jz      .eq_no_nvl_ab
+    add     rcx, CTRL_NVL_ABORT_OFF
+.eq_no_nvl_ab:
+    mov     [rdx + NVL_WD_ABORT_C0], rcx
+    mov     qword [rdx + NVL_WD_TIMEOUT_C0], 0
     pop     r15
     pop     r14
     pop     r13
@@ -3235,6 +3245,10 @@ q38_engine_init:
     jz      .init_fail
     mov     [r12 + G_CTRL_VA], rax
     mov     qword [rax + CTRL_SEM_OFF], 0
+    mov     qword [rax + CTRL_NVL_ABORT_OFF], 0
+    lea     rcx, [rax + CTRL_NVL_ABORT_OFF]
+    lea     rdx, [rel g_nvl_abort_ptrs]
+    mov     [rdx + r13*8], rcx
     mov     qword [r12 + G_SEM_SEQ], 0
 
     ; Volta GV100 >48 KiB SMEM/CTA opt-in (NVC3C0_SET_RESERVED_SW_METHOD07 = 1, once per GPU channel).

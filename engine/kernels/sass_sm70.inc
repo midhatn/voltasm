@@ -623,6 +623,139 @@
     dq 0x0000000003800000 | (%1)
 %endmacro
 
+; ============================================================================
+; Bounded NVLink P2P Spin-Wait Watchdog (SM70 CS2R SR_GLOBALTIMERLO + Abort)
+; ============================================================================
+; Uniform cbuf0 trailer (unused by all kernels; QMD cbuf0 size = 0x300 = 768 B):
+;   c0[0x2f0] u64 abort_va    (optional host-mapped u32 abort word; 0 = disabled)
+;   c0[0x2f8] u32 timeout_us  (optional timeout in (globaltimer_ns >> 10) ticks;
+;                              0 = NVL_WD_DEFAULT_TIMEOUT_US ~ 2.500 s)
+; Status values stored in [abort_va]:
+;   0 = healthy / running
+;   1 = host-requested abort (SIGINT / SIGTERM / host wait timeout)
+;   2 = GPU SM70 %globaltimer spin-wait watchdog timeout (sticky across chained QMDs)
+%ifndef NVL_WD_ABORT_C0
+%define NVL_WD_ABORT_C0           0x2f0
+%endif
+%ifndef NVL_WD_TIMEOUT_C0
+%define NVL_WD_TIMEOUT_C0         0x2f8
+%endif
+%ifndef NVL_WD_DEFAULT_TIMEOUT_US
+%define NVL_WD_DEFAULT_TIMEOUT_US 2441406       ; 2,441,406 * 1024 ns = 2.500000 s (< 3.0 s host wait)
+%endif
+%ifndef NVL_WD_POLL_MASK
+%define NVL_WD_POLL_MASK          0xfff         ; check abort word & %globaltimer every 4096 misses (~245 us decode / ~740 us prefill)
+%endif
+%ifndef NVL_WD_STATUS_HOST_ABORT
+%define NVL_WD_STATUS_HOST_ABORT  1
+%endif
+%ifndef NVL_WD_STATUS_TIMEOUT
+%define NVL_WD_STATUS_TIMEOUT     2
+%endif
+%ifndef NVL_WD_SMEM_OFF
+%define NVL_WD_SMEM_OFF           0x3fc         ; last u32 of mandatory >= 0x400 B CTA SMEM
+%endif
+
+; S_CS2R_GLOBALTIMER Rd_even, ctrl [, pred]
+;   CS2R R(2k), SR_GLOBALTIMERLO  (64-bit ns clock -> R(2k):R(2k+1); verified vs nvdisasm SM70)
+%macro S_CS2R_GLOBALTIMER 2-3 PRED_PT
+    dq (0x0805 | (((%3) & 15) << 12) | (((%1) & 255) << 16))
+    dq (0x0000000000015200 | (%2))
+%endmacro
+
+; S_NVL_SPIN_WATCHDOG pfx, bar_lbl, Rflag, Rexp, Rval, Rt_even, Rt0, Rcnt, nop_reps, smem_mode [, abort_lbl]
+;   Cold-path-only bounded poll on LDG.E.STRONG.SYS [Rflag] >= Rexp.
+;   When the 1st poll already matches Rexp, executes 0 CS2R, 0 counter ops, and 0 abort loads.
+;   When smem_mode == 1, clears SMEM[NVL_WD_SMEM_OFF] = 0 inside the 1st LDG shadow and stores 1
+;   on timeout/abort before joining bar_lbl (so all CTA threads pass BAR.SYNC and exit cleanly).
+;   Clobbers: Rval, Rt_even, Rt_even+1, Rt0, Rcnt, P0, P1, bar 0, bar 1.
+;   Preserves: Rflag, Rflag+1, Rexp, P2..P6, bar 2..5.
+%macro S_NVL_SPIN_WATCHDOG 10-11 0
+.%1_spin:
+%if %10
+    S_LDG_E_STRONG_SYS  %5, %3, CTRL_WR(0, 1)
+    S_STS               RZ, NVL_WD_SMEM_OFF, RZ, CTRL_RD(1, 3)
+    S_ISETP_U32_R       CMP_LT, P1, %5, %4, CTRL_WAIT_YLD(3, 13)
+%else
+    S_LDG_E_STRONG_SYS  %5, %3, CTRL_WR(0, 4)
+    S_ISETP_U32_R       CMP_LT, P1, %5, %4, CTRL_WAIT_YLD(1, 13)
+%endif
+    S_BRA               %2, PRED_NP1, CTRL_ALU(5)
+
+    ; Cold miss path: lazily sample start timestamp & initialize miss counter
+    S_CS2R_GLOBALTIMER  %6, CTRL_ALU(8)
+    S_SHF_R_U32_2R      %7, %6, 10, (%6+1), CTRL_ALU(1)
+    S_MOV_I             %8, 0, CTRL_ALU(6)
+
+.%1_retry:
+    %rep %9
+        S_NOP           CTRL_YLD(15)
+    %endrep
+    S_LDG_E_STRONG_SYS  %5, %3, CTRL_WR(0, 4)
+    S_ISETP_U32_R       CMP_LT, P1, %5, %4, CTRL_WAIT_YLD(1, 13)
+    S_BRA               %2, PRED_NP1, CTRL_ALU(5)
+
+    ; Check host abort word & %globaltimer every (NVL_WD_POLL_MASK + 1) misses
+    S_IADD3_I           %8, %8, 1, RZ, CTRL_ALU(6)
+    S_LOP3_I            %5, %8, NVL_WD_POLL_MASK, 0xc0, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_NE, P1, %5, 0, CTRL_YLD(13)
+    S_BRA               .%1_retry, PRED_P1, CTRL_ALU(5)
+
+    ; (A) Optional host-mapped abort flag check: c0[NVL_WD_ABORT_C0]
+    S_MOV_C0            %6,     NVL_WD_ABORT_C0,       CTRL_ALU(1)
+    S_MOV_C0            (%6+1), (NVL_WD_ABORT_C0 + 4), CTRL_ALU(6)
+    S_LOP3_R            %5, %6, (%6+1), 0xfc, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_NE, P0, %5, 0, CTRL_YLD(13)
+    S_MOV_I             %5, 0, CTRL_ALU(6)
+    S_LDG_E_STRONG_SYS  %5, %6, CTRL_WR_RD_WAIT(0, 1, 0, 2), PRED_P0
+    S_ISETP_U32_I       CMP_NE, P1, %5, 0, CTRL_WAIT_YLD(3, 13)
+    S_BRA               .%1_wd_abort, PRED_P1, CTRL_ALU(5)
+
+    ; (B) %globaltimer watchdog timeout: ((now_ns >> 10) - t0_us) >= timeout_us
+    S_CS2R_GLOBALTIMER  %6, CTRL_ALU(8)
+    S_SHF_R_U32_2R      %5, %6, 10, (%6+1), CTRL_ALU(6)
+    S_ISUB_R            %5, %5, %7, CTRL_ALU(6)
+    S_MOV_C0            %6, NVL_WD_TIMEOUT_C0, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_NE, P1, %6, 0, CTRL_YLD(13)
+    S_SEL_I             %6, %6, NVL_WD_DEFAULT_TIMEOUT_US, P1, CTRL_ALU(6)
+    S_ISETP_U32_R       CMP_LT, P1, %5, %6, CTRL_YLD(13)
+    S_BRA               .%1_retry, PRED_P1, CTRL_ALU(5)
+
+    ; Watchdog timeout: publish sticky status = 2 to [abort_va] if P0 (abort_va != 0)
+    S_BRA               .%1_wd_abort, PRED_NP0, CTRL_ALU(5)
+    S_MOV_C0            %6,     NVL_WD_ABORT_C0,       CTRL_ALU(1)
+    S_MOV_C0            (%6+1), (NVL_WD_ABORT_C0 + 4), CTRL_ALU(1)
+    S_MOV_I             %5,     NVL_WD_STATUS_TIMEOUT, CTRL_ALU(6)
+    S_STG_E_STRONG_SYS  %6, %5, CTRL_RD(1, 2)
+    S_NOP               CTRL_WAIT(2, 1)
+
+.%1_wd_abort:
+%if %10
+    S_MOV_I             %5, 1, CTRL_ALU(6)
+    S_STS               RZ, NVL_WD_SMEM_OFF, %5, CTRL_RD(1, 2)
+    S_NOP               CTRL_WAIT(2, 1)
+    S_BRA               %2, PRED_PT, CTRL_ALU(5)
+%else
+    S_BRA               %11, PRED_PT, CTRL_ALU(5)
+%endif
+%endmacro
+
+; S_NVL_BAR_CHECK_ABORT pfx, Rtmp, exit_wait_mask
+;   Placed immediately after WARPSYNC + BAR.SYNC on sync-enabled paths.
+;   Broadcasts tid==0 abort status to all CTA threads; drains exit_wait_mask ONLY on abort path.
+;   Clobbers: Rtmp, P0, bar 0.
+%macro S_NVL_BAR_CHECK_ABORT 3
+    S_LDS               %2, RZ, NVL_WD_SMEM_OFF, CTRL_WR(0, 4)
+    S_ISETP_U32_I       CMP_NE, P0, %2, 0, CTRL_WAIT_YLD(1, 13)
+%if (%3) != 0
+    S_BRA               .%1_wd_ok, PRED_NP0, CTRL_ALU(5)
+    S_EXIT              PRED_PT, CTRL_WAIT((%3), 5)
+.%1_wd_ok:
+%else
+    S_EXIT              PRED_P0, CTRL_ALU(5)
+%endif
+%endmacro
+
 ; Volta SM70 Streaming (.EF.SYS) and Constant (.CONSTANT.SYS) Cache-Hint Loads (verified via CUDA 12.x nvdisasm)
 %macro S_LDG_E_EF 4-5 PRED_PT
     dq (0x0381 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (((%3) & 0xffffff) << 40))
