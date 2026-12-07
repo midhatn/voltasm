@@ -150,6 +150,7 @@ extern k_gemv_bn32_hmma_vfp6_sm70, k_gemv_bn32_hmma_i8g64_sm70
 global q38_engine_init
 global q38_engine_reset
 global q38_forward_batch
+global g_pf_skip_tail
 global q38_get_act_va
 global q38_get_stage_va
 global q38_predeq_tensor
@@ -584,6 +585,13 @@ alignb 64
 g_sp_cons_meta: resb (2 * 192 * SP_CONS_META_SIZE)
 g_sp_cons_cnt:  resd 2
 g_l63_ar2_qmd:  resq 2
+g_pf_skip_tail: resd 1                  ; 1 = skip prefill tail lm_head on next B>8 call (auto-cleared!)
+g_pf_tail_skipped: resd 1               ; 0 = tail linked in VRAM, 1 = detached (g_l63_ar2_qmd fires REL0)
+g_pf_l63_snap_ok: resd 1                ; 2 = both ranks' g_l63_ar2_qmd orig DW4/REL0 snapshotted
+g_pf_l63_orig_dw4: resd 2               ; saved DW4 (incl. DEP_LINK & optional mark_prof(27) REL0_EN)
+g_pf_l63_orig_rel0_lo: resd 2           ; saved DW23 RELEASE0_ADDRESS_LOWER
+g_pf_l63_orig_rel0_hi: resd 2           ; saved DW24 RELEASE0_ADDRESS_UPPER | STRUCT_SIZE
+g_pf_l63_orig_rel0_pay: resd 2          ; saved DW25 RELEASE0_PAYLOAD
 g_l33_ar2_qmd:  resq 2
 g_ce_call_seq:  resd 1                  ; monotonic SP-TP call counter (NEVER reset in q38_engine_reset!)
 g_last_ce_B:    resd 1                  ; last B patched into rank-1 Async CE LINE_LENGTH_IN
@@ -3061,6 +3069,9 @@ q38_engine_init:
     mov     dword [rel g_sp_cons_cnt + 4], 0
     mov     qword [rel g_l63_ar2_qmd], 0
     mov     qword [rel g_l63_ar2_qmd + 8], 0
+    mov     dword [rel g_pf_skip_tail], 0
+    mov     dword [rel g_pf_tail_skipped], 0
+    mov     dword [rel g_pf_l63_snap_ok], 0
     mov     qword [rel g_l33_ar2_qmd], 0
     mov     qword [rel g_l33_ar2_qmd + 8], 0
     mov     qword [rel g_pf_lmh_qmd], 0
@@ -5215,8 +5226,27 @@ q38_engine_init:
     call    build_async_ce_pb
 %endif
 
-    ; Flush initial BAR1 WC QMD Prefill graph writes to THIS GPU's VRAM
+    ; Flush initial BAR1 WC QMD Prefill graph writes to THIS GPU's VRAM and snapshot
+    ; Layer-63 AR #2 QMD DW4/RELEASE0 once (zero WC readbacks during steady-state skip/restore).
     mfence
+    lea     rcx, [rel g_l63_ar2_qmd]
+    mov     rdx, [rcx + r13*8]
+    test    rdx, rdx
+    jz      .l63_snap_done
+    mov     eax, [rdx + 4*4]
+    lea     rcx, [rel g_pf_l63_orig_dw4]
+    mov     [rcx + r13*4], eax
+    mov     eax, [rdx + QMD_REL0_ADDR_LO_OFF]
+    lea     rcx, [rel g_pf_l63_orig_rel0_lo]
+    mov     [rcx + r13*4], eax
+    mov     eax, [rdx + QMD_REL0_ADDR_HI_OFF]
+    lea     rcx, [rel g_pf_l63_orig_rel0_hi]
+    mov     [rcx + r13*4], eax
+    mov     eax, [rdx + QMD_REL0_PAYLOAD_OFF]
+    lea     rcx, [rel g_pf_l63_orig_rel0_pay]
+    mov     [rcx + r13*4], eax
+    inc     dword [rel g_pf_l63_snap_ok]
+.l63_snap_done:
     mov     rax, [r12 + G_LAST_QMD]
     mov     eax, [rax + QMD_REL0_PAYLOAD_OFF]
     lfence
@@ -6628,6 +6658,85 @@ q38_engine_init:
     ret
 
 ; ----------------------------------------------------------------------------
+; q38_pf_patch_sem_qmd(r12 = &g_dev[rank], r13 = rank (0|1), edi = want_skip (0|1))
+;   Toggles Layer-63 AR #2 QMD (g_l63_ar2_qmd[rank]) between tail-linked and
+;   tail-detached (direct RELEASE0 -> CTRL_SEM_OFF), bumps G_SEM_SEQ, writes
+;   the monotonic payload on the active terminal QMD, and flushes BAR1 WC via
+;   mfence + uncached readback + lfence.
+;   Preserves: rdi, rsi, rbp, r8..r15 (clobbers only rax, rbx, rcx, rdx).
+;   Caller MUST update g_pf_tail_skipped = want_skip AFTER patching both ranks.
+; ----------------------------------------------------------------------------
+q38_pf_patch_sem_qmd:
+    inc     qword [r12 + G_SEM_SEQ]
+    test    edi, edi
+    jz      .qps_norm
+    lea     rcx, [rel g_l63_ar2_qmd]
+    mov     rbx, [rcx + r13*8]
+    test    rbx, rbx
+    jz      .qps_sem_last
+    cmp     dword [rel g_pf_tail_skipped], 0
+    jne     .qps_skip_pay
+    mov     rcx, [r12 + G_CTRL_VA]
+    add     rcx, CTRL_SEM_OFF
+    mov     [rbx + QMD_REL0_ADDR_LO_OFF], ecx
+    shr     rcx, 32
+    and     ecx, 0xff
+%ifdef PROFILE_QMD
+    or      ecx, QMD_REL0_STRUCT_4W
+%else
+    or      ecx, QMD_REL0_STRUCT_1W
+%endif
+    mov     [rbx + QMD_REL0_ADDR_HI_OFF], ecx
+    mov     rax, [r12 + G_SEM_SEQ]
+    mov     [rbx + QMD_REL0_PAYLOAD_OFF], eax
+    lea     rcx, [rel g_pf_l63_orig_dw4]
+    mov     eax, [rcx + r13*4]
+    and     eax, ~QMD_DW4_DEP_LINK
+    or      eax, QMD_DW4_REL0_EN
+    mov     [rbx + 4*4], eax
+    jmp     .qps_flush
+.qps_skip_pay:
+    mov     rax, [r12 + G_SEM_SEQ]
+    mov     [rbx + QMD_REL0_PAYLOAD_OFF], eax
+    jmp     .qps_flush
+.qps_norm:
+    cmp     dword [rel g_pf_tail_skipped], 0
+    je      .qps_sem_last
+    lea     rcx, [rel g_l63_ar2_qmd]
+    mov     rdx, [rcx + r13*8]
+    test    rdx, rdx
+    jz      .qps_sem_last
+    lea     rcx, [rel g_pf_l63_orig_rel0_lo]
+    mov     eax, [rcx + r13*4]
+    mov     [rdx + QMD_REL0_ADDR_LO_OFF], eax
+    lea     rcx, [rel g_pf_l63_orig_rel0_hi]
+    mov     eax, [rcx + r13*4]
+    mov     [rdx + QMD_REL0_ADDR_HI_OFF], eax
+    lea     rcx, [rel g_pf_l63_orig_rel0_pay]
+    mov     eax, [rcx + r13*4]
+    mov     [rdx + QMD_REL0_PAYLOAD_OFF], eax
+    lea     rcx, [rel g_pf_l63_orig_dw4]
+    mov     eax, [rcx + r13*4]
+    mov     [rdx + 4*4], eax
+    mov     rax, [r12 + G_SEM_SEQ]
+    mov     rbx, [r12 + G_LAST_QMD]
+    mov     [rbx + QMD_REL0_PAYLOAD_OFF], eax
+    mfence
+    mov     eax, [rdx + 4*4]
+    mov     eax, [rbx + QMD_REL0_PAYLOAD_OFF]
+    lfence
+    ret
+.qps_sem_last:
+    mov     rax, [r12 + G_SEM_SEQ]
+    mov     rbx, [r12 + G_LAST_QMD]
+    mov     [rbx + QMD_REL0_PAYLOAD_OFF], eax
+.qps_flush:
+    mfence
+    mov     eax, [rbx + QMD_REL0_PAYLOAD_OFF]
+    lfence
+    ret
+
+; ----------------------------------------------------------------------------
 ; q38_forward_batch(rdi = tok_ids_u32_ptr, esi = B, edx = start_pos) -> eax = next_tok_id
 ; ----------------------------------------------------------------------------
 q38_forward_batch:
@@ -6637,6 +6746,13 @@ q38_forward_batch:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 8                              ; 16B aligned; [+0]=req_skip, [+4]=eff_skip/chunk_sz
+
+    ; Consume one-shot g_pf_skip_tail immediately so errors/early-exits/B<=8 never latch it.
+    xor     eax, eax
+    xchg    eax, [rel g_pf_skip_tail]
+    mov     [rsp + 0], eax
+    mov     dword [rsp + 4], 0
 
     mov     r14, rdi                            ; tok_ids_ptr
     mov     r15d, esi                           ; B
@@ -6713,19 +6829,22 @@ q38_forward_batch:
     mov     eax, 512
 .fb_fp4_sz:
     xor     edx, edx
+    mov     dword [rel g_pf_skip_tail], 1
     lea     ecx, [ebx + eax]
     cmp     ecx, r15d
     jl      .fb_fp4_sm
     mov     edx, r13d
+    mov     ecx, [rsp + 0]
+    mov     [rel g_pf_skip_tail], ecx
 .fb_fp4_sm:
     mov     [rel g_sampling_active], edx
-    push    rax
+    mov     [rsp + 4], eax
     lea     rdi, [r14 + rbx*4]
     mov     esi, eax
     lea     edx, [ebp + ebx]
     call    q38_forward_batch
     mov     r12d, eax
-    pop     rcx
+    mov     ecx, [rsp + 4]
     test    r12d, r12d
     js      .fb_fp4_err
     add     ebx, ecx
@@ -6769,19 +6888,22 @@ q38_forward_batch:
     mov     eax, 512
 .fb_lc_ok:
     xor     edx, edx
+    mov     dword [rel g_pf_skip_tail], 1
     lea     ecx, [ebx + eax]
     cmp     ecx, r15d
     jl      .fb_lc_sm
     mov     edx, r13d
+    mov     ecx, [rsp + 0]
+    mov     [rel g_pf_skip_tail], ecx
 .fb_lc_sm:
     mov     [rel g_sampling_active], edx
-    push    rax
+    mov     [rsp + 4], eax
     lea     rdi, [r14 + rbx*4]
     mov     esi, eax
     lea     edx, [ebp + ebx]
     call    q38_forward_batch
     mov     r12d, eax
-    pop     rcx
+    mov     ecx, [rsp + 4]
     test    r12d, r12d
     js      .fb_lc_err
     add     ebx, ecx
@@ -6802,6 +6924,7 @@ q38_forward_batch:
     cmp     qword [rel g_pf_lmh_qmd], 0
     jne     .fb_chk_b8
     mov     dword [rel g_sampling_active], 0
+    mov     dword [rel g_pf_skip_tail], 1
     mov     rdi, r14
     lea     esi, [r15d - 1]
     mov     edx, ebp
@@ -6844,6 +6967,22 @@ q38_forward_batch:
     js      .fb_ret
     mov     dword [rel g_vis_chunk_spliced], 1
 .pf_no_vis:
+    ; Fail-closed gate for skipping prefill tail lm_head/argmax on intermediate chunks:
+    ; active iff caller set g_pf_skip_tail != 0, sampling is off, and both ranks' L63 AR2 QMDs are snapshotted.
+    xor     eax, eax
+    cmp     dword [rsp + 0], 0
+    je      .pf_st_set
+    cmp     dword [rel g_sampling_active], 0
+    jne     .pf_st_set
+    cmp     dword [rel g_pf_l63_snap_ok], 2
+    jne     .pf_st_set
+    cmp     qword [rel g_l63_ar2_qmd], 0
+    je      .pf_st_set
+    cmp     qword [rel g_l63_ar2_qmd + 8], 0
+    je      .pf_st_set
+    mov     eax, 1
+.pf_st_set:
+    mov     [rsp + 4], eax
 
     ; Q10c: Only recompute grid params when B != g_last_patched_B!
     cmp     r15d, [rel g_last_patched_B]
@@ -7017,20 +7156,15 @@ q38_forward_batch:
 %endif
 .pt_done:
 
-    ; Bump monotonic host semaphore payload in last QMD
-    inc     qword [r12 + G_SEM_SEQ]
-    mov     rax, [r12 + G_SEM_SEQ]
-    mov     rbx, [r12 + G_LAST_QMD]
-    mov     [rbx + QMD_REL0_PAYLOAD_OFF], eax
-
-    ; Q10c: Flush CPU WC buffers + uncached BAR1 readback + lfence to guarantee VRAM visibility before doorbell!
-    mfence
-    mov     eax, [rbx + QMD_REL0_PAYLOAD_OFF]
-    lfence
+    ; Toggle L63 tail-link (if state changed), bump host semaphore payload, and flush BAR1 WC!
+    mov     edi, [rsp + 4]
+    call    q38_pf_patch_sem_qmd
 
     inc     r13d
     cmp     r13d, 2
     jl      .patch_rank
+    mov     eax, [rsp + 4]
+    mov     [rel g_pf_tail_skipped], eax
     mov     [rel g_last_patched_B], r15d
     mov     dword [rel g_dec_inv_all], 0
 %ifndef DUMP_DF2_TAPS
@@ -7183,6 +7317,18 @@ q38_forward_batch:
     mov     eax, -1
     jmp     .fb_ret
 .w1_ok:
+%ifdef PROFILE_QMD
+    ; When tail was skipped, L63 AR #2 wrote the 4W completion timestamp to CTRL_SEM_OFF;
+    ; mirror it into mark 27 so end_of_layers is exact and (end_ts - mark 27) == 0 us.
+    cmp     dword [rsp + 4], 0
+    je      .pf_prof_m27_ok
+    mov     rax, [rel g_dev + G_CTRL_VA]
+    mov     rdx, [rax + CTRL_SEM_OFF + 8]
+    mov     ecx, [rel g_prof_marks + 27*4]
+    shl     rcx, 4
+    mov     [rax + rcx + CTRL_PROF_OFF + 8], rdx
+.pf_prof_m27_ok:
+%endif
 %ifndef DUMP_DF2_TAPS
     ; Q18: Wait BOTH GPUs' Async CE host completion semaphores when B >= 257!
     cmp     r15d, 257
@@ -7219,6 +7365,11 @@ q38_forward_batch:
     mov     eax, -1
     jmp     .fb_ret
 .pf_dlsa_done:
+    cmp     dword [rsp + 4], 0
+    je      .pf_read_tok
+    xor     eax, eax                            ; tail skipped -> intermediate chunk result unused
+    jmp     .fb_ret
+.pf_read_tok:
     cmp     dword [rel g_sampling_active], 0
     je      .pf_greedy_cmp
     mov     edi, 1
@@ -7481,6 +7632,7 @@ q38_forward_batch:
     mov     eax, edx
 
 .fb_ret:
+    add     rsp, 8
     pop     r15
     pop     r14
     pop     r13

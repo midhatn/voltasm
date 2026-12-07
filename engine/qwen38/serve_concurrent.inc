@@ -2217,6 +2217,13 @@ _sc_exec_prefill:
 .scpf_s0_fwd:
     mov     [rsp + 20], eax                 ; ck
     mov     dword [rel g_sampling_active], 0
+%ifdef HAVE_PF_SKIP_TAIL
+    xor     ecx, ecx
+    lea     edx, [ebx + eax]
+    cmp     edx, r13d
+    setl    cl
+    mov     [rel g_pf_skip_tail], ecx
+%endif
     lea     rdi, [r14 + rbx*4]
     mov     esi, eax
     mov     edx, ebx

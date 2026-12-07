@@ -2903,10 +2903,19 @@ serve_handle_one_request:
     mov     esi, eax
     call    q38_loop_clip_prefill_chunk
     ; Enable sampling ONLY on the final prefill chunk producing Token 1 (prefix-chunking invariant seed!)
+    ; Skip unused prefill tail lm_head/argmax on strictly intermediate chunks.
     xor     ecx, ecx
+%ifdef HAVE_PF_SKIP_TAIL
+    mov     dword [rel g_pf_skip_tail], 0
+%endif
     lea     edx, [ebx + eax]
     cmp     edx, r12d
-    jl      .sho_pp_sm_set
+    jge     .sho_pp_sm_final
+%ifdef HAVE_PF_SKIP_TAIL
+    mov     dword [rel g_pf_skip_tail], 1
+%endif
+    jmp     .sho_pp_sm_set
+.sho_pp_sm_final:
     mov     ecx, [rsp + 112]
 .sho_pp_sm_set:
     mov     [rel g_sampling_active], ecx
