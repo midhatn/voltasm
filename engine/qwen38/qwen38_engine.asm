@@ -312,6 +312,8 @@ global q38_print_profile
 %define PT_DP_256_OR_128     14 ; B<=256 -> F16 128x128_4w (40/80 CTAs); B>256 -> F16 128x256_8w!
 %define PT_HSK_256_OR_Q6     15 ; B<=64  -> F16 160-CTA 128x128 SK;      B>64  -> F16  80-CTA 128x256 HSK!
 %define PT_GRID_Y_CEIL32     16 ; C3: grid_y = ceil(B / 32)
+%define PT_FD_Q8_IDP4A       17 ; Q8_0_64 IDP4A 3-CTA/SM: gx=ceil(B/2), gz=sk, c0[0x198]=sk ({80,60,40,30})
+%define PT_FD_Q8_RED         18 ; Q8_0_64 LSE reduce partner: gy=B, c0[0x180]=sk ({80,60,40,30})
 %define PT_DP_Q5K_256_OR_128 32 ; B<=256 -> Q5K 128x128_4w; B>256 -> Q5K 128x256_8w (same 4K tiles)!
 %define PT_DP_Q6K_256_OR_128 33 ; B<=256 -> Q6K 128x128_4w; B>256 -> Q6K 128x256_8w (same 4K tiles)!
 %define PT_HSK_Q5K_256_OR_Q6 34 ; B<=64  -> Q5K 160-CTA SK; B>64  -> Q5K  80-CTA HSK (same 4K tiles)!
@@ -6233,10 +6235,14 @@ q38_engine_init:
 .b8_pa3_q8:
 %endif
 
-    ; 3. Split-K=40 FlashDecoding: FP16-Q HMMA.884 (--kv-fp16q, eliminates K9!) OR IDP.4A default
+    ; 3. Split-K FlashDecoding: FP16-Q HMMA.884 (--kv-fp16q) OR 3-CTA/SM IDP.4A default (8.5 KiB SMEM, 56r)
     cmp     dword [rel g_kv_fp16q], 0
     jne     .b8_fd_fp16q
-    EMIT_Q  k_flash_decode_q8_0_64_idp4a_sm70, 2, 40, 384, 64, 0xE400
+    EMIT_Q  k_flash_decode_q8_0_64_idp4a_sm70, 1, 2, 384, 56, 0x2200
+    mov     dword [rax + 14*4], 80              ; grid_z = split_k = 80 (B<=2; patched to {60,40,30} for B=3..8)
+    or      dword [rax + 5*4],  QMD_DW5_INV_CONST
+    or      dword [rax + 33*4], QMD_DW33_CBUF0_INV
+    mov     dword [rdx + 0x198], 80             ; split_k = 80 (B<=2 default)
     jmp     .b8_fd_args
 .b8_fd_fp16q:
     EMIT_Q  k_pr7_flash_decode_fp16q_q8kv_sm70, 4, 40, 128, 64, 0x9F00
@@ -6248,6 +6254,7 @@ q38_engine_init:
     and     ecx, ~(0x7f << 17)
     or      ecx, (0x19 << 17)
     mov     [rax + 20*4], ecx
+    mov     dword [rdx + 0x198], 40             ; split_k = 40 (fp16q static)
 .b8_fd_args:
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_SK_OFF]
@@ -6258,10 +6265,15 @@ q38_engine_init:
     call    fill_kv_q8_ptrs
     mov     r8, [rel g_cur_state_va]
     mov     [rdx + 0x190], r8
-    mov     dword [rdx + 0x198], 40             ; split_k = 40
     mov     dword [rdx + 0x19c], 0
     mov     dword [rdx + 0x1a0], 0
+    cmp     dword [rel g_kv_fp16q], 0
+    jne     .b8_fd_red
+    mov     rdi, rax
+    mov     esi, PT_FD_Q8_IDP4A
+    call    add_patch
 
+.b8_fd_red:
     ; 4. Split-K Online LSE Reduce + Attention Gate -> ACT_XF16_OFF
     EMIT_Q  k_flash_decode_q8_0_64_red_sm70, 12, 1, 32, 48, 0
     mov     rcx, [r12 + G_ACT_VA]
@@ -6273,13 +6285,20 @@ q38_engine_init:
     mov     [rdx + 0x170], r8
     mov     r8, [rel g_cur_state_va]
     mov     [rdx + 0x178], r8
-    mov     dword [rdx + 0x180], 40             ; split_k = 40
+    mov     dword [rdx + 0x180], 40             ; split_k = 40 (fp16q)
     mov     dword [rdx + 0x184], 0
     mov     dword [rdx + 0x188], 0
     mov     dword [rdx + 0x18c], 0
     mov     qword [rdx + 0x190], 0
     mov     rdi, rax
     mov     esi, PT_GRID_Y_B
+    cmp     dword [rel g_kv_fp16q], 0
+    jne     .b8_fdr_patch
+    mov     dword [rdx + 0x180], 80             ; split_k = 80 (idp4a B<=2 default)
+    or      dword [rax + 5*4],  QMD_DW5_INV_CONST
+    or      dword [rax + 33*4], QMD_DW33_CBUF0_INV
+    mov     esi, PT_FD_Q8_RED
+.b8_fdr_patch:
     call    add_patch
     jmp     .b8_attn_kv_done
 
@@ -7856,6 +7875,10 @@ q38_forward_batch:
     je      .b8_pyb
     cmp     eax, PT_GRID_X_SWIGLU
     je      .b8_psw
+    cmp     eax, PT_FD_Q8_IDP4A
+    je      .b8_pfd
+    cmp     eax, PT_FD_Q8_RED
+    je      .b8_pfdr
     mov     [rdi + 13*4], r9d
     jmp     .b8_pnxt
 .b8_pxb:
@@ -7866,6 +7889,43 @@ q38_forward_batch:
     jmp     .b8_pnxt
 .b8_psw:
     mov     [rdi + 12*4], r10d
+    jmp     .b8_pnxt
+.b8_pfd:
+    lea     eax, [r15d + 1]
+    shr     eax, 1
+    cmp     eax, 4
+    jbe     .b8_pfd_kc
+    mov     eax, 4
+.b8_pfd_kc:
+    mov     [rdi + 12*4], eax
+    mov     edx, 80
+    cmp     eax, 1
+    je      .b8_pfd_sk
+    mov     edx, 60
+    cmp     eax, 2
+    je      .b8_pfd_sk
+    mov     edx, 40
+    cmp     eax, 3
+    je      .b8_pfd_sk
+    mov     edx, 30
+.b8_pfd_sk:
+    mov     [rdi + 14*4], edx
+    mov     [rdi + QSLOT_CBUF_OFF + 0x198], edx
+    jmp     .b8_pnxt
+.b8_pfdr:
+    mov     [rdi + 13*4], r15d
+    mov     edx, 80
+    cmp     r15d, 2
+    jbe     .b8_pfdr_sk
+    mov     edx, 60
+    cmp     r15d, 4
+    jbe     .b8_pfdr_sk
+    mov     edx, 40
+    cmp     r15d, 6
+    jbe     .b8_pfdr_sk
+    mov     edx, 30
+.b8_pfdr_sk:
+    mov     [rdi + QSLOT_CBUF_OFF + 0x180], edx
 .b8_pnxt:
     add     rbx, 16
     dec     ecx
