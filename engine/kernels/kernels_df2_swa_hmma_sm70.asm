@@ -195,9 +195,9 @@ global k_df2_swa_attn_b8_hmma_red_sm70
     S_ISETP_U32_R       CMP_GE, P2, R55, R83, CTRL_ALU(1)   ; SWA expired (i0)
     S_ISETP_U32_R       CMP_GE, P3, R56, R83, CTRL_YLD(13)  ; SWA expired (i1)
     S_FSEL_R            %2, R51, %2, P2, CTRL_ALU(1), PRED_NP1
-    S_FSEL_R            %3, R51, %3, P3, CTRL_ALU(4), PRED_NP1
+    S_FSEL_R            %3, R51, %3, P3, CTRL_ALU(6), PRED_NP1
     S_FSEL_R            %2, R51, %2, P0, CTRL_ALU(1)
-    S_FSEL_R            %3, R51, %3, P0, CTRL_ALU(4)
+    S_FSEL_R            %3, R51, %3, P0, CTRL_ALU(6)
 %endmacro
 
 ; Online softmax for 1 warp row group (4 rows across 32 lanes, 8 lanes/row):
@@ -208,7 +208,7 @@ global k_df2_swa_attn_b8_hmma_red_sm70
 ; args: label_id, s0, s1, s2, s3, m_reg, l_reg, o_row_off(0 or 2)
 %macro DF2SWAH_SOFTMAX_ROW 8
     S_FMAX_R            R44, %2, %3, CTRL_ALU(1)
-    S_FMAX_R            R45, %4, %5, CTRL_ALU(4)
+    S_FMAX_R            R45, %4, %5, CTRL_ALU(6)
     S_FMAX_R            R44, R44, R45, CTRL_ALU(6)
     S_SHFL_BFLY         R45, R44, 2, CTRL_WR(0, 2)
     S_FMAX_R            R44, R44, R45, CTRL_WAIT(1, 6)
@@ -225,8 +225,8 @@ global k_df2_swa_attn_b8_hmma_red_sm70
     S_BRA               .sm_skip_%1, PRED_NP0, CTRL_ALU(5)
 
     S_FSUB_R            R46, %6, R44, CTRL_ALU(4)           ; m_old - m_new (<= 0)
-    S_FMUL_I            R46, R46, F32_LOG2E, CTRL_ALU(4)
-    S_FMAX_R            R46, R46, R47, CTRL_ALU(4)
+    S_FMUL_I            R46, R46, F32_LOG2E, CTRL_ALU(6)
+    S_FMAX_R            R46, R46, R47, CTRL_ALU(6)
     S_MUFU              MUFU_EX2, R46, R46, CTRL_WR(0, 4)   ; corr (bar 0)
     S_MOV_R             %6, R44, CTRL_WAIT(1, 1)            ; m = m_new
     S_FMUL_R            %7, %7, R46, CTRL_ALU(1)            ; l_local *= corr
@@ -290,7 +290,7 @@ global k_df2_swa_attn_b8_hmma_red_sm70
     S_FMUL_R            %3, %3, %5, CTRL_ALU(1)
     S_FMUL_R            %4, %4, %5, CTRL_ALU(4)
     S_MOV_I             %7, DF2SWAH_F32_NEG_127, CTRL_ALU(1)
-    S_MOV_I             %8, DF2SWAH_F32_127,     CTRL_ALU(4)
+    S_MOV_I             %8, DF2SWAH_F32_127,     CTRL_ALU(6)
     S_FMAX_R            %1, %1, %7, CTRL_ALU(1)
     S_FMAX_R            %2, %2, %7, CTRL_ALU(1)
     S_FMAX_R            %3, %3, %7, CTRL_ALU(1)
@@ -1141,14 +1141,14 @@ k_df2_swa_attn_b8_hmma_red_sm70:
     S_LDG_E_64          R24, R10, 0, CTRL_WR(0, 1)          ; m_s, l_s
     S_LDG_E_128         R20, R8,  0, CTRL_WR(1, 2)          ; o_s[0..3]
 
-    S_FMAX_R            R26, R40, R24, CTRL_WAIT(1, 4)      ; m_new
+    S_FMAX_R            R26, R40, R24, CTRL_WAIT(1, 6)      ; m_new
     S_FSUB_R            R27, R40, R26, CTRL_ALU(1)
     S_FSUB_R            R28, R24, R26, CTRL_ALU(4)
     S_MOV_I             R29, F32_NEG_150, CTRL_ALU(1)
     S_FMUL_I            R27, R27, F32_LOG2E, CTRL_ALU(1)
-    S_FMUL_I            R28, R28, F32_LOG2E, CTRL_ALU(4)
+    S_FMUL_I            R28, R28, F32_LOG2E, CTRL_ALU(6)
     S_FMAX_R            R27, R27, R29, CTRL_ALU(1)
-    S_FMAX_R            R28, R28, R29, CTRL_ALU(4)
+    S_FMAX_R            R28, R28, R29, CTRL_ALU(6)
     S_MUFU              MUFU_EX2, R27, R27, CTRL_WR(2, 1)   ; a_old
     S_MUFU              MUFU_EX2, R28, R28, CTRL_WR(3, 4)   ; a_new
 
@@ -1160,7 +1160,7 @@ k_df2_swa_attn_b8_hmma_red_sm70:
     S_FMUL_R            R39, R39, R27, CTRL_ALU(4)
 
     ; Use odd/even source pairings (R28=even, R29 copy=odd if needed) -> 0 bank notes!
-    S_MOV_R             R29, R28, CTRL_ALU(4)
+    S_MOV_R             R29, R28, CTRL_ALU(6)
     S_FFMA_R            R41, R25, R28, R41, CTRL_ALU(1)     ; 25(o),28(e),41(o)
     S_FFMA_R            R36, R20, R29, R36, CTRL_ALU(1)     ; 20(e),29(o),36(e)
     S_FFMA_R            R37, R21, R28, R37, CTRL_ALU(1)     ; 21(o),28(e),37(o)
@@ -1206,9 +1206,9 @@ k_df2_swa_attn_b8_hmma_red_sm70:
     S_EXIT              PRED_P0, CTRL_ALU(4)
 
     ; Fused Q8_1_F32 quantization (8 lanes x 4 floats = 32-elem block, 1e-30f guard)
-    S_FMAX_ABS_R        R16, RZ,  R36, CTRL_ALU(4)
-    S_FMAX_ABS_R        R16, R16, R37, CTRL_ALU(4)
-    S_FMAX_ABS_R        R16, R16, R38, CTRL_ALU(4)
+    S_FMAX_ABS_R        R16, RZ,  R36, CTRL_ALU(6)
+    S_FMAX_ABS_R        R16, R16, R37, CTRL_ALU(6)
+    S_FMAX_ABS_R        R16, R16, R38, CTRL_ALU(6)
     S_FMAX_ABS_R        R16, R16, R39, CTRL_ALU(6)
     S_SHFL_BFLY         R17, R16, 1, CTRL_WR(0, 4)
     S_FMAX_R            R16, R16, R17, CTRL_WAIT(1, 6)

@@ -28,6 +28,7 @@ Coverage (`check_scoreboard=True`, `smem_size=0x4800`, 0 SMEM bank conflicts):
 """
 from __future__ import annotations
 
+import heapq
 import math
 import os
 from pathlib import Path
@@ -624,6 +625,137 @@ class TestStaticAuditorsAndResources(unittest.TestCase):
             self.assertLessEqual(total_bytes, ACT_SK_CAP_BYTES)
             if sk == 16:
                 self.assertEqual(sk * 0x10000, 0x100000)
+
+    def test_strict_cross_pipe_silicon_hazards(self) -> None:
+        """Full-CFG Dijkstra check splitting FALU (FSEL/FMNMX/FSETP) from FMA:
+        - FALU -> ANY consumer >= 6c; any pipe_A != pipe_B >= 6c (incl. MIO data regs)
+        - same-pipe fixed-latency >= 4c; FP16x2/FP64 >= 9c; HMMA -> non-HMMA >= 30c
+        - F2F.F16.F32 >= 4c; PRED -> SEL >= 6c, PRED -> @P/BRA/FSEL >= 12c
+        - no_yield stall <= 6 (Law 1 strict legality)
+        """
+        _, _, hmma_k, _, _, _ = _ARTIFACTS
+
+        def _pipe(op: str) -> str:
+            if op.startswith(("LDG", "LDS", "STG", "STS", "SHFL", "S2R", "CS2R")):
+                return "MIO"
+            if op.startswith(("HADD2", "HMUL2", "HFMA2", "HSET2", "HMNMX2")):
+                return "FP16"
+            if op.startswith(("DMUL", "DADD", "DFMA")):
+                return "FP64"
+            if op.startswith("HMMA"):
+                return "HMMA"
+            if op.startswith(("FSEL", "FMNMX", "FSETP")):
+                return "FALU"
+            if op.startswith(("FADD", "FMUL", "FFMA")):
+                return "FMA"
+            if op.startswith("IMAD"):
+                return "IMAD"
+            if op.startswith(("IADD", "LOP", "SHF", "MOV", "SEL", "PRMT", "LEA", "ISETP", "R2P", "VOTE")):
+                return "INT"
+            if op.startswith(("MUFU", "F2F", "F2I", "I2F", "FRND", "POPC")):
+                return "XU_SFU"
+            if op.startswith(("BRA", "EXIT", "BAR", "NOP", "WARPSYNC", "MEMBAR", "ERRBAR", "CCTL")):
+                return "CTRL"
+            raise AssertionError(f"unclassified opcode: {op}")
+
+        def _req(prod_op: str, pp: str, cp: str, same_hmma_acc: bool) -> int:
+            if pp == "MIO":
+                return 0
+            if pp == "XU_SFU":
+                return 4 if prod_op.startswith("F2F.F16.F32") else 0
+            if pp == "HMMA":
+                return 0 if (cp == "HMMA" and same_hmma_acc) else 30
+            if pp in ("FP16", "FP64"):
+                return 9
+            if pp == "FALU":
+                return 6
+            if pp in ("FMA", "INT", "IMAD"):
+                return 6 if cp != pp else 4
+            return 0
+
+        for name in ("k_df2_swa_attn_b8_hmma_sm70", "k_df2_swa_attn_b8_hmma_red_sm70"):
+            insns = list(codec.instructions(hmma_k[name].code, base=0, arch="SM70"))
+            n = len(insns)
+            succs, meta = [], []
+            for idx, ins in enumerate(insns):
+                c = ins.control
+                if not c.yield_hint:
+                    self.assertLessEqual(c.stall, 6, f"{name} {ins.pc:#x}: no_yield stall={c.stall} > 6")
+                op = ins.form.name
+                ef = hazards.operands(ins)
+                w_r = {r for r in range(255) if (ef.writes >> r) & 1}
+                r_r = {r for r in range(255) if (ef.reads >> r) & 1}
+                w_p = {p for p in range(7) if (ef.writes >> (256 + p)) & 1}
+                r_p = {p for p in range(7) if (ef.reads >> (256 + p)) & 1}
+                acc = {r for r in range(255) if (ef.accumulator >> r) & 1}
+                non_acc = r_r - acc
+                if op.startswith("HMMA.884."):
+                    for key in ("A", "B"):
+                        rv = ins.values[key]
+                        if rv < 255:
+                            non_acc.update((rv, rv + 1))
+                is_pred = (ins.guard & 7) != 7
+                is_dead = ins.guard == 15
+                meta.append((ins.pc, op, _pipe(op), c.stall, w_r, r_r, w_p, r_p, acc, non_acc, is_pred, is_dead, ins.guard & 7))
+                sl = []
+                if op == "BRA" and not is_dead:
+                    tgt = ins.branch_target()
+                    if 0 <= tgt < n * 16 and tgt % 16 == 0:
+                        sl.append(tgt // 16)
+                if (op not in ("BRA", "EXIT") or ins.guard != 7) and idx + 1 < n:
+                    sl.append(idx + 1)
+                succs.append(sl)
+
+            viols = []
+            for pi in range(n):
+                pc, op, pp, st, w_r, _, w_p, _, _, _, _, dead, _ = meta[pi]
+                if dead:
+                    continue
+                lim = 32 if pp == "HMMA" else 14
+                for r in w_r:
+                    if pp == "MIO" or (pp == "XU_SFU" and not op.startswith("F2F.F16.F32")):
+                        continue
+                    dist: dict[int, int] = {}
+                    pq = [(max(st, 1), si) for si in succs[pi]]
+                    heapq.heapify(pq)
+                    while pq:
+                        d, ci = heapq.heappop(pq)
+                        if d >= lim or ci in dist:
+                            continue
+                        dist[ci] = d
+                        cpc, cop, cp, cst, cw, crr, _, _, cacc, cnonacc, cpred, cdead, _ = meta[ci]
+                        if not cdead:
+                            if r in crr:
+                                same_acc = pp == "HMMA" and cp == "HMMA" and r in cacc and r not in cnonacc
+                                req = _req(op, pp, cp, same_acc)
+                                if d < req:
+                                    viols.append(f"{pc:#x}({pp}:{op})->{cpc:#x}({cp}:{cop}) R{r} {d}c<{req}c")
+                            if not cpred and r in cw:
+                                continue
+                        for si in succs[ci]:
+                            if si not in dist:
+                                heapq.heappush(pq, (d + max(cst, 1), si))
+                for p in w_p:
+                    dist_p: dict[int, int] = {}
+                    pq_p = [(max(st, 1), si) for si in succs[pi]]
+                    heapq.heapify(pq_p)
+                    while pq_p:
+                        d, ci = heapq.heappop(pq_p)
+                        if d >= 14 or ci in dist_p:
+                            continue
+                        dist_p[ci] = d
+                        cpc, cop, cp, cst, _, _, cwp, crp, _, _, cpred, cdead, gp = meta[ci]
+                        if not cdead:
+                            if p in crp:
+                                preq = 6 if (cop == "SEL" and gp != p) else 12
+                                if d < preq:
+                                    viols.append(f"{pc:#x}({pp}:{op})->{cpc:#x}({cp}:{cop}) P{p} {d}c<{preq}c")
+                            if not cpred and p in cwp:
+                                continue
+                        for si in succs[ci]:
+                            if si not in dist_p:
+                                heapq.heappush(pq_p, (d + max(cst, 1), si))
+            self.assertEqual(viols, [], f"{name} strict cross-pipe violations: {viols}")
 
     def test_macro_prefix_and_spdx_hygiene(self) -> None:
         src = (REPO_ROOT / "engine" / "kernels" / "kernels_df2_swa_hmma_sm70.asm").read_text(encoding="utf-8")
