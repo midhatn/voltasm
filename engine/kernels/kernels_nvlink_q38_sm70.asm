@@ -18,11 +18,10 @@ k_nvlink_barrier_only:
     S_MEMBAR_ALL_SYS    CTRL_WAIT(2, 6)
     S_ERRBAR            CTRL_ALU(6)
     S_STG_E_STRONG_SYS  R2, R8, CTRL_ALU(6)
-.bo_spin:
-    S_LDG_E_STRONG_SYS  R9, R4, CTRL_WR(0, 4)
-    S_ISETP_U32_R       CMP_LT, P1, R9, R8, CTRL_WAIT_YLD(1, 13)
-    S_BRA               .bo_spin, PRED_P1, CTRL_ALU(5)
+    S_NVL_SPIN_WATCHDOG bo, .bo_ok, R4, R8, R9, R0, R6, R7, 4, 0, .bo_abort
+.bo_ok:
     S_CCTL_IVALL        CTRL_ALU(6)
+.bo_abort:
     S_EXIT              PRED_PT, CTRL_ALU(5)
     S_END_KERNEL
     S_PAD_256

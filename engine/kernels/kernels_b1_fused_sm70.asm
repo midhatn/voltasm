@@ -370,26 +370,21 @@ k_nvlink_ar_f32_res_rmsnorm_b8_sm70:
     S_LDG_E_128         R36, R10, 0,     CTRL_WR(3, 2)      ; self[0] (bar 3)
 
     ; 2. Fused NVLink Barrier Spin (tid == 0 polls local my_flag_va if P4)
-    S_BRA               .ar32_bar, PRED_NP4, CTRL_ALU(5)
+    S_BRA               .ar32_after_bar, PRED_NP4, CTRL_ALU(5)
     S_ISETP_U32_I       CMP_NE, P0, R0, 0, CTRL_YLD(13)
     S_BRA               .ar32_bar, PRED_P0, CTRL_ALU(5)
 
     S_MOV_C0            R50, 0x1a0, CTRL_ALU(6)             ; ar_slot_id
     S_IMAD_I            R50, R49, 128, R50, CTRL_ALU(6)     ; expected_step
 
-.ar32_spin:
-    S_LDG_E_STRONG_SYS  R51, R44, CTRL_WR(0, 4)
-    S_ISETP_U32_R       CMP_LT, P1, R51, R50, CTRL_WAIT_YLD(1, 13)
-    S_BRA               .ar32_bar, PRED_NP1, CTRL_ALU(5)
-    S_NOP               CTRL_YLD(15)
-    S_NOP               CTRL_YLD(15)
-    S_NOP               CTRL_YLD(15)
-    S_NOP               CTRL_YLD(15)
-    S_BRA               .ar32_spin, PRED_PT, CTRL_ALU(5)
+    S_NVL_SPIN_WATCHDOG ar32, .ar32_bar, R44, R50, R51, R40, R42, R43, 4, 1
 
 .ar32_bar:
     S_WARPSYNC_ALL      CTRL_ALU(6)
     S_BAR_SYNC          CTRL_ALU(6)
+    S_NVL_BAR_CHECK_ABORT ar32, R51, 12
+
+.ar32_after_bar:
 
     ; 3. Double-buffered FP32 AllReduce + in-place residual update:
     ;    Exact FP32 order: s = self + peer; X = X + s; STG [x_ptr] = X (bar 5).

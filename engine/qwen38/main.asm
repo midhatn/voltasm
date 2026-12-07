@@ -13,7 +13,8 @@ default rel
 
 %include "constants.inc"
 
-extern g_ctx, gg_encode_prompt, tok_write_stdout, g_gpu_poisoned
+extern g_ctx, gg_encode_prompt, tok_write_stdout, g_gpu_poisoned, g_nvl_abort_ptrs
+%define HAVE_NVL_ABORT_PTRS 1
 extern q38_gguf_load, q38_engine_init, q38_engine_reset, q38_forward_batch
 extern df2_gguf_load, q38_df2_ingest_tap_slice, q38_df2_begin_decode
 extern q38_df2_step, q38_df2_commit_meta, q38_df2_flush

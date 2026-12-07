@@ -2830,7 +2830,7 @@ bits 64
 default rel
 
 global _start
-global g_gpu, g_gpu1, g_peer_enabled, g_gpu_poisoned, g_gpu_wait_poll_fn
+global g_gpu, g_gpu1, g_peer_enabled, g_gpu_poisoned, g_gpu_wait_poll_fn, g_nvl_abort_ptrs
 global gpu_init, gpu_init_peer, gpu_set_active, gpu_get_fb_size, gpu_alloc, gpu_free
 global gpu_submit_compute, gpu_submit_copy, gpu_wait_u64, gpu_fill_qmd_base, gpu_dma_copy
 global sys_write_str, sys_print_u64, sys_print_hex64
@@ -2855,6 +2855,7 @@ g_decode_raw:       resd 1
 g_decode_compact:   resd 1
 alignb 8
 g_gpu_wait_poll_fn: resq 1
+g_nvl_abort_ptrs:   resq 2
 g_dma_calls:        resd 1
 g_dma_fail_on:      resd 1
 g_out_ptr:          resq 1
