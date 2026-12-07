@@ -41,7 +41,8 @@ KERNEL_SRCS := \
 	engine/kernels/kernels_batched_decode_sm70.asm \
 	engine/kernels/kernels_loop_adapter_sm70.asm \
 	engine/kernels/kernels_v100_ext_sm70.asm \
-	engine/kernels/kernels_df2_retrieve_sm70.asm
+	engine/kernels/kernels_df2_retrieve_sm70.asm \
+	engine/kernels/kernels_fa2_q8_prefill_sm70.asm
 
 COMMON_OBJS := \
 	$(BUILD)/nvrm.o \
@@ -162,7 +163,8 @@ emu-ci: $(BUILD)/kernels_all_q38.o
 		tests/test_joint_spec_runtime.py \
 		tests/test_ev_tau.py \
 		tests/test_ops_qa_gate.py \
-		tests/test_serve_concurrent.py
+		tests/test_serve_concurrent.py \
+		tests/test_fa2_q8_prefill.py
 
 audit-cpu: $(BUILD)/kernels_all_q38.o voltasm
 	$(PYTHON) -B toolchain/sass.py verify --arch SM70 $(BUILD)/kernels_all_q38.o
