@@ -17,14 +17,7 @@ KERNEL_SRCS := \
 	engine/kernels/kernels_gemm_f16_128x128_4w_sm70.asm \
 	engine/kernels/kernels_qwen38_sm70.asm \
 	engine/kernels/kernels_nvlink_q38_sm70.asm \
-	engine/kernels/kernels_gdn_wy_sm70.asm \
-	engine/kernels/kernels_gemm_streamk_sm70.asm \
-	engine/kernels/kernels_fa2_256_sm70.asm \
-	engine/kernels/kernels_gdn_ab_hmma_sm70.asm \
-	engine/kernels/kernels_gemm_f16_128x256_sm70.asm \
 	engine/kernels/kernels_gdn_nvlink_sm70.asm \
-	engine/kernels/kernels_gemm_fused_dq_sm70.asm \
-	engine/kernels/kernels_gemm_fused_128x256_sm70.asm \
 	engine/kernels/kernels_dflash2_sm70.asm \
 	engine/kernels/kernels_nongemm_fused_sm70.asm \
 	engine/kernels/kernels_nvlink_overlap_sm70.asm \

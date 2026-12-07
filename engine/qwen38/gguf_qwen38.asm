@@ -52,9 +52,6 @@ global q38_gpu_layers, q38_gpu_embd, q38_gpu_out_norm, q38_gpu_lmhead
 %define QT_Q5K_CP           105                 ; Q21 Compact-Planar Q5_K (192 B/SB = 0.750 B/wt)
 %define QT_Q6K_CP           106                 ; Q21 Compact-Planar Q6_K (224 B/SB = 0.875 B/wt)
 %define QT_Q8_0_CP          107                 ; Q22d+ RD32 Q8_0 (272 B/SB = 1088 B/sub, 0 extra VRAM!)
-%define QT_Q5K_4K_F32 113       ; Track A/AxB Method B repacked Q5_K (4096 B / 128x32 tile)
-%define QT_Q6K_4K_F32 114       ; Track A/AxB Method B repacked Q6_K (4096 B / 128x32 tile)
-%define QT_Q5K_Q6FMT  115       ; Track AxB Q5_K packed in Q6 5+5+5+1 layout for unified Mixed Dual-GEMM
 %define QT_Q5K_SOA16       116  ; P1-1 SOA16 repacked Q5_K (2048 B / 64x32 sub-tile)
 %define QT_Q6K_SOA16       117  ; P1-1 SOA16 repacked Q6_K (2048 B / 64x32 sub-tile)
 %define QT_Q5K_Q6FMT_SOA16 118  ; P1-1 SOA16 Q5_K in Q6 5+5+5+1 layout
@@ -869,11 +866,13 @@ decide_target_qt:
     ret
 %endif
 .dtq_repack:
+    test    ecx, SH_P1_SOA16
+    jz      .dtq_raw
     cmp     eax, QT_Q5_K
     jne     .dtq_ret_q6
     ; For mixed FFN Dual-GEMM layers (SL_FFN_GATE qtype != SL_FFN_UP qtype), repack Q5_K
-    ; into Q6-compatible 6-bit layout (QT_Q5K_Q6FMT=115, 0.000e+00 FP32 bit-exact!) so
-    ; ALL 8 warps execute ONE single 11.61 KiB K-loop with ZERO L0 I-Cache thrash!
+    ; into Q6-compatible SOA16 6-bit layout (QT_Q5K_Q6FMT_SOA16=118, bit-exact FP32) so
+    ; ALL 8 warps execute ONE single K-loop with ZERO L0 I-Cache thrash!
     test    ecx, SH_TAB_DUAL
     jz      .dtq_ret_q5
     test    r9, r9
@@ -881,18 +880,13 @@ decide_target_qt:
     mov     edx, [r9 + SL_FFN_GATE*HDESC_SIZE + HDESC_QTYPE]
     cmp     edx, [r9 + SL_FFN_UP*HDESC_SIZE + HDESC_QTYPE]
     je      .dtq_ret_q5
-    mov     eax, QT_Q5K_Q6FMT
-    jmp     .dtq_chk_soa16
+    mov     eax, QT_Q5K_Q6FMT_SOA16
+    ret
 .dtq_ret_q5:
-    mov     eax, QT_Q5K_4K_F32
-    jmp     .dtq_chk_soa16
+    mov     eax, QT_Q5K_SOA16
+    ret
 .dtq_ret_q6:
-    mov     eax, QT_Q6K_4K_F32
-.dtq_chk_soa16:
-    test    ecx, SH_P1_SOA16
-    jz      .dtq_soa_done
-    add     eax, 3
-.dtq_soa_done:
+    mov     eax, QT_Q6K_SOA16
     ret
 .dtq_raw:
     ret
@@ -1541,7 +1535,7 @@ upload_tensor:
     shr     r9d, 1                              ; col-sharded: K_loc = K / 2
 .rp_dims_ok:
     mov     edi, [rsp + 0]                      ; rank
-    mov     esi, [rsp + 32]                     ; target_qt (QT_Q5K_4K_F32 / QT_Q6K_4K_F32)
+    mov     esi, [rsp + 32]                     ; target_qt (QT_*_SOA16 / QT_*_CP)
     mov     rdx, [rsp + 48]                     ; dst_4k_va = perm_va
     mov     rcx, [rsp + 56]                     ; src_raw_va = act_va
     call    q38_repack_tensor

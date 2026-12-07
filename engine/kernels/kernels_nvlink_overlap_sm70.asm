@@ -42,6 +42,12 @@ global k_nvlink_rs_f16_res_rmsnorm_f16_sp256_b1_sm70
 %define F32_INV_5120        0x394ccccd  ; 1.0f / 5120.0f
 %endif
 
+; STG.E.EF.128.SYS [Ra + imm24], Rb (hoisted from retired kernels_gemm_f16_128x256_sm70.asm)
+%macro S_STG_E_EF_128 4-5 PRED_PT
+    dq (0x0386 | (((%5) & 15) << 12) | (((%1) & 255) << 24) | (((%3) & 255) << 32) | (((%2) & 0xffffff) << 40))
+    dq (0x000000000000ed00 | (%4))
+%endmacro
+
 ; Match live Track C peer NVLink load cache/ordering switch (-DAR_STRONG_PEER)
 %ifndef P2_AR_PEER_LDG128_DEFINED
 %define P2_AR_PEER_LDG128_DEFINED

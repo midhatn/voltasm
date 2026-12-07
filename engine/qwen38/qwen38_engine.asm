@@ -69,39 +69,24 @@ extern k_swiglu_batch_f16_q38
 extern k_delta128_prefill_sm70
 
 extern k_rmsnorm_swiglu_heads_f16_q38
-extern k_qk_norm_rope_kv_256_batch_q38, k_attn_gate_256_hmma_sm70
+extern k_qk_norm_rope_kv_256_batch_q38
 
 extern k_argmax_p2_q38
 
 extern k_nvlink_barrier_only
 
-extern k_alpha_beta_hmma_sm70
-
-extern k_gdn_wy_prep_32_sm70
-
-extern k_gemm_f16_128x128_4w_streamk_sm70, k_streamk_fixup_sm70
-extern k_gemm_f16_128x256_8w_hsk_sm70, k_streamk_fixup_128x256_sm70
-
-extern k_gdn_wy_recur_32_v2_sm70, k_conv4_silu_l2_fused_q38
+extern k_conv4_silu_l2_fused_q38
 extern k_nvlink_ar_f16_res_rmsnorm_f16_v2_640, k_nvlink_allreduce_batch_add_v2
 
-extern k_rmsnorm_swiglu_heads_4w_f16_q38
-extern k_repack_q5k_4k_f32_sm70, k_repack_q5k_q6fmt_4k_f32_sm70, k_repack_q6k_4k_f32_sm70
-extern k_gemm_q5k_4k_f32_streamk_sm70
-
-extern k_gemm_q6k_4k_f32_streamk_sm70
-
-extern k_gemm_q5k_128x256_8w_hsk_sm70, k_gemm_q6k_128x256_8w_hsk_sm70
 extern k_nvlink_ar_f16_res_rmsnorm_b8_sm70
-extern k_gemv_bn8_hmma_q5k_4k_f32_sm70, k_gemv_bn8_hmma_q6k_4k_f32_sm70
-extern k_gemv_bn8_hmma_q5k_q6fmt_4k_f32_sm70, k_gemv_bn8_hmma_f16_sm70
+extern k_gemv_bn8_hmma_f16_sm70
 extern k_bn8_splitk_reduce_sm70
 extern k_argmax_b8_reduce_sm70
 
 extern k_attn_gate_256_splitk_b8_sm70, k_attn_gate_256_splitk_red_sm70
 
 extern k_conv4_silu_spec_q38, k_l2_norm_qk_spec_q38
-extern k_delta128_commit_and_verify_sm70, k_delta128_flush_tail_sm70
+extern k_delta128_flush_tail_sm70
 extern k_repack_q8_0_planar_sm70, k_df2_gemm_q8_0_q8_1_b8_sm70
 extern k_df2_ar_conv_res_norm_f32_sm70, k_df2_conv_prepare_q8_sm70
 extern k_df2_qk_norm_rope_ring_sm70
@@ -109,17 +94,12 @@ extern k_df2_far_store_int8_sm70, k_df2_far_update_ksum_sm70
 extern k_df2_far_score_chunks_sm70, k_df2_far_topk_chunks_sm70, k_df2_far_gather_rope_sm70
 
 extern k_df2_swiglu_q8_1_sm70, k_df2_quant_f32_to_q8_1_sm70
-extern k_gdn_ab_f16_sk10_sm70, k_ab_gates_sk10_reduce_sm70, k_alpha_beta_b8_f16_sm70
+extern k_gdn_ab_f16_sk10_sm70, k_ab_gates_sk10_reduce_sm70
 extern k_kv_norm_rope_256_sm70, k_attn_gate_256_fa2_v2_32_sm70, k_attn_gate_256_fa2_q8_32_sm70
 extern k_nvlink_ar_last_tok_f32_sm70, k_nvlink_rs_f16_res_rmsnorm_f16_sp256_b1_sm70, k_df2_l33_sp_tap_copy_sm70
 
 extern k_repack_q5k_soa16_sm70, k_repack_q6k_soa16_sm70, k_repack_q5k_q6fmt_soa16_sm70
-extern k_gemm_f16_256x128_8w_dp_sm70, k_gemm_q5k_soa16_256x128_8w_dp_sm70, k_gemm_q6k_soa16_256x128_8w_dp_sm70
-extern k_gemm_mixed_soa16_256x128_8w_hsk_sm70
-extern k_dual_gemm_f16_256x128_8w_hsk_swiglu_sm70, k_dual_gemm_q5k_soa16_256x128_8w_hsk_swiglu_sm70
-extern k_dual_gemm_q6k_soa16_256x128_8w_hsk_swiglu_sm70, k_dual_gemm_mixed_soa16_256x128_8w_hsk_swiglu_sm70
-extern k_gemm_q5k_soa16_128x128_4w_sm70, k_gemm_q6k_soa16_128x128_4w_sm70
-extern k_gemm_q5k_soa16_streamk_sm70, k_gemm_q6k_soa16_streamk_sm70
+extern k_gemm_f16_256x128_8w_dp_sm70
 extern k_gemv_bn8_hmma_q5k_soa16_sm70, k_gemv_bn8_hmma_q6k_soa16_sm70, k_gemv_bn8_hmma_q5k_q6fmt_soa16_sm70
 extern k_df2_swa_attn_b8_splitk_sm70, k_df2_swa_attn_b8_splitk_red_sm70
 extern k_q19_repack_q6k_planar_sm70, k_lmhead_b8_hmma_planar_q6k_sm70, k_q19_f32_to_f16_5120_sm70
@@ -218,9 +198,6 @@ global q38_print_profile
 %define QT_Q5K_CP           105                 ; Q21 Compact-Planar Q5_K (192 B/SB = 0.750 B/wt)
 %define QT_Q6K_CP           106                 ; Q21 Compact-Planar Q6_K (224 B/SB = 0.875 B/wt)
 %define QT_Q8_0_CP          107                 ; Q22d+ RD32 Q8_0 (272 B/SB = 1088 B/sub)
-%define QT_Q5K_4K_F32       113                 ; Track A/AxB Method B repacked Q5_K (4096 B/tile)
-%define QT_Q6K_4K_F32       114                 ; Track A/AxB Method B repacked Q6_K (4096 B/tile)
-%define QT_Q5K_Q6FMT        115                 ; Track AxB Q5_K in Q6 layout (4096 B/tile, unified mixed dual)
 %define QT_Q5K_SOA16        116                 ; P1-1 SOA16 repacked Q5_K (2048 B/64x32 sub-tile)
 %define QT_Q6K_SOA16        117                 ; P1-1 SOA16 repacked Q6_K (2048 B/64x32 sub-tile)
 %define QT_Q5K_Q6FMT_SOA16  118                 ; P1-1 SOA16 Q5_K in Q6 layout (2048 B/64x32 sub-tile)
@@ -264,34 +241,8 @@ global q38_print_profile
 %ifndef BN8_SK_MODE
 %define BN8_SK_MODE         10                           ; 1=sk1, 2=sk2, 3=adaptive(512->8,<=6144->4,8704->2), 4=sk4, 5=aggr
 %endif
-%ifndef B8_ATTN_HMMA
-%define B8_ATTN_HMMA        0                           ; 0=k_attn_gate_256_batch_f16_q38, 1=k_attn_gate_256_hmma_sm70
-%endif
-%ifndef B8_NORM_4W
-%define B8_NORM_4W          0                           ; 0=24-CTA 1w rmsnorm_swiglu_heads, 1=6-CTA 4w
-%endif
-%ifndef B8_AB_HMMA
-%define B8_AB_HMMA          0
-%endif
 %ifndef BN8_LM_GRID
 %define BN8_LM_GRID         640                        ; LM-head CTAs (multiple of 80 SMs, partials in 10 MiB ACT_SK_OFF!)
-%endif
-%ifndef Q20_H884
-%define Q20_H884            1                           ; Q20 Part A: native HMMA.884.F16.F16 on 128 RMSNorm'd GEMMs
-%endif
-%ifndef Q20_GDN_F16
-%define Q20_GDN_F16         1                           ; Q20 Part B: FP16 GDN intermediates (buf_a/b/c/y, prefill B>=9)
-%endif
-%ifndef Q20_OUT_H884
-%define Q20_OUT_H884        1                           ; Q20 Bonus: h884 on 48x gdn_out + 16x att_o (K=3072)
-%endif
-%ifndef Q20_DOWN_H884
-%define Q20_DOWN_H884       1                           ; Q20 Bonus: h884 on 64x ffn_down (K=8704)
-%endif
-%ifndef Q23_FUSED_GDN
-%define Q23_FUSED_GDN       1                           ; Q23 M6-Lite: 1-QMD fused 48L GDN decode (-144/-192 QMDs)
-%elifempty Q23_FUSED_GDN
-%define Q23_FUSED_GDN       1                           ; allow bare -DQ23_FUSED_GDN as well as -DQ23_FUSED_GDN=1/0
 %endif
 %define PROG_ARENA_BYTES    0x300000                    ; 3 MiB SASS program buffer (Q18+Q19+Q20 headroom)
 
@@ -309,15 +260,9 @@ global q38_print_profile
 %define PT_GRID_Y_CEIL8     11
 %define PT_GDN_BYPASS_TAIL  12
 %define PT_GDN_BYPASS_WY    13
-%define PT_DP_256_OR_128     14 ; B<=256 -> F16 128x128_4w (40/80 CTAs); B>256 -> F16 128x256_8w!
-%define PT_HSK_256_OR_Q6     15 ; B<=64  -> F16 160-CTA 128x128 SK;      B>64  -> F16  80-CTA 128x256 HSK!
 %define PT_GRID_Y_CEIL32     16 ; C3: grid_y = ceil(B / 32)
 %define PT_FD_Q8_IDP4A       17 ; Q8_0_64 IDP4A 3-CTA/SM: gx=ceil(B/2), gz=sk, c0[0x198]=sk ({80,60,40,30})
 %define PT_FD_Q8_RED         18 ; Q8_0_64 LSE reduce partner: gy=B, c0[0x180]=sk ({80,60,40,30})
-%define PT_DP_Q5K_256_OR_128 32 ; B<=256 -> Q5K 128x128_4w; B>256 -> Q5K 128x256_8w (same 4K tiles)!
-%define PT_DP_Q6K_256_OR_128 33 ; B<=256 -> Q6K 128x128_4w; B>256 -> Q6K 128x256_8w (same 4K tiles)!
-%define PT_HSK_Q5K_256_OR_Q6 34 ; B<=64  -> Q5K 160-CTA SK; B>64  -> Q5K  80-CTA HSK (same 4K tiles)!
-%define PT_HSK_Q6K_256_OR_Q6 35 ; B<=64  -> Q6K 160-CTA SK; B>64  -> Q6K  80-CTA HSK (same 4K tiles)!
 
 ; Per-GPU engine state struct (256 bytes per rank)
 %define G_PROG_VA           0
@@ -1380,21 +1325,6 @@ q38_repack_tensor:
     mov     rbx, [r12 + G_QMD_VA]
 
     mov     eax, [rsp + 4]
-    cmp     eax, QT_Q5K_4K_F32
-    jne     .rp_chk_q6
-    lea     rsi, [rel k_repack_q5k_4k_f32_sm70]
-    jmp     .rp_got_k
-.rp_chk_q6:
-    cmp     eax, QT_Q6K_4K_F32
-    jne     .rp_chk_q56
-    lea     rsi, [rel k_repack_q6k_4k_f32_sm70]
-    jmp     .rp_got_k
-.rp_chk_q56:
-    cmp     eax, QT_Q5K_Q6FMT
-    jne     .rp_chk_s5
-    lea     rsi, [rel k_repack_q5k_q6fmt_4k_f32_sm70]
-    jmp     .rp_got_k
-.rp_chk_s5:
     cmp     eax, QT_Q5K_SOA16
     jne     .rp_chk_s6
     lea     rsi, [rel k_repack_q5k_soa16_sm70]
@@ -1464,21 +1394,15 @@ q38_repack_tensor:
     mov     [rbx + 20*4], eax
     mov     dword [rbx + 11*4], QMD_DW11_SYSMEMBAR
 
-    cmp     dword [rsp + 4], QT_Q5K_4K_F32
+    cmp     dword [rsp + 4], QT_Q5K_SOA16
     jb      .rp_cp_grid
     mov     eax, [rsp + 24]
-    cmp     dword [rsp + 4], QT_Q5K_SOA16
-    jae     .rp_gx_soa16
-    shr     eax, 7
-    jmp     .rp_gx_set
-.rp_gx_soa16:
     shr     eax, 6
-.rp_gx_set:
     mov     [rbx + 12*4], eax
     mov     eax, [rsp + 28]
     shr     eax, 5
     mov     [rbx + 13*4], eax
-    mov     ecx, [rsp + 28]                     ; cbuf0[0x170] = K (4K / SOA16)
+    mov     ecx, [rsp + 28]                     ; cbuf0[0x170] = K (SOA16)
     jmp     .rp_grid_done
 .rp_cp_grid:
     cmp     dword [rsp + 4], QT_Q8_0_CP
@@ -1734,7 +1658,7 @@ emit_dq_and_gemm:
     je      .chk_rd32_skip
     cmp     eax, QT_I8G64_RD32
     je      .chk_rd32_skip
-    cmp     eax, QT_Q5K_4K_F32
+    cmp     eax, QT_Q5K_SOA16
     jb      .do_dequant
     cmp     eax, QT_Q5K_Q6FMT_SOA16
     jbe     .skip_dq
@@ -1766,191 +1690,9 @@ emit_dq_and_gemm:
     mov     r14, rax                            ; save dq_qmd (optional prof)
 
 .after_dq:
-    ; 2. Emit Stream-K 160-CTA GEMM+Fixup (K==5120 && M!=5120 && M>=128), 128x128, or 64x64
+    ; 2. Emit 80-CTA HSK HMMA.884.F16.F16 GEMM (all callers pass M=5120, K in {3072, 8704}) or 64x64 fallback
     cmp     dword [rsp + 24], 128
     jb      .use_gemm_64
-    cmp     dword [rsp + 36], QT_VFP6_RD32
-    je      .use_gemm_128_rd32
-    cmp     dword [rsp + 36], QT_I8G64_RD32
-    je      .use_gemm_128_rd32
-    cmp     dword [rsp + 28], 5120
-    jne     .use_gemm_128
-    cmp     dword [rsp + 24], 5120
-    je      .use_gemm_128
-
-    ; Keep att_k/att_v (M == 512) on Q6 128x128 Stream-K (4 M-tiles vs 2 M-tiles)
-    cmp     dword [rsp + 24], 512
-    je      .use_q6_sk
-
-    ; 2a. Track AxB / Phase B2: Two-Phase Hybrid Stream-K 80-CTA 128x256 8-Warp GEMM
-    ;     (Fused Q5K / Q6K / FP16 share exact cbuf0 ABI and k_streamk_fixup_128x256_sm70!)
-    mov     eax, [rsp + 36]
-    cmp     eax, QT_Q5K_SOA16
-    jae     .use_q6_sk                          ; SOA16 weights use k_gemm_q{5,6}k_soa16_streamk_sm70 (never F16 128x256!)
-    cmp     eax, QT_Q5K_4K_F32
-    je      .hsk_q5
-    cmp     eax, QT_Q6K_4K_F32
-    je      .hsk_q6
-    lea     rsi, [rel k_gemm_f16_128x256_8w_hsk_sm70]
-    jmp     .hsk_emit
-.hsk_q5:
-    lea     rsi, [rel k_gemm_q5k_128x256_8w_hsk_sm70]
-    jmp     .hsk_emit
-.hsk_q6:
-    lea     rsi, [rel k_gemm_q6k_128x256_8w_hsk_sm70]
-.hsk_emit:
-    push    qword 0xc400
-    mov     edx, 80                             ; fixed 80 CTAs = 1 CTA/SM = 1.000 wave!
-    mov     ecx, 1
-    mov     r8d, 256
-    mov     r9d, 255
-    call    emit_qmd
-    add     rsp, 8
-    mov     rbp, rax                            ; save Q_hsk ptr (Q_fix is ALWAYS [rbp + QSLOT_STRIDE]!)
-    mov     rcx, [rsp + 8]
-    mov     [rdx + 0x160], rcx                  ; Y_va
-    mov     rcx, [rsp + 40]
-    mov     [rdx + 0x168], rcx                  ; W_va (permanent FP16 or G_WF16_VA)
-    mov     rcx, [rsp + 16]
-    mov     [rdx + 0x170], rcx                  ; X_va
-    mov     rcx, [r12 + G_ACT_VA]
-    add     rcx, ACT_STATE_OFF
-    mov     [rdx + 0x178], rcx                  ; state_va
-    mov     ecx, [rsp + 24]
-    mov     [rdx + 0x180], ecx                  ; M
-    mov     ecx, [rsp + 28]
-    mov     [rdx + 0x184], ecx                  ; K (5120)
-    shl     ecx, 1
-    mov     [rdx + 0x188], ecx                  ; W_row_stride (10240)
-    mov     dword [rdx + 0x18c], 0              ; add_res = 0
-    mov     ecx, [rsp + 32]
-    mov     [rdx + 0x190], ecx                  ; ldY
-    mov     rcx, [r12 + G_ACT_VA]
-    add     rcx, ACT_SK_OFF
-    mov     [rdx + 0x198], rcx                  ; sk_va
-
-    ; 2b. Phase B2: Deterministic coalesced 128x256 HSK fixup (grid=(M/32, ceil(B/128), 1), block=256)
-    mov     edx, [rsp + 24]
-    shr     edx, 5                              ; M / 32 (8 CTAs per 128x256 tile: 2 halves x 4 row-subs!)
-    push    qword 0x400
-    lea     rsi, [rel k_streamk_fixup_128x256_sm70]
-    mov     ecx, 4                              ; patched dynamically to ceil(B/128)!
-    mov     r8d, 256
-    mov     r9d, 64                             ; R0..R57 <= R61 (Volta reserves top 2 regs!)
-    call    emit_qmd
-    add     rsp, 8
-    mov     rcx, [rsp + 8]
-    mov     [rdx + 0x160], rcx                  ; Y_va
-    mov     rcx, [r12 + G_ACT_VA]
-    add     rcx, ACT_SK_OFF
-    mov     [rdx + 0x168], rcx                  ; sk_va
-    mov     rcx, [r12 + G_ACT_VA]
-    add     rcx, ACT_STATE_OFF
-    mov     [rdx + 0x170], rcx                  ; state_va
-    mov     ecx, [rsp + 24]
-    mov     [rdx + 0x178], ecx                  ; M
-    mov     ecx, [rsp + 32]
-    mov     [rdx + 0x17c], ecx                  ; ldY
-    mov     ecx, [rsp + 28]
-    mov     [rdx + 0x180], ecx                  ; K (generalized for any K % 32 == 0!)
-    mov     r15, rax                            ; mark_prof covers Stream-K + fixup!
-    mov     rdi, rbp                            ; patch Q_hsk + adjacent Q_fix!
-    mov     eax, [rsp + 36]
-    mov     esi, PT_HSK_256_OR_Q6
-    cmp     eax, QT_Q5K_4K_F32
-    jne     .hsk_chk_p6
-    mov     esi, PT_HSK_Q5K_256_OR_Q6
-    jmp     .hsk_addp
-.hsk_chk_p6:
-    cmp     eax, QT_Q6K_4K_F32
-    jne     .hsk_addp
-    mov     esi, PT_HSK_Q6K_256_OR_Q6
-.hsk_addp:
-    call    add_patch
-    jmp     .gemm_done
-
-.use_q6_sk:
-    ; Q6 / P1 SOA16 160-CTA 128x128 Stream-K (retained for M == 512 att_k/att_v!)
-    mov     eax, [rsp + 36]
-    cmp     eax, QT_Q5K_SOA16
-    je      .q6sk_s5
-    cmp     eax, QT_Q6K_SOA16
-    je      .q6sk_s6
-    cmp     eax, QT_Q5K_4K_F32
-    je      .q6sk_q5
-    cmp     eax, QT_Q6K_4K_F32
-    je      .q6sk_q6
-    lea     rsi, [rel k_gemm_f16_128x128_4w_streamk_sm70]
-    jmp     .q6sk_emit
-.q6sk_s5:
-    lea     rsi, [rel k_gemm_q5k_soa16_streamk_sm70]
-    jmp     .q6sk_emit
-.q6sk_s6:
-    lea     rsi, [rel k_gemm_q6k_soa16_streamk_sm70]
-    jmp     .q6sk_emit
-.q6sk_q5:
-    lea     rsi, [rel k_gemm_q5k_4k_f32_streamk_sm70]
-    jmp     .q6sk_emit
-.q6sk_q6:
-    lea     rsi, [rel k_gemm_q6k_4k_f32_streamk_sm70]
-.q6sk_emit:
-    push    qword 0x8000
-    mov     edx, 160                            ; fixed 160 CTAs = 2 CTAs/SM = 1.000 wave!
-    mov     ecx, 1
-    mov     r8d, 128
-    mov     r9d, 255
-    call    emit_qmd
-    add     rsp, 8
-    mov     rcx, [rsp + 8]
-    mov     [rdx + 0x160], rcx                  ; Y_va
-    mov     rcx, [rsp + 40]
-    mov     [rdx + 0x168], rcx                  ; W_va (permanent FP16 or G_WF16_VA)
-    mov     rcx, [rsp + 16]
-    mov     [rdx + 0x170], rcx                  ; X_va
-    mov     rcx, [r12 + G_ACT_VA]
-    add     rcx, ACT_STATE_OFF
-    mov     [rdx + 0x178], rcx                  ; state_va
-    mov     ecx, [rsp + 24]
-    mov     [rdx + 0x180], ecx                  ; M
-    mov     ecx, [rsp + 28]
-    mov     [rdx + 0x184], ecx                  ; K (5120)
-    shl     ecx, 1
-    mov     [rdx + 0x188], ecx                  ; W_row_stride (10240)
-    mov     dword [rdx + 0x18c], 0              ; add_res = 0
-    mov     ecx, [rsp + 32]
-    mov     [rdx + 0x190], ecx                  ; ldY
-    mov     rcx, [r12 + G_ACT_VA]
-    add     rcx, ACT_SK_OFF
-    mov     [rdx + 0x198], rcx                  ; sk_va
-
-    ; Deterministic coalesced Q6 Stream-K fixup (grid=(M/32, ceil(B/128), 1), block=256)
-    mov     edx, [rsp + 24]
-    shr     edx, 5                              ; M / 32 (4 CTAs per 128x128 tile!)
-    push    qword 0x400
-    lea     rsi, [rel k_streamk_fixup_sm70]
-    mov     ecx, 4                              ; patched dynamically to ceil(B/128)!
-    mov     r8d, 256
-    mov     r9d, 64                             ; R0..R47 (Volta reserves top 2 regs!)
-    call    emit_qmd
-    add     rsp, 8
-    mov     rcx, [rsp + 8]
-    mov     [rdx + 0x160], rcx                  ; Y_va
-    mov     rcx, [r12 + G_ACT_VA]
-    add     rcx, ACT_SK_OFF
-    mov     [rdx + 0x168], rcx                  ; sk_va
-    mov     rcx, [r12 + G_ACT_VA]
-    add     rcx, ACT_STATE_OFF
-    mov     [rdx + 0x170], rcx                  ; state_va
-    mov     ecx, [rsp + 24]
-    mov     [rdx + 0x178], ecx                  ; M
-    mov     ecx, [rsp + 32]
-    mov     [rdx + 0x17c], ecx                  ; ldY
-    mov     r15, rax                            ; mark_prof covers Stream-K + fixup!
-    mov     rdi, rax
-    mov     esi, PT_GRID_Y_CEIL128
-    call    add_patch
-    jmp     .gemm_done
-
 .use_gemm_128:
 .use_gemm_128_rd32:
     mov     eax, [rsp + 36]
@@ -1972,20 +1714,8 @@ emit_dq_and_gemm:
     add     rsp, 8
     jmp     .h884_fill_cbuf
 .use_gemm_128_std:
-%if Q20_OUT_H884 || Q20_DOWN_H884
-    ; Q20 Bonus: dispatch k_gemm_mixed_soa16_256x128_8w_hsk_h884_sm70 (80-CTA HSK, 1.0 wave @ B=512, 2-way SK @ B<=256!)
-%if Q20_OUT_H884 && !Q20_DOWN_H884
-    cmp     dword [rsp + 28], 3072
-    jne     .dp256_s884_fallback
-%elif !Q20_OUT_H884 && Q20_DOWN_H884
-    cmp     dword [rsp + 28], FFN_LOCAL
-    jne     .dp256_s884_fallback
-%endif
+    ; Dispatch k_gemm_mixed_soa16_256x128_8w_hsk_h884_sm70 (80-CTA HSK, 1.0 wave @ B=512, 2-way SK @ B<=256!)
     EMIT_Q  k_gemm_mixed_soa16_256x128_8w_hsk_h884_sm70, 80, 1, 256, 192, 0xc400
-    jmp     .h884_fill_cbuf
-%else
-    jmp     .dp256_s884_fallback
-%endif
 .h884_fill_cbuf:
     mov     rcx, [rsp + 8]
     mov     [rdx + 0x160], rcx                  ; Y0_va
@@ -2036,69 +1766,6 @@ emit_dq_and_gemm:
     mov     dword [rdx + 0x1f0], 0              ; ag_slot_k = 0
     mov     dword [rdx + 0x1f4], 0              ; my_rank = 0
     mov     r15, rax
-    jmp     .gemm_done
-.dp256_s884_fallback:
-
-    ; P1-1/P1-2: 8-Warp 256(N)x128(M) DP GEMM (M == 5120 -> 40*ceil(B/256) = 80 CTAs @ B=512; B<=384 guard!)
-    mov     eax, [rsp + 36]
-    cmp     eax, QT_Q5K_SOA16
-    je      .dp256_q5
-    cmp     eax, QT_Q6K_SOA16
-    je      .dp256_q6
-    lea     rsi, [rel k_gemm_f16_256x128_8w_dp_sm70]
-    jmp     .dp256_emit
-.dp256_q5:
-    lea     rsi, [rel k_gemm_q5k_soa16_256x128_8w_dp_sm70]
-    jmp     .dp256_emit
-.dp256_q6:
-    lea     rsi, [rel k_gemm_q6k_soa16_256x128_8w_dp_sm70]
-.dp256_emit:
-    mov     ecx, [rsp + 24]                     ; M
-    shr     ecx, 7                              ; grid_y = M / 128 (40 @ M=5120, swizzle_xy=1!)
-    push    qword 0xc400                        ; smem = 0xC400 (uniform smem_cfg=0x11 64KB!)
-    mov     edx, 2                              ; grid_x = ceil(B/256) (patched dynamically!)
-    mov     r8d, 256                            ; block_x = 256 (8 warps, 1 CTA/SM!)
-    mov     r9d, 255                            ; regs = 255 (1 CTA/SM = 65536 regs/SM!)
-    call    emit_qmd
-    add     rsp, 8
-    mov     rcx, [rsp + 8]
-    mov     [rdx + 0x160], rcx
-    mov     rcx, [rsp + 40]
-    mov     [rdx + 0x168], rcx
-    mov     rcx, [rsp + 16]
-    mov     [rdx + 0x170], rcx
-    mov     rcx, [r12 + G_ACT_VA]
-    add     rcx, ACT_STATE_OFF
-    mov     [rdx + 0x178], rcx
-    mov     ecx, [rsp + 24]
-    mov     [rdx + 0x180], ecx
-    mov     ecx, [rsp + 28]
-    mov     [rdx + 0x184], ecx
-    shl     ecx, 1
-    mov     [rdx + 0x188], ecx
-    mov     dword [rdx + 0x18c], 0
-    mov     ecx, [rsp + 32]
-    mov     [rdx + 0x190], ecx
-    mov     dword [rdx + 0x194], 1              ; swizzle_xy = 1 (ctaid.x=bn, ctaid.y=bm!)
-    mov     dword [rdx + 0x1b0], 0              ; bm_split1 = 0 (unfused! gpu_fill_qmd_base does NOT zero cbuf0!)
-    mov     dword [rdx + 0x1b4], 0              ; bm_split2 = 0
-    mov     dword [rdx + 0x1cc], 0              ; qt_packed = 0 (use kernel default qtype!)
-    mov     r15, rax
-    mov     rdi, rax
-    mov     eax, [rsp + 36]
-    mov     esi, PT_DP_256_OR_128               ; runtime B<=384 occupancy/padding guard!
-    cmp     eax, QT_Q5K_SOA16
-    jne     .dp256_chk_p6
-    mov     esi, PT_DP_Q5K_256_OR_128
-    jmp     .dp256_addp
-.dp256_chk_p6:
-    cmp     eax, QT_Q6K_SOA16
-    jne     .dp256_addp
-    mov     esi, PT_DP_Q6K_256_OR_128
-.dp256_addp:
-    call    add_patch
-    mov     ecx, [rsp + 24]                     ; static M -> host-cached g_patch_arr[+12] (0 BAR1 reads!)
-    mov     [rdx + 12], ecx
     jmp     .gemm_done
 
 .use_gemm_64:
@@ -2175,12 +1842,6 @@ emit_bn8_gemm:
 
     cmp     eax, QT_F16
     je      .bn8_f16
-    cmp     eax, QT_Q5K_4K_F32
-    je      .bn8_q5_4k
-    cmp     eax, QT_Q6K_4K_F32
-    je      .bn8_q6_4k
-    cmp     eax, QT_Q5K_Q6FMT
-    je      .bn8_q56_4k
     cmp     eax, QT_Q5K_SOA16
     je      .bn8_q5_soa16
     cmp     eax, QT_Q6K_SOA16
@@ -2387,15 +2048,6 @@ emit_bn8_gemm:
 %endif
     jmp     .bn8_emit
 
-.bn8_q5_4k:
-    lea     rbx, [rel k_gemv_bn8_hmma_q5k_4k_f32_sm70]
-    jmp     .bn8_4k_cfg
-.bn8_q6_4k:
-    lea     rbx, [rel k_gemv_bn8_hmma_q6k_4k_f32_sm70]
-    jmp     .bn8_4k_cfg
-.bn8_q56_4k:
-    lea     rbx, [rel k_gemv_bn8_hmma_q5k_q6fmt_4k_f32_sm70]
-    jmp     .bn8_4k_cfg
 .bn8_q5_soa16:
     lea     rbx, [rel k_gemv_bn8_hmma_q5k_soa16_sm70]
     jmp     .bn8_4k_cfg
@@ -3848,11 +3500,7 @@ q38_engine_init:
     mov     rdi, [r12 + G_ACT_VA]
     add     rdi, ACT_SK_CTR_OFF
     mov     rsi, [rel g_zero_stage]
-%if Q23_FUSED_GDN
     mov     rdx, 16384                          ; zeroes ACT_SK_CTR_OFF (4 KiB) + ACT_Q23_GDN_SYNC_OFF (10 KiB) in 1 DMA!
-%else
-    mov     rdx, 4096
-%endif
     call    gpu_dma_copy
     cmp     dword [rel df2_enabled], 0
     je      .zp_nodf2
@@ -4041,11 +3689,7 @@ q38_engine_init:
     mov     [rsp + 24], rcx                         ; W1_va = permanent slab
 .gq1_done:
 
-%if Q20_H884
     EMIT_Q  k_gemm_mixed_soa16_256x128_8w_hsk_h884_sm70, 80, 1, 256, 192, 0xc400
-%else
-    EMIT_Q  k_gemm_mixed_soa16_256x128_8w_hsk_sm70, 80, 1, 256, 255, 0xc400
-%endif
 .gq_fill_cbuf:
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8,  [rcx + ACT_BUFA_OFF]
@@ -4059,21 +3703,13 @@ q38_engine_init:
     mov     dword [rdx + 0x180], 8192               ; M_total = 5120 + 3072
     mov     dword [rdx + 0x184], 5120               ; K = 5120
     mov     dword [rdx + 0x188], 0                  ; ldX_bytes = 0 -> K * 2
-%if Q20_GDN_F16
     mov     dword [rdx + 0x18c], 2                  ; out_flag = 2 (FP16 direct -> buf_a & buf_c!)
-%else
-    mov     dword [rdx + 0x18c], 0                  ; out_flag = 0 (FP32 write -> direct-head sk_head_va=0 SAFE!)
-%endif
     mov     dword [rdx + 0x190], 5120               ; ldY0 = 5120
     mov     dword [rdx + 0x194], 0                  ; swizzle_xy = 0
     lea     r8,  [rcx + ACT_SK_OFF]
     mov     [rdx + 0x198], r8                       ; sk_part_va (10 MiB)
-%if Q20_GDN_F16
     lea     r8,  [rcx + ACT_BUFB_OFF]
     mov     [rdx + 0x1a0], r8                       ; sk_head_va = ACT_BUFB_OFF (17 MiB >= 10 MiB max, dead here!)
-%else
-    mov     qword [rdx + 0x1a0], 0                  ; sk_head_va = 0 (direct-head, SAFE since out_flag==0!)
-%endif
     lea     r8,  [rcx + ACT_SK_CTR_OFF]
     mov     [rdx + 0x1a8], r8                       ; sk_ctr_va (320 B self-resetting!)
     mov     dword [rdx + 0x1b0], 40                 ; bm_split1 = 5120 / 128
@@ -4174,11 +3810,7 @@ q38_engine_init:
     call    add_patch
 
     ; 5+6 (C3 / Q20b): 3-in-1 Fused Conv4 + SiLU + L2-norm(Q/K) + 2-buf conv_st save!
-%if Q20_GDN_F16
     EMIT_Q  k_conv4_silu_l2_f16_q38, 40, 1, 128, 64, 0x400
-%else
-    EMIT_Q  k_conv4_silu_l2_fused_q38, 40, 1, 128, 64, 0x400
-%endif
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_BUFB_OFF]
     mov     [rdx + 0x160], r8                   ; qkv_out = buf_b (bit-exact FP32)
@@ -4210,11 +3842,7 @@ q38_engine_init:
 %endif
 
     ; 8a (Q4 / Q20b): Chunkwise WY Stage 1 (384 CTAs @ B=512!)
-%if Q20_GDN_F16
     EMIT_Q  k_gdn_wy_prep_32_f16_sm70, 24, 1, 128, 112, 0x5300
-%else
-    EMIT_Q  k_gdn_wy_prep_32_sm70, 24, 1, 128, 112, 0x5300
-%endif
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_BUFB_OFF]
     mov     [rdx + 0x160], r8                   ; qkv_va = buf_b
@@ -4238,11 +3866,7 @@ q38_engine_init:
 %endif
 
     ; 8b (C4-v2 / Q20b): 48-CTA 8-warp HMMA.COL.ROW WY recurrence (S in regs, 34KB SMEM, <8.5KB loop!)
-%if Q20_GDN_F16
     EMIT_Q  k_gdn_wy_recur_32_v2_f16_sm70, 24, 2, 256, 128, 0x8800
-%else
-    EMIT_Q  k_gdn_wy_recur_32_v2_sm70, 24, 2, 256, 128, 0x8800
-%endif
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_BUFA_OFF]
     mov     [rdx + 0x160], r8                   ; wy_va
@@ -4267,11 +3891,7 @@ q38_engine_init:
 %endif
 
     ; 8c (Q20b). Tail/Decode fallback (exits in <1us if B%32==0!)
-%if Q20_GDN_F16
     EMIT_Q  k_delta128_prefill_f16_sm70, 192, 1, 128, 64, 0x400
-%else
-    EMIT_Q  k_delta128_prefill_sm70, 192, 1, 128, 64, 0x400
-%endif
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_BUFB_OFF]
     mov     [rdx + 0x160], r8                   ; qkv_va
@@ -4297,11 +3917,7 @@ q38_engine_init:
 %endif
 
     ; 9 (C7 / Q20b). 4-warp rmsnorm_swiglu_heads (3,072 CTAs @ B=512, regs=32 [maxR=R27] = 100% occ!)
-%if Q20_GDN_F16
     EMIT_Q  k_rmsnorm_swiglu_heads_4w_f16in_q38, 6, 1, 128, 32, 0x400
-%else
-    EMIT_Q  k_rmsnorm_swiglu_heads_4w_f16_q38, 6, 1, 128, 32, 0x400
-%endif
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_XF16_OFF]
     mov     [rdx + 0x160], r8                   ; out_f16
@@ -4476,11 +4092,7 @@ q38_engine_init:
     mov     [rsp + 32], rcx
 .aq2_done:
 
-%if Q20_H884
     EMIT_Q  k_gemm_mixed_soa16_256x128_8w_hsk_h884_sm70, 80, 1, 256, 192, 0xc400
-%else
-    EMIT_Q  k_gemm_mixed_soa16_256x128_8w_hsk_sm70, 80, 1, 256, 255, 0xc400
-%endif
 .aq_fill_cbuf:
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8,  [rcx + ACT_BUFA_OFF]
@@ -4888,7 +4500,6 @@ q38_engine_init:
     jz      .dual_f16
     cmp     eax, 1
     je      .dual_q5q5
-%if Q20_H884
     lea     rsi, [rel k_dual_gemm_q6k_soa16_256x128_8w_hsk_h884_swiglu_sm70]
     jmp     .dual_emit
 .dual_f16:
@@ -4905,24 +4516,6 @@ q38_engine_init:
     mov     ecx, 1
     mov     r8d, 256
     mov     r9d, 192
-%else
-    lea     rsi, [rel k_dual_gemm_q6k_soa16_256x128_8w_hsk_swiglu_sm70]
-    jmp     .dual_emit
-.dual_f16:
-    lea     rsi, [rel k_dual_gemm_f16_256x128_8w_hsk_swiglu_sm70]
-    jmp     .dual_emit
-.dual_q5q5:
-    lea     rsi, [rel k_dual_gemm_q5k_soa16_256x128_8w_hsk_swiglu_sm70]
-    jmp     .dual_emit
-.dual_mixed:
-    lea     rsi, [rel k_dual_gemm_mixed_soa16_256x128_8w_hsk_swiglu_sm70]
-.dual_emit:
-    push    qword 0xc400
-    mov     edx, 80
-    mov     ecx, 1
-    mov     r8d, 256
-    mov     r9d, 255
-%endif
     call    emit_qmd
     add     rsp, 8
 .dual_fill_cbuf:
@@ -5699,8 +5292,7 @@ q38_engine_init:
 %endif
 .b8_gdn_qkv_done:
 
-%if Q23_FUSED_GDN
-    ; Q23 M6-Lite: 1-QMD Fused 24-V-Head Gated DeltaNet Micro-Megakernel (96 CTAs x 256 thr, 64 regs, 11 KiB SMEM)
+    ; 1-QMD Fused 24-V-Head Gated DeltaNet Micro-Megakernel (96 CTAs x 256 thr, 64 regs, 11 KiB SMEM)
     EMIT_Q  k_gdn_decode_fused_b8_sm70, 96, 1, 256, 64, 0x2C00
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_BUFY_OFF]            ; 0x160 out_f16_va (disjoint from ACT_XF16_OFF!)
@@ -5772,229 +5364,13 @@ q38_engine_init:
     call    mark_prof
 .b8_q23p6:
 %endif
-%else
-%if B8_AB_HMMA
-    ; NOTE: B8_AB_HMMA=1 is NOT compatible with --dflash2 (no gb_log_va support).
-    EMIT_Q  k_alpha_beta_hmma_sm70, 1, 1, 128, 64, 0x2400
-    mov     rcx, [r12 + G_ACT_VA]
-    lea     r8, [rcx + ACT_SA_OFF]
-    mov     [rdx + 0x160], r8
-    lea     r8, [rcx + ACT_SB_OFF]
-    mov     [rdx + 0x168], r8
-    mov     r9, [rsp + 8]
-    mov     r8, [r9 + SL_GDN_ALPHA*GSLOT_SIZE + GSLOT_VA]
-    mov     [rdx + 0x170], r8
-    lea     r8, [rcx + ACT_XF16_OFF]
-    mov     [rdx + 0x180], r8
-    mov     r8, [r9 + SL_GDN_A*GSLOT_SIZE + GSLOT_VA]
-    mov     [rdx + 0x188], r8
-    mov     r8, [r9 + SL_GDN_DT*GSLOT_SIZE + GSLOT_VA]
-    mov     [rdx + 0x190], r8
-    mov     r8, [rel g_cur_state_va]
-    mov     [rdx + 0x198], r8
-%else
-    EMIT_Q  k_alpha_beta_b8_f16_sm70, 48, 1, 128, 48, 0x400
-    mov     rcx, [r12 + G_ACT_VA]
-    lea     r8, [rcx + ACT_SA_OFF]
-    mov     [rdx + 0x160], r8
-    lea     r8, [rcx + ACT_SB_OFF]
-    mov     [rdx + 0x168], r8
-    mov     r9, [rsp + 8]
-    mov     r8, [r9 + SL_GDN_ALPHA*GSLOT_SIZE + GSLOT_VA]
-    mov     [rdx + 0x170], r8
-    mov     r8, [r9 + SL_GDN_BETA*GSLOT_SIZE + GSLOT_VA]
-    mov     [rdx + 0x178], r8
-    lea     r8, [rcx + ACT_XF16_OFF]
-    mov     [rdx + 0x180], r8
-    mov     r8, [r9 + SL_GDN_A*GSLOT_SIZE + GSLOT_VA]
-    mov     [rdx + 0x188], r8
-    mov     r8, [r9 + SL_GDN_DT*GSLOT_SIZE + GSLOT_VA]
-    mov     [rdx + 0x190], r8
-    mov     r8, [rel g_cur_state_va]
-    mov     [rdx + 0x198], r8
-    xor     r8d, r8d
-    cmp     dword [rel g_building_b8], 2
-    jne     .b8_ab_nogb
-    mov     r8, r15
-    imul    r8, MECHD_LAYER_STRIDE
-    add     r8, [r12 + G_DF2_AUX_VA]
-    add     r8, (DF2_MECHD_OFF + MECHD_GBLOG_OFF)
-.b8_ab_nogb:
-    mov     [rdx + 0x1a0], r8
-%endif
-%ifdef PROFILE_QMD
-    test    r14d, r14d
-    jnz     .b8_p3
-    mov     edi, 6
-    call    mark_prof
-.b8_p3:
-%endif
-
-    cmp     dword [rel g_building_b8], 2
-    je      .b8_gdn_mechd
-
-    EMIT_Q  k_conv4_silu_l2_fused_q38, 40, 1, 128, 64, 0x400
-    mov     rcx, [r12 + G_ACT_VA]
-    lea     r8, [rcx + ACT_BUFB_OFF]
-    mov     [rdx + 0x160], r8
-    lea     r8, [rcx + ACT_BUFA_OFF]
-    mov     [rdx + 0x168], r8
-    mov     r8, [rsp + 8]
-    mov     r8, [r8 + SL_GDN_CONV*GSLOT_SIZE + GSLOT_VA]
-    mov     [rdx + 0x170], r8
-    mov     r8, r15
-    imul    r8, ST_CONV_LAYER
-    add     r8, [r12 + G_ST_VA]
-    mov     [rdx + 0x178], r8
-    add     r8, ST_CONV1_OFF
-    mov     [rdx + 0x180], r8
-    mov     r8, [rel g_cur_state_va]
-    mov     [rdx + 0x188], r8
-%ifdef PROFILE_QMD
-    test    r14d, r14d
-    jnz     .b8_p4
-    mov     edi, 7
-    call    mark_prof
-.b8_p4:
-%endif
-
-    EMIT_Q  k_delta128_prefill_sm70, 192, 1, 128, 64, 0x400
-    mov     rcx, [r12 + G_ACT_VA]
-    lea     r8, [rcx + ACT_BUFB_OFF]
-    mov     [rdx + 0x160], r8
-    lea     r8, [rcx + ACT_SA_OFF]
-    mov     [rdx + 0x168], r8
-    lea     r8, [rcx + ACT_SB_OFF]
-    mov     [rdx + 0x170], r8
-    mov     r8, r15
-    imul    r8, ST_SSM_LAYER
-    add     r8, [r12 + G_ST_VA]
-    add     r8, ST_SSM_OFF
-    mov     [rdx + 0x178], r8
-    lea     r8, [rcx + ACT_BUFY_OFF]
-    mov     [rdx + 0x180], r8
-    mov     r8, [rel g_cur_state_va]
-    mov     [rdx + 0x188], r8
-    jmp     .b8_gdn_done
-
-.b8_gdn_mechd:
-    EMIT_Q  k_conv4_silu_spec_q38, 40, 1, 128, 48, 0x400
-    mov     rcx, [r12 + G_ACT_VA]
-    lea     r8, [rcx + ACT_BUFB_OFF]
-    mov     [rdx + 0x160], r8
-    lea     r8, [rcx + ACT_BUFA_OFF]
-    mov     [rdx + 0x168], r8
-    mov     r8, [rsp + 8]
-    mov     r8, [r8 + SL_GDN_CONV*GSLOT_SIZE + GSLOT_VA]
-    mov     [rdx + 0x170], r8
-    mov     r8, r15
-    imul    r8, ST_CONV_LAYER
-    add     r8, [r12 + G_ST_VA]
-    mov     [rdx + 0x178], r8
-    mov     r8, r15
-    imul    r8, MECHD_LAYER_STRIDE
-    add     r8, [r12 + G_DF2_AUX_VA]
-    add     r8, (DF2_MECHD_OFF + MECHD_CONVH_OFF)
-    mov     [rdx + 0x180], r8
-    mov     r8, [rel g_cur_state_va]
-    mov     [rdx + 0x188], r8
-    mov     dword [rdx + 0x190], 1
-
-    EMIT_Q  k_l2_norm_qk_spec_q38, 40, 1, 32, 32, 0x400
-    mov     rcx, [r12 + G_ACT_VA]
-    lea     r8, [rcx + ACT_BUFB_OFF]
-    mov     [rdx + 0x160], r8
-    mov     r8, r15
-    imul    r8, MECHD_LAYER_STRIDE
-    add     r8, [r12 + G_DF2_AUX_VA]
-    add     r8, (DF2_MECHD_OFF + MECHD_KVPOST_OFF)
-    mov     [rdx + 0x168], r8
-    mov     r8, [rel g_cur_state_va]
-    mov     [rdx + 0x170], r8
-    mov     rdi, rax
-    mov     esi, PT_GRID_Y_B
-    call    add_patch
-%ifdef PROFILE_QMD
-    test    r14d, r14d
-    jnz     .b8_pm4
-    mov     edi, 7
-    call    mark_prof
-.b8_pm4:
-%endif
-
-    EMIT_Q  k_delta128_commit_and_verify_sm70, 192, 1, 128, 64, 0x400
-    mov     rcx, [r12 + G_ACT_VA]
-    lea     r8, [rcx + ACT_BUFB_OFF]
-    mov     [rdx + 0x160], r8
-    lea     r8, [rcx + ACT_SA_OFF]
-    mov     [rdx + 0x168], r8
-    lea     r8, [rcx + ACT_SB_OFF]
-    mov     [rdx + 0x170], r8
-    mov     r8, r15
-    imul    r8, ST_SSM_LAYER
-    add     r8, [r12 + G_ST_VA]
-    add     r8, ST_SSM_OFF
-    mov     [rdx + 0x178], r8
-    lea     r8, [rcx + ACT_BUFY_OFF]
-    mov     [rdx + 0x180], r8
-    mov     r8, [rel g_cur_state_va]
-    mov     [rdx + 0x188], r8
-    mov     r9, r15
-    imul    r9, MECHD_LAYER_STRIDE
-    add     r9, [r12 + G_DF2_AUX_VA]
-    add     r9, DF2_MECHD_OFF
-    lea     r8, [r9 + MECHD_KVPOST_OFF]
-    mov     [rdx + 0x190], r8
-    lea     r8, [r9 + MECHD_GBLOG_OFF]
-    mov     [rdx + 0x198], r8
-.b8_gdn_done:
-%ifdef PROFILE_QMD
-    test    r14d, r14d
-    jnz     .b8_p5
-    mov     edi, 8
-    call    mark_prof
-.b8_p5:
-%endif
-
-%if B8_NORM_4W
-    EMIT_Q  k_rmsnorm_swiglu_heads_4w_f16_q38, 6, 1, 128, 32, 0x400
-%else
-    EMIT_Q  k_rmsnorm_swiglu_heads_f16_q38, 24, 1, 32, 48, 0x400
-%endif
-    mov     rcx, [r12 + G_ACT_VA]
-    lea     r8, [rcx + ACT_XF16_OFF]
-    mov     [rdx + 0x160], r8
-    lea     r8, [rcx + ACT_BUFY_OFF]
-    mov     [rdx + 0x168], r8
-    lea     r8, [rcx + ACT_BUFC_OFF]
-    mov     [rdx + 0x170], r8
-    mov     r8, [rsp + 8]
-    mov     r8, [r8 + SL_GDN_NORM*GSLOT_SIZE + GSLOT_VA]
-    mov     [rdx + 0x178], r8
-    mov     r8, [rel g_cur_state_va]
-    mov     [rdx + 0x180], r8
-    mov     rdi, rax
-    mov     esi, PT_GRID_Y_B
-    call    add_patch
-%ifdef PROFILE_QMD
-    test    r14d, r14d
-    jnz     .b8_p6
-    mov     edi, 9
-    call    mark_prof
-.b8_p6:
-%endif
-%endif
 
     mov     rdi, [rsp + 8]
     add     rdi, SL_GDN_OUT * GSLOT_SIZE
     mov     rsi, [r12 + G_PEER_VA]
     add     rsi, PEER_PART0_OFF
     mov     rdx, [r12 + G_ACT_VA]
-%if Q23_FUSED_GDN
     add     rdx, ACT_BUFY_OFF                   ; read disjoint fused GDN output!
-%else
-    add     rdx, ACT_XF16_OFF
-%endif
     mov     ecx, 5120
     mov     r8d, 3072
     mov     r9d, 2
@@ -6148,24 +5524,6 @@ q38_engine_init:
 .b8_pa3:
 %endif
 
-%if B8_ATTN_HMMA
-    EMIT_Q  k_attn_gate_256_hmma_sm70, 12, 1, 128, 128, 0x6000
-    mov     rcx, [r12 + G_ACT_VA]
-    lea     r8, [rcx + ACT_XF16_OFF]
-    mov     [rdx + 0x160], r8
-    lea     r8, [rcx + ACT_BUFB_OFF]
-    mov     [rdx + 0x168], r8
-    lea     r8, [rcx + ACT_BUFA_OFF]
-    mov     [rdx + 0x170], r8
-    mov     r8, rbp
-    imul    r8, KV_LAYER_BYTES
-    add     r8, [r12 + G_KV_VA]
-    mov     [rdx + 0x178], r8
-    add     r8, KV_V_OFF
-    mov     [rdx + 0x180], r8
-    mov     r8, [rel g_cur_state_va]
-    mov     [rdx + 0x188], r8
-%else
     ; Q15b-hardened: Split-K=32 FlashDecoding (384 CTAs 1-wave -> zero long-context regression!)
     EMIT_Q  k_attn_gate_256_splitk_b8_sm70, 12, 32, 128, 64, 0x400
     mov     rcx, [r12 + G_ACT_VA]
@@ -6195,7 +5553,6 @@ q38_engine_init:
     mov     rdi, rax
     mov     esi, PT_GRID_Y_B
     call    add_patch
-%endif
     jmp     .b8_attn_kv_done
 
 .b8_attn_kvq8:
@@ -7397,18 +6754,6 @@ q38_forward_batch:
     je      .p_byp_tail
     cmp     eax, PT_GDN_BYPASS_WY
     je      .p_byp_wy
-    cmp     eax, PT_DP_256_OR_128
-    je      .p_dp256
-    cmp     eax, PT_DP_Q5K_256_OR_128
-    je      .p_dp256
-    cmp     eax, PT_DP_Q6K_256_OR_128
-    je      .p_dp256
-    cmp     eax, PT_HSK_256_OR_Q6
-    je      .p_hsk256
-    cmp     eax, PT_HSK_Q5K_256_OR_Q6
-    je      .p_hsk256
-    cmp     eax, PT_HSK_Q6K_256_OR_Q6
-    je      .p_hsk256
     cmp     eax, PT_GRID_Y_CEIL32
     je      .p_y32
     ; PT_GRID_X_SWIGLU
@@ -7457,133 +6802,6 @@ q38_forward_batch:
     jmp     .p_nxt
 .p_x128:
     mov     [rdi + 12*4], r11d
-    jmp     .p_nxt
-.p_dp256:
-    ; Runtime B<=256 occupancy/padding guard for F16(14), Q5K(32), Q6K(33) (per p1_wiring_spec.md §4.4 & §5):
-    ;   B<=256 -> 128x128_4w SOA16 (grid_x=ceil(B/128), grid_y=M/128)
-    ;   B>=257 -> P1 256(N)x128(M) 8w DP SOA16 (grid_x=ceil(B/256)=2, grid_y=M/128=40 -> 80 CTAs = 1.000 wave!)
-    ;   100% write-only BAR1 WC: reads static M from host-cached g_patch_arr[+12] (0 BAR1 reads!).
-    push    rax                                 ; save patch kind (14=F16, 32=Q5K, 33=Q6K)
-    mov     eax, [rbx + 12]                     ; M from host-cached patch entry!
-    cmp     r15d, 256
-    jbe     .p_dp_use128
-    ; --- B >= 257: 256x128_8w_dp (grid_x=ceil(B/256), grid_y=M/128, block=256, smem=0xC400, smem_cfg=0x11) ---
-    shr     eax, 7
-    mov     [rdi + 13*4], eax                   ; grid_y = M / 128
-    lea     eax, [r15d + 255]
-    shr     eax, 8
-    mov     [rdi + 12*4], eax                   ; grid_x = ceil(B / 256)
-    mov     dword [rdi + 17*4], ((QMD_MAX_SMEM_CFG_VOLTA << 25) | (0x11 << 18) | 0xc400)
-    mov     dword [rdi + 18*4], ((256 << 16) | QMD_VERSION_V02_02)
-    pop     rax
-    cmp     eax, PT_DP_Q5K_256_OR_128
-    je      .p_dp256_q5
-    cmp     eax, PT_DP_Q6K_256_OR_128
-    je      .p_dp256_q6
-    lea     rax, [rel k_gemm_f16_256x128_8w_dp_sm70]
-    jmp     .p_dp_setva
-.p_dp256_q5:
-    lea     rax, [rel k_gemm_q5k_soa16_256x128_8w_dp_sm70]
-    jmp     .p_dp_setva
-.p_dp256_q6:
-    lea     rax, [rel k_gemm_q6k_soa16_256x128_8w_dp_sm70]
-    jmp     .p_dp_setva
-.p_dp_use128:
-    ; --- B <= 256: 128x128_4w SOA16 (grid_x=ceil(B/128), grid_y=M/128, block=128, smem=0x8000, smem_cfg=0x11) ---
-    mov     [rdi + 12*4], r11d                  ; grid_x = ceil(B / 128)
-    shr     eax, 7
-    mov     [rdi + 13*4], eax                   ; grid_y = M / 128
-    mov     dword [rdi + 17*4], ((QMD_MAX_SMEM_CFG_VOLTA << 25) | (0x11 << 18) | 0x8000)
-    mov     dword [rdi + 18*4], ((128 << 16) | QMD_VERSION_V02_02)
-    pop     rax
-    cmp     eax, PT_DP_Q5K_256_OR_128
-    je      .p_dp128_q5
-    cmp     eax, PT_DP_Q6K_256_OR_128
-    je      .p_dp128_q6
-    lea     rax, [rel k_gemm_f16_128x128_4w_sm70]
-    jmp     .p_dp_setva
-.p_dp128_q5:
-    lea     rax, [rel k_gemm_q5k_soa16_128x128_4w_sm70]
-    jmp     .p_dp_setva
-.p_dp128_q6:
-    lea     rax, [rel k_gemm_q6k_soa16_128x128_4w_sm70]
-.p_dp_setva:
-    push    r10                                 ; preserve r10d!
-    lea     r10, [rel sass_kernels_start]
-    sub     rax, r10
-    pop     r10
-    add     rax, [r12 + G_PROG_VA]              ; 64-bit GPU prog_va
-    mov     [rdi + 48*4], eax                   ; dw48: PROGRAM_ADDRESS_LO
-    shr     rax, 32
-    and     eax, 0x1ffff
-    mov     [rdi + 49*4], eax                   ; dw49: PROGRAM_ADDRESS_HI
-    jmp     .p_nxt
-.p_hsk256:
-    ; Runtime B<=64 decode guard for F16(15), Q5K(34), Q6K(35) HSK (gdn_gate, att_q):
-    ;   B<=64 -> 160-CTA 128x128 Stream-K + k_streamk_fixup_sm70 (2 CTAs/SM for decode!)
-    ;   B>64  ->  80-CTA 128x256 HSK      + k_streamk_fixup_128x256_sm70 (1 wave, 2x M-tile!)
-    ;   Q_hsk = rdi, Q_fix = rdi + QSLOT_STRIDE (always emitted back-to-back, 100% write-only BAR1 WC!).
-    mov     [rdi + QSLOT_STRIDE + 13*4], r11d   ; Q_fix.grid_y = ceil(B / 128)
-    push    r10                                 ; scratch reg (preserve r10d!)
-    lea     r10, [rel sass_kernels_start]
-    cmp     r15d, 64
-    jbe     .p_hsk_useq6
-    ; --- B > 64: 80-CTA 128x256 HSK ---
-    mov     dword [rdi + 12*4], 80
-    mov     dword [rdi + 17*4], ((QMD_MAX_SMEM_CFG_VOLTA << 25) | (0x11 << 18) | 0xc400)
-    mov     dword [rdi + 18*4], ((256 << 16) | QMD_VERSION_V02_02)
-    cmp     eax, PT_HSK_Q5K_256_OR_Q6
-    je      .p_hsk256_q5
-    cmp     eax, PT_HSK_Q6K_256_OR_Q6
-    je      .p_hsk256_q6
-    lea     rax, [rel k_gemm_f16_128x256_8w_hsk_sm70]
-    jmp     .p_hsk256_set
-.p_hsk256_q5:
-    lea     rax, [rel k_gemm_q5k_128x256_8w_hsk_sm70]
-    jmp     .p_hsk256_set
-.p_hsk256_q6:
-    lea     rax, [rel k_gemm_q6k_128x256_8w_hsk_sm70]
-.p_hsk256_set:
-    sub     rax, r10
-    add     rax, [r12 + G_PROG_VA]
-    mov     [rdi + 48*4], eax
-    shr     rax, 32
-    and     eax, 0x1ffff
-    mov     [rdi + 49*4], eax
-    lea     rax, [rel k_streamk_fixup_128x256_sm70]
-    jmp     .p_hsk_setfix
-.p_hsk_useq6:
-    ; --- B <= 64: 160-CTA 128x128 Stream-K ---
-    mov     dword [rdi + 12*4], 160
-    mov     dword [rdi + 17*4], ((QMD_MAX_SMEM_CFG_VOLTA << 25) | (0x11 << 18) | 0x8000)
-    mov     dword [rdi + 18*4], ((128 << 16) | QMD_VERSION_V02_02)
-    cmp     eax, PT_HSK_Q5K_256_OR_Q6
-    je      .p_hskq6_q5
-    cmp     eax, PT_HSK_Q6K_256_OR_Q6
-    je      .p_hskq6_q6
-    lea     rax, [rel k_gemm_f16_128x128_4w_streamk_sm70]
-    jmp     .p_hskq6_set
-.p_hskq6_q5:
-    lea     rax, [rel k_gemm_q5k_4k_f32_streamk_sm70]
-    jmp     .p_hskq6_set
-.p_hskq6_q6:
-    lea     rax, [rel k_gemm_q6k_4k_f32_streamk_sm70]
-.p_hskq6_set:
-    sub     rax, r10
-    add     rax, [r12 + G_PROG_VA]
-    mov     [rdi + 48*4], eax
-    shr     rax, 32
-    and     eax, 0x1ffff
-    mov     [rdi + 49*4], eax
-    lea     rax, [rel k_streamk_fixup_sm70]
-.p_hsk_setfix:
-    sub     rax, r10
-    pop     r10
-    add     rax, [r12 + G_PROG_VA]
-    mov     [rdi + QSLOT_STRIDE + 48*4], eax
-    shr     rax, 32
-    and     eax, 0x1ffff
-    mov     [rdi + QSLOT_STRIDE + 49*4], eax
     jmp     .p_nxt
 .p_xb:  mov [rdi + 12*4], r15d
         jmp .p_nxt
