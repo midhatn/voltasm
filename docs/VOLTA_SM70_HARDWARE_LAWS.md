@@ -48,22 +48,22 @@ before `FMNMX`).
 |---|---|---:|---|
 | Same-pipe `ALU` / `FP32` | Same-pipe `ALU` / `FP32` | `>= 4c` | Standard GV100 forwarding floor |
 | `IMAD.WIDE.{U32,S32}` | `LDG` / `STG` hi32 address reg | `>= 4c` (`>= 6c` MIO addr) | Hi32 writeback lags lo32; audited at both `4c` and `6c` MIO floor |
-| `IADD3` | `FP32` (`FADD`/`FMUL`/`FFMA`/`FSEL`/`FMNMX`/`FSETP`) | `>= 5c` | `stall=4` hits a GV100 writeback bubble |
+| `IADD3` | `FP32` (`FADD`/`FSUB`/`FMUL`/`FFMA`/`FSEL`/`FMNMX`/`FSETP`) | `>= 5c` | `stall=4` hits a GV100 writeback bubble |
+| Non-`IADD` `INT` (`LOP3`/`SHF`/`MOV`/`SEL`/`PRMT`/`LEA`) | `FP32` FMA (`FADD`/`FSUB`/`FMUL`/`FFMA`) or `FALU` (`FSEL`/`FMNMX`) | `>= 6c` | Cross-pipe register-file writeback into FP32/FALU pipes |
 | `INT` (`IADD3`/`LOP3`/`SHF`/`MOV`/`SEL`/`PRMT`/`LEA`) | `IMAD` (incl. `IMAD.MOV`) & reverse `IMAD -> INT` | `>= 6c` | Cross-pipe register-file writeback |
 | `FALU` (`FSEL` `0x0208` / `FMNMX` `0x0209`) | `FP32` FMA (`FADD`/`FSUB`/`FMUL`/`FFMA`) & reverse `FMA -> FALU` | `>= 6c` | Silicon-proven cross-pipe law: `FSEL`/`FMNMX` run on ALU/FCMP, not FP32 FMA (`4c` reads stale `-inf` / unscaled values) |
 | `FALU` (`FSEL` / `FMNMX`) | `F2F` / `F2I` / `MUFU` / `SHFL` / `LD*` / `ST*` / `IMAD` / `FP16x2` / `FALU` | `>= 6c` | Cross-pipe ALU/FCMP writeback (`IMAD -> FALU` and `FALU -> FALU` also `>= 6c`) |
 | `INT` | `FP16x2` (`HFMA2`/`HMUL2`/`HADD2`/`HSET2`/`HMNMX2`) | `>= 6c` | Cross-pipe INT-to-half2 path |
-| `ALU` / `FALU` / `IMAD` / `FP32` / `FP16x2` | `MIO` address `[Ra]` (`LDG`/`LDS`/`STG`/`STS`) or `SHFL` source | `>= 6c` | MIO issue queue samples addresses before late writeback |
+| `ALU` / `FALU` / `IMAD` / `FP32` | `MIO` address `[Ra]` (`LDG`/`LDS`/`STG`/`STS`) or `SHFL` source | `>= 6c` | MIO issue queue samples addresses before late writeback |
 | `INT` (incl. `PRMT`) / `FALU` / `IMAD` / `FP32` | `MIO` store data (`STG`/`STS`) | `>= 6c` | Store payload registers (all bundle lanes for `.64`/`.128`) sampled early by MIO |
-| `FP16x2` (`HADD2` / `HMUL2` / `HFMA2`) | `MIO` store data (`STG`/`STS`) | `>= 9c` | Packed FP16x2 writeback lags before MIO store-data capture |
-| `HADD2` / `HADD2.F32` (FP16-to-FP32 unpack) | Any consumer | `>= 8c` / `>= 9c` | `8c` minimum (`audit_sass_sm70.py`), `9c` conservative CFG floor (`check_raw_sm70.py`); vs `6c` on Ampere `SM86` |
+| `FP16x2` (`HADD2` / `HADD2.F32` / `HMUL2` / `HFMA2`) | Any consumer (incl. `HMUL2`/`HFMA2`/`HADD2`/`HMMA`/`STG`/`STS`/scalar) | `>= 9c` | Unified GV100 packed FP16x2 CFG floor (`check_raw_sm70.py`); `HADD2.F32` also checked at `>= 8c` in `audit_sass_sm70.py` (vs `6c` on Ampere `SM86`) |
 | FP64 (`DMUL` / `DADD` / `DFMA`) | Any consumer | `>= 9c` | 2-register aligned FP64 bundles (`R%2 == 0`); audited by `hazards.py` & `check_raw_sm70.py` |
 | `ISETP` / `FSETP` / `R2P` | `SEL` | `>= 6c` | Predicate-to-select path |
 | `ISETP` / `FSETP` / `R2P` | Predicated instruction (`@P*`), `@P* BRA`, or `FSEL` | `>= 12c` | Requires `CTRL_YLD(12)` if placed on a single stall slot |
 
 Enforced by: `toolchain/audit_sass_sm70.py` (`HADD2.F32 <8c`, `IADD3->FP32 <5c`,
 `IMAD.WIDE->LDG/STG <4c`) and `toolchain/check_raw_sm70.py` Pass 1 (full-CFG multi-pipe RAW).
-All `159` shipped SM70 kernels satisfy every rule above fail-closed with `0` errors, `0` warnings,
+All `162` shipped SM70 kernels satisfy every rule above fail-closed with `0` errors, `0` warnings,
 and no legacy allowlist.
 
 ---

@@ -202,8 +202,8 @@ global k_pr7_flash_decode_q8rope_fp4nope_sm70
     S_IMAD_I            %5, %5, 16777216, RZ, CTRL_ALU(1)
     S_IMAD_I            %6, %6, 2097152,  RZ, CTRL_ALU(6)
     S_LOP3_3R           %1, %1, %5, %6, 0xfe, CTRL_ALU(6)   ; A | B | C (LUT=0xfe)
-    S_HMUL2_R           %1, %1, %3, CTRL_ALU(6)             ; exact FP16x2 in [-6, +6]
-    S_HMUL2_R           %1, %1, %4, CTRL_ALU(6)             ; scaled FP16x2
+    S_HMUL2_R           %1, %1, %3, CTRL_ALU(9)             ; exact FP16x2 in [-6, +6]
+    S_HMUL2_R           %1, %1, %4, CTRL_ALU(9)             ; scaled FP16x2
 %endmacro
 
 ; 6. Quantize single FP32 value %2 (multiplied by inv_scale %3) -> 4-bit FP4-E2M1 code in %1
@@ -998,7 +998,7 @@ k_pr7_flash_decode_fp16q_q8kv_sm70:
     %assign _sn 0
     %rep 8
         S_ISETP_U32_I   CMP_LT, P3, R31, (_sn + 1), CTRL_ALU(6)
-        S_SEL_R        _sn, R11, _sn, P3, CTRL_ALU(4)
+        S_SEL_R        _sn, R11, _sn, P3, CTRL_ALU(6)
         S_FMAX_R        R10, R10, _sn, CTRL_ALU(4)
         %assign _sn (_sn + 1)
     %endrep
@@ -1018,7 +1018,7 @@ k_pr7_flash_decode_fp16q_q8kv_sm70:
         S_FMUL_I        _sn, _sn, PR7_F32_LOG2E, CTRL_ALU(6)
         S_MUFU          MUFU_EX2, _sn, _sn, CTRL_WR(2, 2)
         S_ISETP_U32_I   CMP_LT, P3, R31, (_sn + 1), CTRL_WAIT(4, 6)
-        S_SEL_R        _sn, RZ, _sn, P3, CTRL_ALU(4)
+        S_SEL_R        _sn, RZ, _sn, P3, CTRL_ALU(6)
         S_FADD_R        R14, R14, _sn, CTRL_ALU(4)
         %assign _sn (_sn + 1)
     %endrep
@@ -1136,7 +1136,7 @@ k_pr7_flash_decode_fp16q_q8kv_sm70:
     S_HADD2_R           R20, R20, R54, CTRL_ALU(1)
     S_HADD2_R           R21, R21, R54, CTRL_ALU(9)
     S_HMUL2_R           R20, R20, R28, CTRL_ALU(1)
-    S_HMUL2_R           R21, R21, R28, CTRL_ALU(6)
+    S_HMUL2_R           R21, R21, R28, CTRL_ALU(9)
     S_HMMA_884_F32_RR   0, R0, R12, R20, R0, (CTRL_ALU(2) | CTRL_REUSE_AB)
     S_HMMA_884_F32_RR   1, R2, R12, R20, R2, (CTRL_ALU(2) | CTRL_REUSE_AB)
     S_HMMA_884_F32_RR   2, R4, R12, R20, R4, (CTRL_ALU(2) | CTRL_REUSE_AB)
@@ -1148,7 +1148,7 @@ k_pr7_flash_decode_fp16q_q8kv_sm70:
     S_HADD2_R           R20, R20, R54, CTRL_ALU(1)
     S_HADD2_R           R21, R21, R54, CTRL_ALU(9)
     S_HMUL2_R           R20, R20, R29, CTRL_ALU(1)
-    S_HMUL2_R           R21, R21, R29, CTRL_ALU(6)
+    S_HMUL2_R           R21, R21, R29, CTRL_ALU(9)
     S_HMMA_884_F32_RR   0, R0, R14, R20, R0, (CTRL_ALU(2) | CTRL_REUSE_AB)
     S_HMMA_884_F32_RR   1, R2, R14, R20, R2, (CTRL_ALU(2) | CTRL_REUSE_AB)
     S_HMMA_884_F32_RR   2, R4, R14, R20, R4, (CTRL_ALU(2) | CTRL_REUSE_AB)
