@@ -15,6 +15,7 @@
 %define SYS_exit            60
 %define SYS_futex           202
 %define SYS_sched_getaffinity 204
+%define SYS_fadvise64       221
 %define SYS_clock_gettime   228
 %define SYS_exit_group      231
 %define SYS_openat          257
@@ -29,6 +30,7 @@
 %define MAP_PRIVATE         2
 %define MAP_PRIV_ANON       0x22        ; MAP_PRIVATE | MAP_ANONYMOUS
 %define CLOCK_MONOTONIC     1
+%define POSIX_FADV_DONTNEED 4
 
 ; CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
 %define CLONE_THREAD_FLAGS  0x00010F00

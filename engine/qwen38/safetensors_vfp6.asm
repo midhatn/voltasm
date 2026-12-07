@@ -28,7 +28,9 @@ default rel
 %define ST_SYS_fstat        5
 %define ST_SYS_mmap         9
 %define ST_SYS_munmap       11
+%define ST_SYS_fadvise64    221
 %define ST_SYS_openat       257
+%define ST_POSIX_FADV_DONTNEED 4
 %define ST_AT_FDCWD         -100
 %define ST_O_RDONLY         0
 %define ST_PROT_READ        1
@@ -1885,11 +1887,22 @@ st_vfp6_close:
     syscall
     lea     r8, [rel st_shard_base]
     mov     qword [r8 + rbx*8], 0
+    lea     r9, [rel st_shard_size]
+    mov     qword [r9 + rbx*8], 0
 .sc_fd:
     lea     r8, [rel st_shard_fd]
     mov     edi, [r8 + rbx*4]
     cmp     edi, 0
     jl      .sc_nxt
+    ; Best-effort Linux page-cache eviction after munmap (self-contained raw syscall
+    ; matching ST_SYS_* above so standalone loader harnesses link without syscalls.o).
+    xor     esi, esi
+    xor     edx, edx
+    mov     r10d, ST_POSIX_FADV_DONTNEED
+    mov     eax, ST_SYS_fadvise64
+    syscall
+    lea     r8, [rel st_shard_fd]
+    mov     edi, [r8 + rbx*4]
     mov     eax, ST_SYS_close
     syscall
     lea     r8, [rel st_shard_fd]
@@ -1899,6 +1912,7 @@ st_vfp6_close:
     jmp     .sc_lp
 .sc_done:
     mov     dword [rel st_shard_cnt], 0
+    mov     qword [rel st_perm_host_ptr], 0
     pop     r12
     pop     rbx
     ret

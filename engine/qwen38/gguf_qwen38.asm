@@ -22,7 +22,7 @@ default rel
 %define TRACKAB_STAGE 4         ; 0=TrackB+C+Q11, 1=L0_ffn_up, 2=+DP(155), 3=+HSK/SK(216), 4=+DualFFN(325)+1MiB_WF16
 %endif
 
-extern sys_openat_ro, sys_fstat, sys_mmap_file, sys_close
+extern sys_openat_ro, sys_fstat, sys_mmap_file, sys_munmap, sys_close, sys_fadvise64_dontneed
 extern sys_write_str, sys_print_u64, sys_print_hex64
 extern gg_tokenizer_init
 extern gpu_set_active, gpu_alloc, gpu_dma_copy
@@ -195,6 +195,7 @@ g_mmap_base:    resq 1
 g_mmap_size:    resq 1
 g_data_base:    resq 1
 g_alignment:    resq 1
+g_gguf_fd_p1:   resd 1                          ; fd + 1 (0 = closed; keeps fd until post-upload fadvise64)
 g_stat_buf:     resb 160
 
 ; Host parsed descriptors
@@ -371,6 +372,16 @@ q38_gguf_load:
     mov     qword [rax + CTX_EOS_1], 248046
     mov     qword [rax + CTX_EOS_2], 248044
 
+    ; Close any previously retained GGUF fd before opening a new file
+    mov     eax, [rel g_gguf_fd_p1]
+    test    eax, eax
+    jz      .open_new
+    push    rdi
+    mov     dword [rel g_gguf_fd_p1], 0
+    lea     edi, [eax - 1]
+    call    sys_close
+    pop     rdi
+.open_new:
     ; Open & fstat & mmap file
     call    sys_openat_ro
     test    rax, rax
@@ -381,7 +392,7 @@ q38_gguf_load:
     lea     rsi, [rel g_stat_buf]
     call    sys_fstat
     test    rax, rax
-    js      .fail
+    js      .fail_close
     mov     r13, [rel g_stat_buf + 48]          ; st_size
     mov     [rel g_mmap_size], r13
 
@@ -389,12 +400,13 @@ q38_gguf_load:
     mov     rsi, r12                            ; fd
     call    sys_mmap_file
     cmp     rax, -4096
-    ja      .fail
+    ja      .fail_close
     mov     [rel g_mmap_base], rax
     mov     rbx, rax
 
-    mov     rdi, r12
-    call    sys_close
+    ; Retain fd (+1) until q38_upload_weights finishes so we can fadvise64(DONTNEED)
+    lea     eax, [r12 + 1]
+    mov     [rel g_gguf_fd_p1], eax
 
     ; Verify GGUF magic ("GGUF" = 0x46554747)
     cmp     dword [rbx], 0x46554747
@@ -737,7 +749,17 @@ q38_gguf_load:
     xor     eax, eax
     jmp     .ret
 
+.fail_close:
+    mov     rdi, r12
+    call    sys_close
 .fail:
+    mov     eax, [rel g_gguf_fd_p1]
+    test    eax, eax
+    jz      .fail_msg
+    mov     dword [rel g_gguf_fd_p1], 0
+    lea     edi, [eax - 1]
+    call    sys_close
+.fail_msg:
     lea     rdi, [rel msg_gguf_err]
     call    sys_write_str
     mov     rax, -1
@@ -2062,6 +2084,39 @@ q38_upload_weights:
     call    sys_print_u64
     lea     rdi, [rel msg_up_end]
     call    sys_write_str
+
+    ; Unmap uploaded tensor-data pages while keeping [g_mmap_base, align_up(g_data_base, 4096))
+    ; mapped so GGUF tokenizer KV metadata pointers (gg_tokens/gg_merges/word_ptr) stay valid.
+    ; Then best-effort evict unmapped clean page-cache pages via fadvise64(POSIX_FADV_DONTNEED).
+    mov     rax, [rel g_mmap_base]
+    test    rax, rax
+    jz      .u_rel_fd
+    mov     rbx, [rel g_data_base]
+    add     rbx, 4095
+    and     rbx, -4096
+    cmp     rbx, rax
+    jb      .u_rel_fd
+    mov     r12, rax
+    add     r12, [rel g_mmap_size]
+    cmp     r12, rbx
+    jbe     .u_rel_fd
+    mov     rdi, rbx
+    mov     rsi, r12
+    sub     rsi, rbx
+    call    sys_munmap
+    sub     rbx, [rel g_mmap_base]
+    mov     [rel g_mmap_size], rbx
+.u_rel_fd:
+    mov     ebx, [rel g_gguf_fd_p1]
+    test    ebx, ebx
+    jz      .u_rel_done
+    mov     dword [rel g_gguf_fd_p1], 0
+    dec     ebx
+    mov     edi, ebx
+    call    sys_fadvise64_dontneed
+    mov     edi, ebx
+    call    sys_close
+.u_rel_done:
 
     xor     eax, eax
     jmp     .u_ret

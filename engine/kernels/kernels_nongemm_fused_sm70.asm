@@ -772,10 +772,11 @@ k_kv_norm_rope_256_sm70:
     S_FSEL_R            %5, R10, %5, P3, CTRL_ALU(6)
 %endmacro
 
-%macro P3_FA2_SOFTMAX_ROW 7
-    ; args: s0, s1, s4, s5, m_reg, l_reg, o_row_off (0 for r0, 2 for r2)
-    ; Reduces across 8 lanes sharing same row via SHFL.BFLY(2, 4, 8)
-    ; Rescales all 32 O regs (db=0..7) for that row by alpha = exp2((m_old-m_new)*LOG2E)
+%macro P3_FA2_SOFTMAX_ROW 8
+    ; args: s0, s1, s4, s5, m_reg, l_reg, o_row_off (0 for r0, 2 for r2), lbl_prefix
+    ; Reduces row max across 8 lanes via SHFL.BFLY(2, 4, 8); skips 32-reg O & l rescale
+    ; via uniform VOTE.ANY when every lane in the warp has m_new == m_old (alpha == 1.0f exact).
+    ; Defers l_row SHFL.BFLY(2, 4, 8) warp reduction to Phase 4 epilogue (once per CTA).
     S_FMAX_R            R0, %1, %2, CTRL_ALU(1)
     S_FMAX_R            R1, %3, %4, CTRL_ALU(6)
     S_FMAX_R            R0, R0, R1, CTRL_ALU(6)
@@ -787,33 +788,37 @@ k_kv_norm_rope_256_sm70:
     S_FMAX_R            R0, R0, R1, CTRL_WAIT(1, 6)
     S_FMAX_R            R0, R0, %5, CTRL_ALU(6)             ; m_new
 
-    S_FSUB_R            R2, %5, R0, CTRL_ALU(1)             ; m_old - m_new
     S_FSUB_R            %1, %1, R0, CTRL_ALU(1)
     S_FSUB_R            %2, %2, R0, CTRL_ALU(1)
     S_FSUB_R            %3, %3, R0, CTRL_ALU(1)
-    S_FSUB_R            %4, %4, R0, CTRL_ALU(3)
+    S_FSUB_R            %4, %4, R0, CTRL_ALU(1)
+    S_ISETP_U32_R       CMP_NE, P1, R0, %5, CTRL_ALU(1)     ; P1 = (m_new != m_old bitwise)
 
     S_MOV_I             R3, F32_NEG_150, CTRL_ALU(1)
-    S_FMUL_I            R2, R2, F32_LOG2E, CTRL_ALU(1)
     S_FMUL_I            %1, %1, F32_LOG2E, CTRL_ALU(1)
     S_FMUL_I            %2, %2, F32_LOG2E, CTRL_ALU(1)
     S_FMUL_I            %3, %3, F32_LOG2E, CTRL_ALU(1)
-    S_FMUL_I            %4, %4, F32_LOG2E, CTRL_ALU(3)
+    S_FMUL_I            %4, %4, F32_LOG2E, CTRL_ALU(6)
 
-    S_FMAX_R            R2, R2, R3, CTRL_ALU(1)
     S_FMAX_R            %1, %1, R3, CTRL_ALU(1)
     S_FMAX_R            %2, %2, R3, CTRL_ALU(1)
     S_FMAX_R            %3, %3, R3, CTRL_ALU(1)
-    S_FMAX_R            %4, %4, R3, CTRL_ALU(6)
+    S_FMAX_R            %4, %4, R3, CTRL_ALU(1)
+    S_VOTE_ANY          R2, P0, P1, CTRL_ALU(6)             ; 15c after ISETP; uniform P0 = !ALL(eq)
 
-    S_MUFU              MUFU_EX2, R2, R2, CTRL_WR(0, 1)     ; alpha (bar 0)
     S_MUFU              MUFU_EX2, %1, %1, CTRL_WR(1, 1)     ; p0 (bar 1)
     S_MUFU              MUFU_EX2, %2, %2, CTRL_WR(2, 1)     ; p1 (bar 2)
     S_MUFU              MUFU_EX2, %3, %3, CTRL_WR(3, 1)     ; p4 (bar 3)
-    S_MUFU              MUFU_EX2, %4, %4, CTRL_WR(4, 2)     ; p5 (bar 4)
+    S_MUFU              MUFU_EX2, %4, %4, CTRL_WR(4, 5)     ; p5 (bar 4); 14c after VOTE before BRA
+    S_BRA               .%8_no_rs, PRED_NP0, CTRL_ALU(5)
+
+    S_FSUB_R            R2, %5, R0, CTRL_ALU(6)             ; m_old - m_new
+    S_FMUL_I            R2, R2, F32_LOG2E, CTRL_ALU(6)
+    S_FMAX_R            R2, R2, R3, CTRL_ALU(6)
+    S_MUFU              MUFU_EX2, R2, R2, CTRL_WR(0, 2)     ; alpha (bar 0)
 
     S_MOV_R             %5, R0, CTRL_WAIT(1, 1)             ; m = m_new (wait alpha bar 0)
-    S_FMUL_R            %6, %6, R2, CTRL_ALU(1)             ; l *= alpha
+    S_FMUL_R            %6, %6, R2, CTRL_ALU(1)             ; l_lane *= alpha
     %assign _db 0
     %rep 8
         %assign _ob (56 + _db*8 + (%7))
@@ -824,15 +829,11 @@ k_kv_norm_rope_256_sm70:
         %assign _db (_db + 1)
     %endrep
 
+.%8_no_rs:
+    ; Local per-lane sum only; warp SHFL.BFLY(2, 4, 8) reduction runs once in Phase 4
     S_FADD_R            R4, %1, %2, CTRL_WAIT(6, 1)
     S_FADD_R            R5, %3, %4, CTRL_WAIT(24, 6)
     S_FADD_R            R4, R4, R5, CTRL_ALU(6)
-    S_SHFL_BFLY         R5, R4, 2, CTRL_WR(0, 2)
-    S_FADD_R            R4, R4, R5, CTRL_WAIT(1, 6)
-    S_SHFL_BFLY         R5, R4, 4, CTRL_WR(0, 2)
-    S_FADD_R            R4, R4, R5, CTRL_WAIT(1, 6)
-    S_SHFL_BFLY         R5, R4, 8, CTRL_WR(0, 2)
-    S_FADD_R            R4, R4, R5, CTRL_WAIT(1, 6)
     S_FADD_R            %6, %6, R4, CTRL_ALU(6)
 %endmacro
 
@@ -1461,8 +1462,8 @@ k_attn_gate_256_fa2_v2_32_sm70:
     P3_FA2_MASK4        R26, R42, R43, R46, R47
     P3_FA2_MASK4        R27, R44, R45, R48, R49
 
-    P3_FA2_SOFTMAX_ROW  R42, R43, R46, R47, R50, R52, 0
-    P3_FA2_SOFTMAX_ROW  R44, R45, R48, R49, R51, R53, 2
+    P3_FA2_SOFTMAX_ROW  R42, R43, R46, R47, R50, R52, 0, sm0
+    P3_FA2_SOFTMAX_ROW  R44, R45, R48, R49, R51, R53, 2, sm2
 
     ; --- 3d. Store P[32, 32] FP16 -> smem_P (0x4000..0x47FF, 0-way STS.32) ---
     ; Wait until all warps finish reading smem_K before overwriting 0x4000..0x7FFF!
@@ -1595,6 +1596,16 @@ k_attn_gate_256_fa2_v2_32_sm70:
     ; Ensure 24c static stall after final HMMA before reading R56..R119!
     S_NOP               CTRL_YLD(12)
     S_NOP               CTRL_YLD(12)
+
+    ; Deferred interleaved l_row warp reduction across 8 lanes/row (XOR 2, 4, 8) once post-loop
+    %assign _lm 2
+    %rep 3
+        S_SHFL_BFLY     R0, R52, _lm, CTRL_WR(0, 1)
+        S_SHFL_BFLY     R1, R53, _lm, CTRL_WR(1, 2)
+        S_FADD_R        R52, R52, R0, CTRL_WAIT(1, 1)
+        S_FADD_R        R53, R53, R1, CTRL_WAIT(2, 6)
+        %assign _lm (_lm * 2)
+    %endrep
 
     S_MUFU              MUFU_RCP, R52, R52, CTRL_WR(0, 1)   ; inv_l0
     S_MUFU              MUFU_RCP, R53, R53, CTRL_WR(1, 1)   ; inv_l2

@@ -32,7 +32,7 @@ extern df2_gpu_fc_sc, df2_gpu_5l_kv_sc, df2_gpu_sel_hid_sc, df2_gpu_layers_sc
 
 extern q38_upload_weights, q38_gguf_estimate_vram_tp2
 extern q38_gpu_layers, q38_gpu_embd, q38_gpu_out_norm, q38_gpu_lmhead
-extern st_vfp6_upload_tp2, st_vfp6_estimate_vram_tp2, st_gpu_embd, st_gpu_out_norm, st_gpu_lmhead, st_gpu_perm_lut, st_gpu_layers, st_perm_host_ptr, st_parse_kv_v_center_file
+extern st_vfp6_upload_tp2, st_vfp6_close, st_vfp6_estimate_vram_tp2, st_gpu_embd, st_gpu_out_norm, st_gpu_lmhead, st_gpu_perm_lut, st_gpu_layers, st_perm_host_ptr, st_parse_kv_v_center_file
 extern k_dq_vfp6_f16_sm70
 
 extern k_dq_i8g64_f16_sm70
@@ -3459,12 +3459,12 @@ q38_engine_init:
     ; and build inverse table for dflash_supp_ids[512]!
     mov     rdi, [rel st_perm_host_ptr]
     test    rdi, rdi
-    jz      .up_weights_done
+    jz      .up_st_close
     mov     esi, [rel st_frspec_pre_sharded]
     call    q38_b8_init_perm_host_lut
     mov     eax, [rel g_frspec_m]
     cmp     eax, -1
-    je      .up_weights_done                    ; explicitly disabled via --frspec off
+    je      .up_st_close                        ; explicitly disabled via --frspec off
     test    eax, eax
     jnz     .up_fr_set
     mov     eax, 16384                          ; default 32K+512 draft head (16384/GPU)!
@@ -3474,6 +3474,8 @@ q38_engine_init:
     mov     edx, eax
     shl     edx, 1                              ; base_v = 2 * g_frspec_m (32768 or 65536)
     call    df2_supp_build_inv
+.up_st_close:
+    call    st_vfp6_close                       ; munmap + fadvise64(DONTNEED) + close all shards
     jmp     .up_weights_done
 .up_gguf_path:
     call    q38_upload_weights
