@@ -338,20 +338,20 @@ k_pr7_tap_f32_to_f16_clamped_sm70:
     S_NOP               CTRL_WAIT(2, 1)                     ; wait bar 1 (R8..11)
     S_LDG_E_128         R20, R6, 12288, CTRL_WR(1, 1)       ; reuse drained bar 1!
     PR7_CLAMP_PACK4_F16 R8,  R9,  R10, R11, R28, R29, R30, R31
-    S_STG_E_64          R4,  0,    R28, CTRL_RD(5, 1)
+    S_STG_E_64          R4,  0,    R28, CTRL_RD(5, 2)
 
     S_NOP               CTRL_WAIT(40, 1)                    ; wait bar 3 (R12..15) + bar 5
     S_LDG_E_128         R24, R6, 16384, CTRL_WR(3, 1)       ; reuse drained bar 3!
     PR7_CLAMP_PACK4_F16 R12, R13, R14, R15, R28, R29, R30, R31
-    S_STG_E_64          R4,  2048, R28, CTRL_RD(5, 1)
+    S_STG_E_64          R4,  2048, R28, CTRL_RD(5, 2)
 
     S_NOP               CTRL_WAIT(48, 1)                    ; wait bar 4 (R16..19) + bar 5
     PR7_CLAMP_PACK4_F16 R16, R17, R18, R19, R28, R29, R30, R31
-    S_STG_E_64          R4,  4096, R28, CTRL_RD(5, 1)
+    S_STG_E_64          R4,  4096, R28, CTRL_RD(5, 2)
 
     S_NOP               CTRL_WAIT(34, 1)                    ; wait bar 1 (R20..23) + bar 5
     PR7_CLAMP_PACK4_F16 R20, R21, R22, R23, R28, R29, R30, R31
-    S_STG_E_64          R4,  6144, R28, CTRL_RD(5, 1)
+    S_STG_E_64          R4,  6144, R28, CTRL_RD(5, 2)
 
     S_NOP               CTRL_WAIT(40, 1)                    ; wait bar 3 (R24..27) + bar 5
     PR7_CLAMP_PACK4_F16 R24, R25, R26, R27, R28, R29, R30, R31

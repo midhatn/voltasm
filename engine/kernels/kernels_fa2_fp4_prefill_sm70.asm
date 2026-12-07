@@ -441,7 +441,11 @@ k_attn_gate_256_fa2_fp4_nope_32_sm70:
     S_LDG_E             R65, R8, 0, CTRL_WR(4, 1)               ; sin (bar 4)
     %assign _k 0
     %rep 8
-        S_LDG_E         (56+_k), R4, (_k*128), CTRL_WR(0, 1)
+        %if _k == 7
+            S_LDG_E     (56+_k), R4, (_k*128), CTRL_WR(0, 2)
+        %else
+            S_LDG_E     (56+_k), R4, (_k*128), CTRL_WR(0, 1)
+        %endif
         %assign _k (_k + 1)
     %endrep
 

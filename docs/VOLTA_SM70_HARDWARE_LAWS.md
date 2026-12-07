@@ -63,7 +63,7 @@ before `FMNMX`).
 
 Enforced by: `toolchain/audit_sass_sm70.py` (`HADD2.F32 <8c`, `IADD3->FP32 <5c`,
 `IMAD.WIDE->LDG/STG <4c`) and `toolchain/check_raw_sm70.py` Pass 1 (full-CFG multi-pipe RAW).
-All `162` shipped SM70 kernels satisfy every rule above fail-closed with `0` errors, `0` warnings,
+All `174` shipped SM70 kernels satisfy every rule above fail-closed with `0` errors, `0` warnings,
 and no legacy allowlist.
 
 ---
@@ -79,9 +79,13 @@ On Volta `SM70`, conversion, FP64, and transcendental instructions execute on va
 - **Barrier non-reuse law:** Reassigning a write barrier `Bi` to another instruction along ANY
   control-flow path (straight-line, branch merge, or loop back-edge) while an XU/SFU operation
   on `Bi` has not yet been drained by `wait & (1 << i)` corrupts pending results.
+- **Barrier arm-window law (zero allowlist):** Any instruction setting a scoreboard read or write
+  barrier (`rd_bar in 0..5` or `wr_bar in 0..5`) MUST encode **`stall >= 2`** if any direct CFG
+  successor immediately waits on `1 << bar` (`wait_mask & (1 << bar) != 0`). Issuing `stall = 1`
+  directly before `wait` on the same barrier races the GV100 scoreboard arm window.
 
-Enforced by: `toolchain/hazards.py` (`xu-barrier-reuse`) and `toolchain/audit_sass_sm70.py`
-(`check_scoreboards`).
+Enforced by: `toolchain/hazards.py` (`xu-barrier-reuse`), `toolchain/audit_sass_sm70.py`
+(`check_scoreboards`), and `toolchain/check_raw_sm70.py` (Pass 1b barrier arm-window guard).
 
 ---
 

@@ -13,7 +13,10 @@ Volta SM70 static SASS hazard auditor:
      - <6c INT (incl. PRMT) / FALU / IMAD / FP32 -> MIO store data register (STG/STS)
      - <9c FP16x2 (HADD2 / HADD2.F32 / HMUL2 / HFMA2) or FP64 (DMUL/DADD/DFMA) -> any consumer
      - <12c ISETP/FSETP/R2P -> predicated/branch/FSEL consumer (6c for SEL)
-  2. Full CFG dataflow Volta MIO address/source WAR hazard check
+  2. CFG scoreboard barrier arm-window check (zero allowlist):
+     - <2c stall on rd_bar < 6 or wr_bar < 6 immediately before a direct CFG
+       successor whose wait_mask waits on (1 << bar)
+  3. Full CFG dataflow Volta MIO address/source WAR hazard check
      (catches LDG/LDS/STG/STS address or data registers clobbered before their
       assigned WR/RD scoreboard barrier is waited across all branches & loops!)
 """
@@ -369,6 +372,20 @@ def analyze_kernel(chunk, dis):
             for s in succs_map[ci]:
                 stack.append((s, cyc + max(cstall, 1), nlr, nlp))
 
+    # --- Pass 1b: CFG scoreboard barrier arm-window check (stall >= 2 before immediate wait) ---
+    # On Volta SM70 (GV100), rd_bar < 6 or wr_bar < 6 with stall < 2 immediately before
+    # a direct CFG successor waiting on (1 << bar) races the barrier arm window.
+    for idx, (pc, txt, stall, wr_bar, rd_bar, wait_mask) in enumerate(k_insns):
+        if stall >= 2 or (rd_bar >= 6 and wr_bar >= 6):
+            continue
+        op = parsed[idx][0]
+        for si in succs_map[idx]:
+            spc, stxt, _, _, _, swm = k_insns[si]
+            if rd_bar < 6 and (swm & (1 << rd_bar)):
+                errs.add((spc, stxt, f"B{rd_bar} rd_bar from 0x{pc:x}({op}) arm-window stall={stall}c < 2c before wait"))
+            if wr_bar < 6 and (swm & (1 << wr_bar)):
+                errs.add((spc, stxt, f"B{wr_bar} wr_bar from 0x{pc:x}({op}) arm-window stall={stall}c < 2c before wait"))
+
     # --- Pass 2: Full CFG dataflow MIO address/source WAR check ---
     war_findings = set()
     if k_insns:
@@ -482,7 +499,7 @@ def audit_object(obj, disasm_mode="auto", nvdisasm_override=None):
 
     print(
         f"check_raw_sm70: {len(syms)} kernels checked, {hard_errs} CFG RAW errors "
-        f"(<4c ALU / <5c IADD->FP/FALU / <6c cross-pipe/INT->FP/FALU/IMAD.MOV/FSEL/FMNMX/INT->FP16x2/MIO-addr/MIO-data/SHFL "
+        f"(<2c bar-arm / <4c ALU / <5c IADD->FP/FALU / <6c cross-pipe/INT->FP/FALU/IMAD.MOV/FSEL/FMNMX/INT->FP16x2/MIO-addr/MIO-data/SHFL "
         f"/ <9c FP16x2/FP64 / <12c pred), "
         f"{mio_war_errs} CFG MIO-addr/src WAR errors."
     )

@@ -15,7 +15,8 @@ default rel
 
 extern g_ctx, gg_encode_prompt, tok_write_stdout, g_gpu_poisoned, g_nvl_abort_ptrs
 %define HAVE_NVL_ABORT_PTRS 1
-extern q38_gguf_load, q38_engine_init, q38_engine_reset, q38_forward_batch
+extern q38_gguf_load, q38_engine_init, q38_engine_reset, q38_forward_batch, g_pf_skip_tail
+%define HAVE_PF_SKIP_TAIL 1
 extern df2_gguf_load, q38_df2_ingest_tap_slice, q38_df2_begin_decode
 extern q38_df2_step, q38_df2_commit_meta, q38_df2_flush
 extern g_df2_steps, g_df2_acc_total, g_df2_draft_ns, g_df2_verify_ns
@@ -2208,10 +2209,16 @@ _start:
     mov     eax, eax
     mov     ecx, [rel g_sampling_active]
     push    rcx
+    mov     dword [rel g_pf_skip_tail], 0
     lea     rdx, [rbp + rax]
     cmp     rdx, r12
     jge     .cli_pp_sm_ok
     mov     dword [rel g_sampling_active], 0
+    mov     edx, [rel g_max_seq]
+    lea     rcx, [rbx + rax]
+    cmp     rcx, rdx
+    jge     .cli_pp_sm_ok
+    mov     dword [rel g_pf_skip_tail], 1
 .cli_pp_sm_ok:
     push    rax
     lea     rdi, [prompt_buf + rbp*4]

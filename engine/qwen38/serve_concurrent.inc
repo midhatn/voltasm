@@ -158,7 +158,7 @@
 %define SSL_PROMPT_BUF_PTR          152         ; u64 u32[tok_cap]
 %define SSL_TC_BUF_PTR              160         ; u64 u8[32768]
 %define SSL_CUR_POS                 168         ; u32 logical slot position
-%define SSL_PAD0                    172         ; u32
+%define SSL_SEM_CKPT_NEXT           172         ; u32 deferred last <|im_end|>+1 after penultimate fires
 %define SSL_PAD1                    176         ; u64
 %define SSL_PAD2                    184         ; u64
 %define SSL_REQ_COPY                192         ; u8[160] HttpParsedReq snapshot
@@ -1706,6 +1706,7 @@ _sc_bind_slot_req:
     mov     dword [rbp + SSL_PREFILL_MODE], SRV_PMODE_NONE
     mov     dword [rbp + SSL_PREFILL_STARTED], 0
     mov     dword [rbp + SSL_SEM_CKPT_POS], 0
+    mov     dword [rbp + SSL_SEM_CKPT_NEXT], 0
     mov     dword [rbp + SSL_PARENT_SLOT], PFX_INVALID_ID
     mov     dword [rbp + SSL_LAST_CKPT_POS], 0
     mov     dword [rbp + SSL_FINISH_FLAGS], HTTP_TOK_FINISH_LENGTH
@@ -2129,6 +2130,7 @@ _sc_exec_prefill:
 
 .scpf_s0_plan_sem:
     mov     dword [rbp + SSL_SEM_CKPT_POS], 0
+    mov     dword [rbp + SSL_SEM_CKPT_NEXT], 0
     cmp     dword [rel g_pfx_active], 0
     je      .scpf_started
     mov     edi, [rel g_pc_evict_only]
@@ -2150,10 +2152,30 @@ _sc_exec_prefill:
     dec     ecx
     jmp     .scpf_sem_lp
 .scpf_sem_hit:
-    inc     ecx
+    lea     eax, [ecx + 1]
+    cmp     eax, r13d
+    jae     .scpf_sem_prev
+    mov     [rbp + SSL_SEM_CKPT_POS], eax
+.scpf_sem_prev:
+    dec     ecx
+.scpf_sem_lp2:
+    cmp     ecx, [rbp + SSL_CACHED_TOKS]
+    jl      .scpf_started
+    cmp     [r14 + rcx*4], edx
+    je      .scpf_sem_hit2
+    dec     ecx
+    jmp     .scpf_sem_lp2
+.scpf_sem_hit2:
+    inc     ecx                             ; prev_sem_ckpt_pos = idx + 1
+    cmp     ecx, 64                         ; require >= 64 tokens (at least 1 full KV block)
+    jb      .scpf_started
     cmp     ecx, r13d
     jae     .scpf_started
-    mov     [rbp + SSL_SEM_CKPT_POS], ecx
+    cmp     ecx, [rbp + SSL_SEM_CKPT_POS]
+    je      .scpf_started
+    mov     eax, [rbp + SSL_SEM_CKPT_POS]
+    mov     [rbp + SSL_SEM_CKPT_POS], ecx   ; fire penultimate first (strictly < last)
+    mov     [rbp + SSL_SEM_CKPT_NEXT], eax  ; defer last (COW-chained onto penultimate!)
     jmp     .scpf_started
 
 .scpf_init_rag:
@@ -2217,6 +2239,13 @@ _sc_exec_prefill:
 .scpf_s0_fwd:
     mov     [rsp + 20], eax                 ; ck
     mov     dword [rel g_sampling_active], 0
+%ifdef HAVE_PF_SKIP_TAIL
+    xor     ecx, ecx
+    lea     edx, [ebx + eax]
+    cmp     edx, r13d
+    setl    cl
+    mov     [rel g_pf_skip_tail], ecx
+%endif
     lea     rdi, [r14 + rbx*4]
     mov     esi, eax
     mov     edx, ebx
@@ -2264,15 +2293,23 @@ _sc_exec_prefill:
     mov     [rbp + SSL_PREFILL_POS], ebx
     mov     [rbp + SSL_CUR_POS], ebx
 
-    ; Optional semantic <|im_end|> URC snapshot
+    ; Optional semantic <|im_end|> URC snapshot (penultimate then last, COW-chained!)
     cmp     ebx, [rbp + SSL_SEM_CKPT_POS]
     jne     .scpf_s0_lp
     mov     dword [rbp + SSL_LAST_CKPT_POS], ebx
-    mov     dword [rbp + SSL_SEM_CKPT_POS], 0
-    ; Only mark df2_ring_synced=1 when staging slot 0 (whose G_DF2_AUX_VA holds the ring)
+    mov     eax, [rbp + SSL_SEM_CKPT_NEXT]
+    mov     [rbp + SSL_SEM_CKPT_POS], eax
+    mov     dword [rbp + SSL_SEM_CKPT_NEXT], 0
+    ; Only mark df2_ring_synced=1 when staging slot 0 AND the DF2 ring window covers ebx
     xor     eax, eax
     cmp     dword [rsp + 0], 0
     jne     .scpf_sem_rs
+    cmp     r13d, SRV_DF2_WIN
+    jbe     .scpf_sem_df2_ok
+    lea     edx, [ebx + 64]
+    cmp     edx, r13d
+    jb      .scpf_sem_rs
+.scpf_sem_df2_ok:
     mov     eax, [rbp + SSL_DF2_RING_OK]
 .scpf_sem_rs:
     mov     [rel g_df2_ring_synced], eax
