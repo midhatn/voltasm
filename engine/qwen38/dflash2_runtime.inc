@@ -2497,6 +2497,7 @@ q38_df2_step:
     jbe     .red_g0
     mov     edx, [r9 + rax + 4]
 .red_g0:
+    call    q38_b8_remap_tok_edx
     mov     [rdi + rcx*4], edx
     inc     ecx
     jmp     .red_lp
