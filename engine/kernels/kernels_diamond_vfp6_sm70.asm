@@ -363,8 +363,7 @@ k_dq_i8g64_f16_sm70:
     S_EXIT              PRED_P0, CTRL_ALU(4)
 
     S_SHF_R_U32_I       R42, R0, 5, CTRL_ALU(1)             ; sub = warp_id (0..7)
-    S_MOV_I             R56, DIA_F16X2_1024,     CTRL_ALU(1)
-    S_MOV_I             R60, DIA_F16X2_NEG_1152, CTRL_ALU(1)
+    S_LOAD_I8G64_BIAS   R56, R60, P1, CTRL_ALU(1)           ; v1 (0x6400/-1152h) or v2 (0x4800/-9h)
     S_IMAD_R            R10, R1, R8, R3, CTRL_ALU(6)        ; bm*n_sb + sb
     S_IMAD_WIDE_U32_I   R6,  R10, 8448, R6, CTRL_ALU(6)     ; tile_base
     S_SHF_R_U32_I       R11, R42, 1, CTRL_ALU(1)            ; grp = sub >> 1
@@ -1358,9 +1357,8 @@ k_embed_i8g64_batch_q38:
     S_IMAD_I            R19, R3,  8,   R19, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R4,  R19, 4,   R4,  CTRL_ALU(6)
 
-    ; Exact INT8 g=64 unpack -> 4x FP16x2 -> 8x FP32 (0.0 err!)
-    S_MOV_I             R20, DIA_F16X2_1024,     CTRL_ALU(1)
-    S_MOV_I             R21, DIA_F16X2_NEG_1152, CTRL_ALU(4)
+    ; Exact INT8 g=64 unpack -> 4x FP16x2 -> 8x FP32 (0.0 err; v1 or v2 via c0[0x2e8]!)
+    S_LOAD_I8G64_BIAS   R20, R21, P1, CTRL_ALU(6)
     S_PRMT_I            R22, R18, 0x1010, RZ,    CTRL_WAIT(2, 1) ; wait scale bar 1 -> S_h2
     S_PRMT_I            R24, R16, 0x5150, R20,   CTRL_WAIT(1, 1) ; wait q8 bar 0!
     S_PRMT_I            R25, R16, 0x5352, R20,   CTRL_ALU(1)

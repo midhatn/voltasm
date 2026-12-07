@@ -32,7 +32,7 @@ extern df2_gpu_fc_sc, df2_gpu_5l_kv_sc, df2_gpu_sel_hid_sc, df2_gpu_layers_sc
 
 extern q38_upload_weights, q38_gguf_estimate_vram_tp2
 extern q38_gpu_layers, q38_gpu_embd, q38_gpu_out_norm, q38_gpu_lmhead
-extern st_vfp6_upload_tp2, st_vfp6_close, st_vfp6_estimate_vram_tp2, st_gpu_embd, st_gpu_out_norm, st_gpu_lmhead, st_gpu_perm_lut, st_gpu_layers, st_perm_host_ptr, st_parse_kv_v_center_file
+extern st_vfp6_upload_tp2, st_vfp6_close, st_vfp6_estimate_vram_tp2, st_gpu_embd, st_gpu_out_norm, st_gpu_lmhead, st_gpu_perm_lut, st_gpu_layers, st_perm_host_ptr, st_parse_kv_v_center_file, g_vfp6_i8g64_v2
 extern st_parse_dlsa_router_file, dlsa_compute_vram_layout, dlsa_plan_step
 extern k_dq_vfp6_f16_sm70
 
@@ -451,6 +451,7 @@ global q38_print_profile
 %define CTRL_DF2_T16_ID_OFF   0x9C00    ; [7, 16] u32 = 448 B DFlash2 draft Top-16 canonical IDs
 %define CTRL_DF2_FAR_ROPE_OFF 0xA000    ; [2, 64] f32 = 512 B Far-KV base RoPE cos/sin(p0-2048)
 %define CTRL_NVL_ABORT_OFF    0xA400    ; u32 host-mapped NVLink spin-wait watchdog abort word (0=ok, 1=host, 2=timeout)
+%define DIA_I8G64_V2_C0       0x2e8     ; uniform cbuf0 u32 diamond-vfp6-v2 flag (0=v1 0x6400, 1=v2 0x4800)
 %define NVL_WD_ABORT_C0       0x2f0     ; uniform cbuf0 u64 abort_va trailer slot
 %define NVL_WD_TIMEOUT_C0     0x2f8     ; uniform cbuf0 u32 timeout_us override slot (0=default ~2.5s)
 
@@ -957,6 +958,8 @@ emit_qmd:
 .eq_no_nvl_ab:
     mov     [rdx + NVL_WD_ABORT_C0], rcx
     mov     qword [rdx + NVL_WD_TIMEOUT_C0], 0
+    mov     ecx, [rel g_vfp6_i8g64_v2]
+    mov     [rdx + DIA_I8G64_V2_C0], ecx
     pop     r15
     pop     r14
     pop     r13

@@ -503,6 +503,12 @@ vis_emit_qmd:
     dec     ecx
     jnz     .veq_zlp
 
+%ifndef DIA_I8G64_V2_C0
+%define DIA_I8G64_V2_C0         0x2e8
+%endif
+    mov     ecx, [rel g_vfp6_i8g64_v2]
+    mov     [rdx + DIA_I8G64_V2_C0], ecx
+
     mov     rax, rbx                                    ; qmd_ptr
     ; rdx = cbuf0_ptr
     pop     r15

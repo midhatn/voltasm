@@ -456,6 +456,11 @@ k_dflash_supp_score_i8g64_sm70:
     S_ISETP_U32_R       CMP_GE, P0, R32, R27, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
 
+    ; diamond-vfp6-v2 (c0[0x2e8] != 0, scale_shift=128.0): exact FP32 multiply by 2^-7
+    S_MOV_C0            R35, DIA_I8G64_V2_C0, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_NE, P2, R35, 0, CTRL_YLD(13)
+    S_FMUL_I            R0, R0, DIA_I8G64_F32_INV128, CTRL_ALU(6), PRED_P2
+
     ; Check invalid_mask bit j -> output -inf if row was >= M_local
     S_SHF_L_U32_R       R33, R29, R31, RZ, CTRL_ALU(6)      ; 1 << j
     S_LOP3_R            R33, R28, R33, LOP3_AND, CTRL_ALU(6)
