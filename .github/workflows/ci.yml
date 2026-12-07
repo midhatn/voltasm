@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-and-audit-cpu:
-    name: Zero-CUDA Build, Static ELF, Unit Tests & 78,176-Slot SM70 Audit
+    name: Zero-CUDA Build, Static ELF, Unit Tests & 79,152-Slot SM70 Audit
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -33,10 +33,10 @@ jobs:
       - name: Run unit tests, emulator/QMD/sandbox/server/URC/HGCA/batch/tokenizer/auditor tests, .sass examples & provenance gate
         run: make test
 
-      - name: Run zero-GPU SM70 SASS emulator oracle, KV V-centering, Ampere QMD v3.0, sandbox guard, sampler & upgrade suite (167 tests, -W error)
+      - name: Run zero-GPU SM70 SASS emulator oracle, KV V-centering, Ampere QMD v3.0, sandbox guard, sampler & upgrade suite (186 tests, -W error)
         run: make emu-ci
 
-      - name: Run full 78,176-slot SM70 round-trip & 3-layer CFG hazard audit (CPU-only)
+      - name: Run full 79,152-slot SM70 round-trip & 3-layer CFG hazard audit (CPU-only)
         run: make audit-cpu
 
       - name: Run repository hygiene, attribution, and documentation link check
