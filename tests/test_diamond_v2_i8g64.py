@@ -34,7 +34,7 @@ Covers:
      - End-to-end native packed RD32 tiles fed straight into emu_sm70 kernels (0-ULP)
      - st_vfp6_close preserves g_vfp6_i8g64_v2; reload v1 resets cleanly
      - Fail-closed rejection (rc=-1, 0 leaked FDs, flags reset, exact g_vfp6_meta_err)
-       on unknown format_version (diamond-vfp6-v3), bad/mismatched i8g64_scale_shift,
+       on unknown format_version (diamond-vfp6-v99), bad/mismatched i8g64_scale_shift,
        bad/mismatched i8g64_v2_offset_binary, and cross-shard metadata conflicts
   4. Mixed v2 main + v1 dflash2 isolation, host QMD emitter wiring (emit_qmd,
      pbt_emit_qmd, vis_emit_qmd), and ./voltasm CLI fail-closed check.
@@ -1062,7 +1062,7 @@ class TestDiamondV2LoaderAndWiring(unittest.TestCase):
         dummy_t = [("model.language_model.norm.weight", "F32", [4], b"\x00" * 16)]
 
         bad_cases: list[tuple[str, dict[str, str], int]] = [
-            ("v3", {"format_version": "diamond-vfp6-v3"}, 1),
+            ("v99", {"format_version": "diamond-vfp6-v99"}, 1),
             ("unknown", {"format_version": "unknown-v9"}, 1),
             ("v2_sh64", {"format_version": "diamond-vfp6-v2", "i8g64_scale_shift": "64.0"}, 2),
             ("v2_sh1", {"format_version": "diamond-vfp6-v2", "i8g64_scale_shift": "1.0"}, 2),
@@ -1162,11 +1162,11 @@ class TestDiamondV2LoaderAndWiring(unittest.TestCase):
         self.assertNotIn("QT_I8G64_RD32", df2_st)
         self.assertIn("df2_st_upload_codebook:", df2_st)
 
-        # CLI fail-closed check against ./voltasm on diamond-vfp6-v3 and bad scale_shift
+        # CLI fail-closed check against ./voltasm on diamond-vfp6-v99 and bad scale_shift
         if VOLTASM_BIN.is_file():
             td = Path(self._tmp.name)
             for tag, meta in (
-                ("cli_v3", {"format_version": "diamond-vfp6-v3"}),
+                ("cli_v99", {"format_version": "diamond-vfp6-v99"}),
                 ("cli_sh64", {"format_version": "diamond-vfp6-v2", "i8g64_scale_shift": "64.0"}),
             ):
                 p = td / f"{tag}.safetensors"

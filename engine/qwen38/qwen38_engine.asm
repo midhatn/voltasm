@@ -37,6 +37,9 @@ extern st_parse_dlsa_router_file, dlsa_compute_vram_layout, dlsa_plan_step
 extern k_dq_vfp6_f16_sm70
 
 extern k_dq_i8g64_f16_sm70
+extern k_dq_i3g128_f16_sm70, k_gemv_bn8_hmma_i3g128_sm70
+extern k_gemv_bn16_hmma_i3g128_sm70, k_gemv_bn32_hmma_i3g128_sm70
+extern k_embed_i4g64_batch_q38
 
 extern k_gemm_vfp6_rd32_h884_sm70
 extern k_gemm_i8g64_rd32_h884_sm70
@@ -222,6 +225,8 @@ global q38_print_profile
 %define QT_I8G64_RD32       121                 ; DIAMOND INT8 (g=64, 8448 B/tile)
 %define QT_U32_LUT          122                 ; FR-Spec perm_to_vocab u32 LUT
 %define QT_FP8E4M3_RD32     123                 ; Top-7 FP8-E4M3 RD32 (8192 B/tile)
+%define QT_I3G128_RD32      124                 ; DIAMOND v3 INT3 (g=128, 3200 B/tile, 3.125 bpw)
+%define QT_I4G64_RD32       125                 ; DIAMOND v3 INT4 (g=64, 4352 B/tile, 4.250 bpw)
 
 %define SL_ATTN_NORM        0
 %define SL_POST_NORM        1
@@ -676,6 +681,8 @@ get_dq_koff:
     je      .vfp6_rd32
     cmp     edi, QT_I8G64_RD32
     je      .i8g64_rd32
+    cmp     edi, QT_I3G128_RD32
+    je      .i3g128_rd32
     ; QT_IQ4_NL
     lea     rax, [rel k_dq_iq4_nl_f16]
     sub     rax, rcx
@@ -716,6 +723,9 @@ get_dq_koff:
 .i8g64_rd32: lea rax, [rel k_dq_i8g64_f16_sm70]
         sub rax, rcx
         ret
+.i3g128_rd32: lea rax, [rel k_dq_i3g128_f16_sm70]
+        sub rax, rcx
+        ret
 
 ; Helper: emit_dq_slot_qmd(rbx=slot_ptr, rdi=dst_f16_va, esi=M_loc, edx=K_loc) -> rax=qmd, rdx=cbuf0
 ; Handles BOTH 1D legacy/Q21 DQ AND 2D CP4 DQ (QT_IQ4_CP; extensible to all CP4)!
@@ -738,6 +748,8 @@ emit_dq_slot_qmd:
     cmp     eax, QT_VFP6_RD32
     je      .edq_dia
     cmp     eax, QT_I8G64_RD32
+    je      .edq_dia
+    cmp     eax, QT_I3G128_RD32
     je      .edq_dia
 .edq_1d:
     mov     edx, [rbx + GSLOT_SB]
@@ -1918,6 +1930,8 @@ emit_bn8_gemm:
     je      .bn8_i8g64
     cmp     eax, QT_FP8E4M3_RD32
     je      .bn8_fp8
+    cmp     eax, QT_I3G128_RD32
+    je      .bn8_i3g128
     ; Fallback: QT_IQ4_NL raw
     lea     rbx, [rel k_gemv_bn8_hmma_iq4_nl_raw_sm70]
     mov     r15d, 0x5100
@@ -1964,6 +1978,10 @@ emit_bn8_gemm:
     jmp     .bn8_rd32_cfg
 .bn8_fp8:
     lea     rbx, [rel k_gemv_bn8_hmma_fp8e4m3_sm70]
+    mov     r15d, 0x2400
+    jmp     .bn8_rd32_cfg
+.bn8_i3g128:
+    lea     rbx, [rel k_gemv_bn8_hmma_i3g128_sm70]
     mov     r15d, 0x2400
     jmp     .bn8_rd32_cfg
 %ifndef Q21_SK_8K
@@ -2317,17 +2335,22 @@ emit_bn8_gemm:
 
 
 ; Helper: emit_embed_q38(r12=dev_ptr) -> rax=qmd, rdx=cbuf0
-; Dispatches QT_Q4_K / QT_I8G64_RD32 / QT_F16 with identical ABI (grid=(5,1,1), blk=128, regs=48, smem=0x400)
+; Dispatches QT_Q4_K / QT_I8G64_RD32 / QT_I4G64_RD32 / QT_F16 with identical ABI (grid=(5,1,1), blk=128, regs=48, smem=0x400)
 emit_embed_q38:
     mov     eax, [rel q38_gpu_embd + GSLOT_QTYPE]
     cmp     eax, QT_I8G64_RD32
     je      .ee_i8
+    cmp     eax, QT_I4G64_RD32
+    je      .ee_i4
     cmp     eax, QT_F16
     je      .ee_f16
     lea     rsi, [rel k_embed_q4_k_batch_q38]
     jmp     .ee_go
 .ee_i8:
     lea     rsi, [rel k_embed_i8g64_batch_q38]
+    jmp     .ee_go
+.ee_i4:
+    lea     rsi, [rel k_embed_i4g64_batch_q38]
     jmp     .ee_go
 .ee_f16:
     lea     rsi, [rel k_embed_f16_batch_q38]
@@ -5048,6 +5071,12 @@ q38_engine_init:
     ;   Consumes exact same Planar Q6_K q38_gpu_lmhead buffer (+0 MiB VRAM), -2 QMDs, 100% FP32 exact!
     cmp     dword [rel q38_gpu_lmhead + GSLOT_QTYPE], QT_I8G64_RD32
     je      .pf_tail_diamond
+    cmp     dword [rel q38_gpu_lmhead + GSLOT_QTYPE], QT_I3G128_RD32
+    je      .init_fail
+    cmp     dword [rel q38_gpu_lmhead + GSLOT_QTYPE], QT_I4G64_RD32
+    je      .init_fail
+    cmp     dword [rel q38_gpu_lmhead + GSLOT_QTYPE], QT_VFP6_RD32
+    je      .init_fail
     cmp     dword [rel g_decode_compact], 0
     jne     .pf_tail_q22b
     EMIT_Q  k_rmsnorm_lmhead_argmax_planar_sm70, 240, 1, 128, 64, 0x5100

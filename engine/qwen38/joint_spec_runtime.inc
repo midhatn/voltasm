@@ -2823,8 +2823,13 @@ jspec_df2_ms_build_graph:
     mov     eax, [rel q38_gpu_embd + GSLOT_QTYPE]
     lea     rsi, [rel k_embed_q4_k_batch_q38]
     cmp     eax, QT_I8G64_RD32
-    jne     .jmb_emb_f16
+    jne     .jmb_emb_i4
     lea     rsi, [rel k_embed_i8g64_batch_q38]
+    jmp     .jmb_emb_go
+.jmb_emb_i4:
+    cmp     eax, QT_I4G64_RD32
+    jne     .jmb_emb_f16
+    lea     rsi, [rel k_embed_i4g64_batch_q38]
     jmp     .jmb_emb_go
 .jmb_emb_f16:
     cmp     eax, QT_F16

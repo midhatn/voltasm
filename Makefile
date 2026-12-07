@@ -45,7 +45,8 @@ KERNEL_SRCS := \
 	engine/kernels/kernels_attn_multislot_sm70.asm \
 	engine/kernels/kernels_dlsa_sm70.asm \
 	engine/kernels/kernels_df2_multislot_sm70.asm \
-	engine/kernels/kernels_kv_k8v4_sm70.asm
+	engine/kernels/kernels_kv_k8v4_sm70.asm \
+	engine/kernels/kernels_diamond_v3_sm70.asm
 
 COMMON_OBJS := \
 	$(BUILD)/nvrm.o \
@@ -167,6 +168,7 @@ EMU_CI_TESTS := \
 	tests/test_dlsa_sm70.py \
 	tests/test_dlsa_host_runtime.py \
 	tests/test_diamond_v2_i8g64.py \
+	tests/test_diamond_v3_i3g128_sm70.py \
 	tests/test_gdn_fp32_decay.py \
 	tests/test_prefill_lmhead_skip.py \
 	tests/test_df2_multislot_draft_sm70.py \
