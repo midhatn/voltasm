@@ -506,6 +506,48 @@ class CheckRawSm70BuiltinTests(unittest.TestCase):
             errs_same, _ = self._check(src)
             self.assertFalse(errs_same, f"same-pipe INT @ 4c must stay allowed: {errs_same}")
 
+    def test_scoreboard_barrier_arm_window_under_2c(self):
+        # GV100 silicon law: rd_bar < 6 or wr_bar < 6 with stall < 2 immediately before
+        # a direct CFG successor waiting on (1 << bar) races the barrier arm window.
+        bad_cases = [
+            ("STG rd=5 st=1 -> EXIT wait=32", "STG.E.64.SYS [R4], R8 | rd=5 stall={s}\nEXIT | wait=32 stall=5"),
+            ("pred STG rd=5 st=1 -> NOP wait=32", "@P4 STG.E.64.SYS [R4], R8 | rd=5 stall={s}\nNOP | wait=32 stall=1\nEXIT | stall=5"),
+            ("STS rd=2 st=1 -> NOP wait=4", "STS [R4], R8 | rd=2 stall={s}\nNOP | wait=4 stall=1\nEXIT | stall=5"),
+            ("STG rd=5 st=1 -> multi-bit wait", "STG.E.64.SYS [R4], R8 | rd=5 stall={s}\nNOP | wait=34 stall=1\nEXIT | stall=5"),
+            ("LDG wr=0 st=1 -> FMUL wait=1", "LDG.E.SYS R10, [R4] | wr=0 stall={s}\nFMUL R12, R6, R6 | wait=1 stall=6\nEXIT | stall=5"),
+            ("LDS wr=3 st=1 -> IADD3 wait=8", "LDS R10, [R4] | wr=3 stall={s}\nIADD3 R12, R6, R2, RZ | wait=8 stall=4\nEXIT | stall=5"),
+            ("MUFU wr=1 st=1 -> FADD wait=2", "MUFU.RCP R10, R4 | wr=1 stall={s}\nFADD R12, R10, R2 | wait=2 stall=4\nEXIT | stall=5"),
+            ("SHFL wr=4 st=1 -> FMUL wait=16", "SHFL.BFLY PT, R10, R4, 0x1, 0x1f | wr=4 stall={s}\nFMUL R12, R10, R2 | wait=16 stall=4\nEXIT | stall=5"),
+        ]
+        for label, tmpl in bad_cases:
+            for bad_s in (0, 1):
+                with self.subTest(case=label, stall=bad_s):
+                    errs, _ = self._check(tmpl.format(s=bad_s))
+                    self.assertTrue(errs, f"expected arm-window error for {label} at stall={bad_s}")
+                    self.assertTrue(any("arm-window" in msg for _, _, msg in errs), f"unexpected msg: {errs}")
+            with self.subTest(case=label, stall=2):
+                errs_ok, _ = self._check(tmpl.format(s=2))
+                self.assertFalse(errs_ok, f"unexpected error for {label} at stall=2: {errs_ok}")
+
+        # Negative controls: distinct barrier bit, intervening instruction, or dual-bar wr+rd.
+        ok_cases = [
+            "STG.E.64.SYS [R4], R8 | rd=5 stall=1\nNOP | wait=1 stall=1\nEXIT | wait=32 stall=5",
+            "LDG.E.SYS R10, [R4] | wr=0 stall=1\nLDG.E.SYS R11, [R4+0x80] | wr=1 stall=1\nFMUL R12, R10, R10 | wait=1 stall=6\nEXIT | wait=2 stall=5",
+            "STG.E.64.SYS [R4], R8 | rd=5 stall=1\nSTG.E.64.SYS [R4+0x10], R10 | rd=5 stall=2\nEXIT | wait=32 stall=5",
+        ]
+        for src in ok_cases:
+            errs_ok, wars_ok = self._check(src)
+            self.assertFalse(errs_ok, f"expected clean arm-window control: {errs_ok}")
+            self.assertFalse(wars_ok, f"unexpected WAR: {wars_ok}")
+
+        # Dual barrier (both wr and rd) with stall=1 before wait on both flags both barriers.
+        errs_dual, _ = self._check("LDG.E.128.SYS R8, [R4] | wr=0 rd=1 stall=1\nEXIT | wait=3 stall=5")
+        self.assertEqual(len(errs_dual), 2, f"expected both wr and rd arm-window errors, got: {errs_dual}")
+
+        # Branch-target CFG edge: unconditional BRA target does not falsely trigger on dead fallthrough.
+        errs_dead, _ = self._check("STG.E.64.SYS [R4], R8 | rd=5 stall=2\nBRA done | stall=4\nNOP | wait=32 stall=1\ndone: EXIT | wait=32 stall=5")
+        self.assertFalse(errs_dead, f"unexpected error: {errs_dead}")
+
     def test_no_legacy_fmnmx_allowlist_remains(self):
         # All 46 pre-existing FMNMX <6c sites have been raised to >=6c; no bypass table exists.
         self.assertFalse(hasattr(check_raw_sm70, "LEGACY_FMNMX_RAW_ALLOWLIST"))

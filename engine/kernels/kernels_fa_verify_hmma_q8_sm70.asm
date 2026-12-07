@@ -1070,7 +1070,11 @@ k_fa_verify_hmma_q8_0_64_sm70:
     %rep 4
         %assign _ob (_dt * 8)
         S_STG_E_64      R80, (_dt*32 + 0),  (_ob+2), CTRL_RD(5, 1), PRED_P4
-        S_STG_E_64      R80, (_dt*32 + 16), (_ob+6), CTRL_RD(5, 1), PRED_P4
+        %if _dt == 3
+            S_STG_E_64  R80, (_dt*32 + 16), (_ob+6), CTRL_RD(5, 2), PRED_P4
+        %else
+            S_STG_E_64  R80, (_dt*32 + 16), (_ob+6), CTRL_RD(5, 1), PRED_P4
+        %endif
         %assign _dt (_dt + 1)
     %endrep
 

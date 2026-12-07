@@ -931,7 +931,11 @@ k_qk_norm_rope_kv_256_batch_q38:
     ; Store all 8 FP32 Q elements
     %assign _k 0
     %rep 8
-        S_STG_E         R10, (_k*128), (16+_k), CTRL_RD(5, 1)
+        %if _k == 7
+            S_STG_E     R10, (_k*128), (16+_k), CTRL_RD(5, 2)
+        %else
+            S_STG_E     R10, (_k*128), (16+_k), CTRL_RD(5, 1)
+        %endif
         %assign _k (_k + 1)
     %endrep
     S_EXIT              PRED_PT, CTRL_WAIT(32, 5)
