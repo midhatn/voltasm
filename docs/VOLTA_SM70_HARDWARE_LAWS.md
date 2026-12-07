@@ -34,9 +34,15 @@ bit-field specification.
 
 ## Law 2 — Fixed-Latency Pipeline Floors (Measured on GV100)
 
-GV100 exposes distinct execution pipelines (`INT`, `IMAD`, `FP32`, `FP16x2`, `MIO`, `PRED`)
+GV100 exposes distinct execution pipelines (`INT`, `FALU`, `IMAD`, `FP32`, `FP16x2`, `MIO`, `PRED`)
 whose register-file writeback stages do not bypass uniformly across pipes. Issuing a consumer
 before the producer's pipeline floor reads stale register contents without hardware interlocks.
+
+In particular, **silicon-proven on GV100**: `FSEL` (`0x0208`) and `FMNMX` (`0x0209`) execute on
+the **ALU/FCMP (`FALU`) pipe**, **not** the FP32 FMA pipe (`FADD`/`FSUB`/`FMUL`/`FFMA`). Issuing
+`FSEL -> FSUB` (`FADD Rd, Ra, -Rb`) or `FMUL -> FMNMX` at `4c` reads stale register contents
+without hardware interlock (observed live on GV100: stale `-inf` after `FSEL`, unscaled delta
+before `FMNMX`).
 
 | Producer Pipe / Op | Consumer Pipe / Op | Minimum Stall Cycles | Notes |
 |---|---|---:|---|
@@ -44,15 +50,23 @@ before the producer's pipeline floor reads stale register contents without hardw
 | `IMAD.WIDE.{U32,S32}` | `LDG` / `STG` hi32 address reg | `>= 4c` (`>= 6c` MIO addr) | Hi32 writeback lags lo32; audited at both `4c` and `6c` MIO floor |
 | `IADD3` | `FP32` (`FADD`/`FMUL`/`FFMA`/`FSEL`/`FMNMX`/`FSETP`) | `>= 5c` | `stall=4` hits a GV100 writeback bubble |
 | `INT` (`IADD3`/`LOP3`/`SHF`/`MOV`/`SEL`/`PRMT`/`LEA`) | `IMAD` (incl. `IMAD.MOV`) & reverse `IMAD -> INT` | `>= 6c` | Cross-pipe register-file writeback |
+| `FALU` (`FSEL` `0x0208` / `FMNMX` `0x0209`) | `FP32` FMA (`FADD`/`FSUB`/`FMUL`/`FFMA`) & reverse `FMA -> FALU` | `>= 6c` | Silicon-proven cross-pipe law: `FSEL`/`FMNMX` run on ALU/FCMP, not FP32 FMA (`4c` reads stale `-inf` / unscaled values) |
+| `FALU` (`FSEL` / `FMNMX`) | `F2F` / `F2I` / `MUFU` / `SHFL` / `LD*` / `ST*` / `IMAD` / `FP16x2` / `FALU` | `>= 6c` | Cross-pipe ALU/FCMP writeback (`IMAD -> FALU` also `>= 6c`; conservative `>= 6c` on `FALU -> FALU` for all new kernels) |
 | `INT` | `FP16x2` (`HFMA2`/`HMUL2`/`HADD2`/`HSET2`/`HMNMX2`) | `>= 6c` | Cross-pipe INT-to-half2 path |
-| `ALU` / `IMAD` / `FP32` | `MIO` address `[Ra]` (`LDG`/`LDS`/`STG`/`STS`) or `SHFL` source | `>= 6c` | MIO issue queue samples addresses before late ALU writeback |
-| `HADD2.F32` (FP16-to-FP32 unpack) | Any consumer | `>= 8c` / `>= 9c` | `8c` minimum (`audit_sass_sm70.py`), `9c` conservative CFG floor (`check_raw_sm70.py`); vs `6c` on Ampere `SM86` |
+| `ALU` / `FALU` / `IMAD` / `FP32` / `FP16x2` | `MIO` address `[Ra]` (`LDG`/`LDS`/`STG`/`STS`) or `SHFL` source | `>= 6c` | MIO issue queue samples addresses before late writeback |
+| `INT` (incl. `PRMT`) / `FALU` / `IMAD` / `FP32` | `MIO` store data (`STG`/`STS`) | `>= 6c` | Store payload registers (all bundle lanes for `.64`/`.128`) sampled early by MIO |
+| `FP16x2` (`HADD2` / `HMUL2` / `HFMA2`) | `MIO` store data (`STG`/`STS`) | `>= 9c` | Packed FP16x2 writeback lags before MIO store-data capture |
+| `HADD2` / `HADD2.F32` (FP16-to-FP32 unpack) | Any consumer | `>= 8c` / `>= 9c` | `8c` minimum (`audit_sass_sm70.py`), `9c` conservative CFG floor (`check_raw_sm70.py`); vs `6c` on Ampere `SM86` |
 | FP64 (`DMUL` / `DADD` / `DFMA`) | Any consumer | `>= 9c` | 2-register aligned FP64 bundles (`R%2 == 0`); audited by `hazards.py` & `check_raw_sm70.py` |
 | `ISETP` / `FSETP` / `R2P` | `SEL` | `>= 6c` | Predicate-to-select path |
-| `ISETP` / `FSETP` / `R2P` | Predicated instruction (`@P*`) or `@P* BRA` | `>= 12c` | Requires `CTRL_YLD(12)` if placed on a single stall slot |
+| `ISETP` / `FSETP` / `R2P` | Predicated instruction (`@P*`), `@P* BRA`, or `FSEL` | `>= 12c` | Requires `CTRL_YLD(12)` if placed on a single stall slot |
 
 Enforced by: `toolchain/audit_sass_sm70.py` (`HADD2.F32 <8c`, `IADD3->FP32 <5c`,
 `IMAD.WIDE->LDG/STG <4c`) and `toolchain/check_raw_sm70.py` Pass 1 (full-CFG multi-pipe RAW).
+Pre-existing `FMNMX < 6c` sites across `4` shipped kernels (`3` cross-pipe `FMNMX -> F2F.F16.F32`
+and `43` same-pipe `FMNMX -> FMNMX`) are pinned by exact `(kernel, prod_pc, cons_pc, reg, op, gap)`
+in `LEGACY_FMNMX_RAW_ALLOWLIST` with explicit warnings until bumped in a follow-up silicon-verified
+kernel update; all other rules have `0` pre-existing violations and all new kernels fail closed.
 
 ---
 

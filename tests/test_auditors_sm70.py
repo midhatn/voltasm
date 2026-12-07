@@ -363,6 +363,115 @@ class CheckRawSm70BuiltinTests(unittest.TestCase):
         _, wars_s_ok = self._check(ok_sts)
         self.assertFalse(wars_s_ok)
 
+    def test_cross_pipe_fsel_fmnmx_and_fma_under_6c(self):
+        # Silicon-proven GV100 law: FSEL (0x0208) and FMNMX (0x0209) execute on ALU/FCMP,
+        # not FP32 FMA; FMA <-> {FSEL, FMNMX} < 6c reads stale register contents.
+        pairs = [
+            ("FSEL->FSUB(FADD neg)", "FSEL R8, R4, R5, P0 | stall={s}\nFADD R10, R6, -R8 | stall=4\nEXIT | stall=5"),
+            ("FSEL->FMUL", "FSEL R8, R4, R5, P0 | stall={s}\nFMUL R10, R8, R2 | stall=4\nEXIT | stall=5"),
+            ("FSEL->FFMA", "FSEL R8, R4, R5, P0 | stall={s}\nFFMA R10, R8, R2, R3 | stall=4\nEXIT | stall=5"),
+            ("FADD->FSEL", "FADD R8, R4, R5 | stall={s}\nFSEL R10, R8, R2, P0 | stall=4\nEXIT | stall=5"),
+            ("FMUL->FSEL", "FMUL R8, R4, R5 | stall={s}\nFSEL R10, R8, R2, P0 | stall=4\nEXIT | stall=5"),
+            ("FMUL->FMNMX", "FMUL R8, R4, R5 | stall={s}\nFMNMX R10, R8, R2, !PT | stall=4\nEXIT | stall=5"),
+            ("FADD->FMNMX", "FADD R8, R4, -R5 | stall={s}\nFMNMX R10, R2, |R8|, !PT | stall=4\nEXIT | stall=5"),
+            ("FMNMX->FADD", "FMNMX R8, R4, R5, !PT | stall={s}\nFADD R10, R8, R2 | stall=4\nEXIT | stall=5"),
+            ("IMAD->FSEL", "IMAD.U32 R8, R4, R5, RZ | stall={s}\nFSEL R10, R8, R2, P0 | stall=4\nEXIT | stall=5"),
+            ("FSEL->IMAD", "FSEL R8, R4, R5, P0 | stall={s}\nIMAD.U32 R10, R8, R2, RZ | stall=4\nEXIT | stall=5"),
+        ]
+        for label, tmpl in pairs:
+            for bad_s in (4, 5):
+                with self.subTest(case=label, stall=bad_s):
+                    errs, _ = self._check(tmpl.format(s=bad_s))
+                    self.assertTrue(errs, f"expected RAW error for {label} at stall={bad_s}")
+            with self.subTest(case=label, stall=6):
+                errs_ok, _ = self._check(tmpl.format(s=6))
+                self.assertFalse(errs_ok, f"unexpected RAW error for {label} at stall=6: {errs_ok}")
+
+    def test_fsel_fmnmx_to_xu_sfu_mio_and_self_under_6c(self):
+        pairs = [
+            ("FSEL->F2F", "FSEL R8, R4, R5, P0 | stall={s}\nF2F.F16.F32 R10, R8 | wr=0 stall=4\nEXIT | wait=1 stall=5"),
+            ("FMNMX->F2F", "FMNMX R8, R4, R5, !PT | stall={s}\nF2F.F16.F32 R10, R8 | wr=0 stall=4\nEXIT | wait=1 stall=5"),
+            ("FSEL->MUFU", "FSEL R8, R4, R5, P0 | stall={s}\nMUFU.EX2 R10, R8 | wr=0 stall=4\nEXIT | wait=1 stall=5"),
+            ("FMNMX->MUFU", "FMNMX R8, R4, R5, !PT | stall={s}\nMUFU.EX2 R10, R8 | wr=0 stall=4\nEXIT | wait=1 stall=5"),
+            ("FSEL->SHFL", "FSEL R8, R4, R5, P0 | stall={s}\nSHFL.BFLY PT, R10, R8, 0x2, 0x1f | wr=0 stall=4\nEXIT | wait=1 stall=5"),
+            ("FMNMX->SHFL", "FMNMX R8, R4, R5, !PT | stall={s}\nSHFL.BFLY PT, R10, R8, 0x2, 0x1f | wr=0 stall=4\nEXIT | wait=1 stall=5"),
+            ("FSEL->LDS addr", "FSEL R8, R4, R5, P0 | stall={s}\nLDS R10, [R8] | wr=0 stall=4\nEXIT | wait=1 stall=5"),
+            ("FSEL->STS data", "FSEL R8, R4, R5, P0 | stall={s}\nSTS [R2], R8 | rd=0 stall=4\nEXIT | wait=1 stall=5"),
+            ("FMNMX->STG data", "FMNMX R8, R4, R5, !PT | stall={s}\nSTG.E.SYS [R2], R8 | rd=0 stall=4\nEXIT | wait=1 stall=5"),
+            ("FSEL->FSEL", "FSEL R8, R4, R5, P0 | stall={s}\nFSEL R10, R8, R2, P1 | stall=4\nEXIT | stall=5"),
+            ("FSEL->FMNMX", "FSEL R8, R4, R5, P0 | stall={s}\nFMNMX R10, R8, R2, !PT | stall=4\nEXIT | stall=5"),
+            ("FMNMX->FSEL", "FMNMX R8, R4, R5, PT | stall={s}\nFSEL R10, R8, R2, P0 | stall=4\nEXIT | stall=5"),
+            ("FMNMX->FMNMX", "FMNMX R8, R4, R5, PT | stall={s}\nFMNMX R10, R8, R2, !PT | stall=4\nEXIT | stall=5"),
+        ]
+        for label, tmpl in pairs:
+            for bad_s in (4, 5):
+                with self.subTest(case=label, stall=bad_s):
+                    errs, _ = self._check(tmpl.format(s=bad_s))
+                    self.assertTrue(errs, f"expected RAW error for {label} at stall={bad_s}")
+            with self.subTest(case=label, stall=6):
+                errs_ok, _ = self._check(tmpl.format(s=6))
+                self.assertFalse(errs_ok, f"unexpected RAW error for {label} at stall=6: {errs_ok}")
+
+    def test_fp16x2_to_mio_store_data_under_9c(self):
+        cases = [
+            ("HMUL2->STS", "HMUL2 R8, R4, R5 | stall={s}\nSTS [R2], R8 | rd=0 stall=4\nEXIT | wait=1 stall=5"),
+            ("HMUL2->STS.64 hi", "HMUL2 R9, R4, R5 | stall={s}\nSTS.64 [R2], R8 | rd=0 stall=4\nEXIT | wait=1 stall=5"),
+            ("HFMA2->STS.64", "HFMA2 R8, R4, R5, R6 | stall={s}\nSTS.64 [R2], R8 | rd=0 stall=4\nEXIT | wait=1 stall=5"),
+            ("HMUL2->STG", "HMUL2 R8, R4, R5 | stall={s}\nSTG.E.SYS [R2], R8 | rd=0 stall=4\nEXIT | wait=1 stall=5"),
+            ("HADD2->STS", "HADD2 R8, R4, R5 | stall={s}\nSTS [R2], R8 | rd=0 stall=4\nEXIT | wait=1 stall=5"),
+        ]
+        for label, tmpl in cases:
+            for bad_s in (6, 8):
+                with self.subTest(case=label, stall=bad_s):
+                    errs, _ = self._check(tmpl.format(s=bad_s))
+                    self.assertTrue(errs, f"expected <9c RAW error for {label} at stall={bad_s}")
+            with self.subTest(case=label, stall=9):
+                errs_ok, _ = self._check(tmpl.format(s=9))
+                self.assertFalse(errs_ok, f"unexpected RAW error for {label} at stall=9: {errs_ok}")
+
+    def test_int_prmt_to_mio_store_data_under_6c(self):
+        cases = [
+            ("PRMT->STS", "PRMT R8, R4, 0x5410, R5 | stall={s}\nSTS [R2], R8 | rd=0 stall=4\nEXIT | wait=1 stall=5"),
+            ("PRMT->STS.64 hi", "PRMT R9, R4, 0x5410, R5 | stall={s}\nSTS.64 [R2], R8 | rd=0 stall=4\nEXIT | wait=1 stall=5"),
+            ("PRMT->STG.64", "PRMT R8, R4, 0x5410, R5 | stall={s}\nSTG.E.64.SYS [R2], R8 | rd=0 stall=4\nEXIT | wait=1 stall=5"),
+            ("IADD3->STS", "IADD3 R8, R4, R5, RZ | stall={s}\nSTS [R2], R8 | rd=0 stall=4\nEXIT | wait=1 stall=5"),
+            ("LOP3->STG", "LOP3.LUT R8, R4, R5, RZ, 0xc0, !PT | stall={s}\nSTG.E.SYS [R2], R8 | rd=0 stall=4\nEXIT | wait=1 stall=5"),
+        ]
+        for label, tmpl in cases:
+            for bad_s in (4, 5):
+                with self.subTest(case=label, stall=bad_s):
+                    errs, _ = self._check(tmpl.format(s=bad_s))
+                    self.assertTrue(errs, f"expected <6c RAW error for {label} at stall={bad_s}")
+            with self.subTest(case=label, stall=6):
+                errs_ok, _ = self._check(tmpl.format(s=6))
+                self.assertFalse(errs_ok, f"unexpected RAW error for {label} at stall=6: {errs_ok}")
+
+    def test_legacy_fmnmx_allowlist_is_strictly_scoped(self):
+        # Exact allowlisted tuple is partitioned as legacy warning, never silent pass for new sites.
+        sample_err = (0x0cf0, "F2F.F16.F32 R20, R20", "R20 from 0xce0(FMNMX) gap=4c < 6c")
+        hard, legacy = check_raw_sm70._split_legacy_fmnmx("k_pr7_kv_pack_fp4_nope_sm70", {sample_err})
+        self.assertEqual(hard, set())
+        self.assertEqual(legacy, {sample_err})
+
+        # Different kernel name MUST fail closed.
+        hard_new, legacy_new = check_raw_sm70._split_legacy_fmnmx("k_new_kernel_sm70", {sample_err})
+        self.assertEqual(hard_new, {sample_err})
+        self.assertEqual(legacy_new, set())
+
+        # Tighter gap (3c vs 4c) or shifted PC even on legacy kernel name MUST fail closed.
+        tighter = (0x0cf0, "F2F.F16.F32 R20, R20", "R20 from 0xce0(FMNMX) gap=3c < 6c")
+        shifted = (0x0d00, "F2F.F16.F32 R20, R20", "R20 from 0xcf0(FMNMX) gap=4c < 6c")
+        hard_mut, legacy_mut = check_raw_sm70._split_legacy_fmnmx(
+            "k_pr7_kv_pack_fp4_nope_sm70", {tighter, shifted}
+        )
+        self.assertEqual(hard_mut, {tighter, shifted})
+        self.assertEqual(legacy_mut, set())
+
+        # Zero FSEL or non-FMNMX entries are ever allowed in the legacy table.
+        for entry in check_raw_sm70.LEGACY_FMNMX_RAW_ALLOWLIST:
+            self.assertEqual(entry[4], "FMNMX")
+            self.assertIn(entry[5], ("FMNMX", "F2F.F16.F32"))
+
 
 @unittest.skipUnless(shutil.which("nm") and shutil.which("objcopy"), "requires GNU binutils nm and objcopy")
 class AuditorCliElfTests(unittest.TestCase):
@@ -439,6 +548,18 @@ class AuditorCliElfTests(unittest.TestCase):
             )
             self.assertNotEqual(r7.returncode, 0)
             self.assertIn("not found", r7.stderr)
+
+            # New kernels with FSEL/FMNMX <6c, HMUL2->STS <9c, or PRMT->STS <6c fail closed via CLI
+            bad_falu_obj = tdp / "bad_falu.o"
+            bad_falu_obj.write_bytes(build_minimal_rodata_elf([
+                ("k_new_fsel_sub", sm70("FSEL R8, R4, R5, P0 | stall=4\nFADD R10, R6, -R8 | stall=4\nEXIT | stall=5")),
+                ("k_new_fmnmx_f2f", sm70("FMNMX R20, R20, R25, !PT | stall=4\nF2F.F16.F32 R20, R20 | wr=0 stall=4\nEXIT | wait=1 stall=5")),
+                ("k_new_hmul2_sts", sm70("HMUL2 R8, R4, R5 | stall=8\nSTS.64 [R2], R8 | rd=0 stall=4\nEXIT | wait=1 stall=5")),
+                ("k_new_prmt_sts", sm70("PRMT R8, R4, 0x5410, R5 | stall=5\nSTS [R2], R8 | rd=0 stall=4\nEXIT | wait=1 stall=5")),
+            ]))
+            r8 = self._run("check_raw_sm70.py", "--disasm", "builtin", bad_falu_obj)
+            self.assertEqual(r8.returncode, 1)
+            self.assertIn("4 kernels checked, 4 CFG RAW errors", r8.stdout)
 
 
 
