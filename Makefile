@@ -159,7 +159,8 @@ emu-ci: $(BUILD)/kernels_all_q38.o
 		tests/test_serving_coalesce.py \
 		tests/test_df2_retrieve.py \
 		tests/test_joint_spec_runtime.py \
-		tests/test_ev_tau.py
+		tests/test_ev_tau.py \
+		tests/test_ops_qa_gate.py
 
 audit-cpu: $(BUILD)/kernels_all_q38.o voltasm
 	$(PYTHON) -B toolchain/sass.py verify --arch SM70 $(BUILD)/kernels_all_q38.o

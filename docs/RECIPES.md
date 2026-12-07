@@ -17,13 +17,15 @@ huggingface-cli download MidhatN/Qwen3.8-27B-V100-FP6-Diamond --local-dir ./Qwen
 | Use Case | Flags / Mode | Model | VRAM / GPU | Decode `tok/s` | TTFT | Max Ctx |
 |---|---|---|---:|---:|---:|---:|
 | **Best Overall (Main Recipe)** | `--serve` + `--dflash2` + `--prefix-cache 4096` + `--frspec 64k` | `V100-FP6-Diamond` | `12.7 GiB` (`12,741 MiB`) | `306–489 tok/s` | `43–52 ms` warm | `8K–256K` |
-| **Coding Agents & Tool Calling** | `--serve` + `--dflash2` + `--frspec 64k` (or `32k`) + `--prefix-cache 4096` | `V100-FP6-Diamond` | `12.7 GiB` (`12,741 MiB`) | `257–489 tok/s` | `43–273 ms` | `8K–256K` |
-| **Ultra-Long Context (`256K`)** | `--max-seq 262144 --kv-q8 --rope-fp64 --embed-host --dflash2 --frspec 32k --spec auto` | `V100-FP6-Diamond` | `15.4 GiB` (`15,767 MiB`) | `~292 tok/s` | ctx-dependent | `256K` |
+| **Coding Agents & Tool Calling** | `--serve` + `--dflash2` + `--frspec 64k` + `--prefix-cache 4096` (+ `--pc-evict-only`) | `V100-FP6-Diamond` | `12.7 GiB` (`12,741 MiB`) | `257–489 tok/s` | `43–273 ms` (`3.70×` burst) | `8K–256K` |
+| **Long-Ctx Retrieval Spec (`>2K`)** | `--dflash2` + `--df2-retrieve 16k\|32k` (+ `--spec auto`, auto `--ev-tau`) | `V100-FP6-Diamond` | `~12.7 GiB` (`+88/+174 MiB`) | `223–339 tok/s` (`320.2` w/ SAM) | `+1.04–1.17%` pp | `8K–256K` |
+| **Ultra-Long Context (`256K`)** | `--max-seq 262144 --kv-q8 --rope-fp64 --dflash2 --frspec 32k --spec auto` (auto `--embed-host`) | `V100-FP6-Diamond` | `15.4 GiB` (`15,767 MiB`) | `~292 tok/s` | ctx-dependent | `256K` |
 | **Ultra-Long Context (`512K`)** | `--max-seq 524288 --kv-fp4-nope --rope-fp64 --embed-host` (auto-loads `kv_v_center.safetensors`) | `V100-FP6-Diamond` | `~15.5 GiB` (`-41.2%` KV) | `~75.9 tok/s` (`~263` w/ `DFlash2`) | ctx-dependent | `512K` |
 | **Max Accuracy (Reasoning / Math)** | Main `--serve` + [`ace_gepa_runner.py`](../tools/diamond_loop/ace_gepa_runner.py) (`R3_base_rsi`) | `V100-FP6-Diamond` | `12.7 GiB` (`12,741 MiB`) | `298.4 tok/s` (`14.89 s/prob`) | `43–52 ms` warm | `8K+` |
-| **Creative / Sampled (`T=0.6` / `1.0`)** | `--dflash2 --temp 0.6 --top-p 0.95 --top-k 20 --seed 2026` | `V100-FP6-Diamond` | `12.4 GiB` (`12,668 MiB`) | `201–226 tok/s` | `<120 ms` | `4K–256K` |
+| **Creative / Sampled (`T=0.6` / `1.0`)** | `--dflash2 --temp 0.6 --top-p 0.95 --top-k 20 --seed 2026` (auto `--ev-tau`) | `V100-FP6-Diamond` | `12.4 GiB` (`12,668 MiB`) | `152–226 tok/s` (`+8.6–12.7%` @ `11K`) | `<120 ms` | `4K–256K` |
 | **Multimodal Vision (`0 MiB` ViT)** | `--image input.ppm` (or `--serve` `image_url`) + `--dflash2` | Diamond (`333` tensors) or GGUF + `mmproj-F16` | `11.5–12.4 GiB` (`+2 MiB` PTE) | `76.8` / `289.1 tok/s` | `155–464 ms` cold ViT (`0 ms` warm) | `4K–256K` |
 | **Multi-User Batching (`B=16`)** | `--batch-max 16` (`BN16`/`BN32` Sarathi) + `v100_ops_qa_gate.py` | `V100-FP6-Diamond` | `14.5 GiB` (`14,892 MiB`) | `543.2 tok/s` agg. | batch-dependent | `4K+` |
+| **Joint Spec Bench (`U=2..4`)** | `--dflash2` + `--bench-joint-spec [2..4]` *(Phase-1 benchmark API)* | `V100-FP6-Diamond` | `12.6–12.9 GiB` (`+44–128 MiB`) | `294.3–410.6 tok/s` agg. | bench only | `4K–64K` |
 | **Zero-Conversion Unsloth GGUF** | `--decode-compact` (+ optional `--dflash2`) | `UD-Q5_K_M.gguf` | `~14.7 GiB` (`-3.8 GiB` vs raw) | `75.3` / `328.7 tok/s` | `<120 ms` | `4K–256K` |
 | **Experimental Latent Looping** | `--loop-adapter <path.dloop> --loop-t 2 --loop-cd hidden --loop-omega 0.25` | Diamond + external `.dloop` | `12.7 GiB` (`12,969 MiB`) | `99–110 tok/s` | `~2.5×` verify step | `4K–256K` |
 | **Low-Memory Deterministic `B=1`** | `-m ./Qwen3.8-27B-V100-FP6-Diamond` (auto `--kv-q8`, greedy `T=0`) | `V100-FP6-Diamond` | **`11.5 GiB` (`11,812 MiB`)** | `77.45 tok/s` | `<100 ms` | `4K` default |
@@ -108,6 +110,25 @@ The built-in pure-NASM HTTP/SSE server parses `<think>` into `delta.reasoning_co
 - **Throughput:** `294–489 tok/s` across coding & multi-domain benchmarks (`256.8 tok/s` end-to-end on a `4,051`-token `cube.py` Braille 3D renderer).
 - Use `--frspec 32k` (pins all `33` Qwen3.8 special tokens `248044..248076`) to trim draft-head compute further on tight-latency loops, or pass `--no-think-dfa` / `--no-tool-dfa` if your client parses raw XML tags directly.
 
+#### Multi-Agent Prefix Policy, Host-RAM Admission & Prefill Coalescing
+
+When serving concurrent agent bursts with `--serve` + `--prefix-cache`:
+
+```bash
+./voltasm -m ./Qwen3.8-27B-V100-FP6-Diamond \
+  --dflash2 ./Qwen3.8-27B-V100-FP6-Diamond/dflash2 \
+  --frspec 64k --max-seq 32768 \
+  --prefix-cache 4096 --pc-evict-only --pc-min-tokens 1024 \
+  --host-reserve-mib 1536 \
+  --serve 127.0.0.1:8080
+```
+
+- **`--pc-evict-only` & `--pc-min-tokens <N>`** (defaults: off, `1024`, valid `0..524288`): skips idle-slot release snapshots (`0 ms` save on sequential extending turns) and snapshots to DDR4 only when a diverging request evicts a slot holding `>= N` tokens, preserving bit-exact in-place extension and evicted-restore parity.
+- **`--host-reserve-mib <MiB>`** (default `1536`, valid `0..65536`): reads `/proc/meminfo` at startup and rejects over-budget explicit `--prefix-cache` / `--embed-host` requests fail-closed before touching GPU VRAM (`0 MiB` allocated).
+- **Smart auto `--embed-host` (override: `--no-embed-host`):** stays `100%` GPU-resident on default short-context runs (`11,812 MiB/GPU` plain / `12,668 MiB/GPU` with `DFlash2` at `4K`), auto-enabling NUMA host embeddings only when estimated VRAM exceeds `vram_total - 512 MiB` (`15,872 MiB` on `16,384 MiB` V100) and host RAM admission passes (e.g., `256K` `Q8` triggers at `est_vram=16,147 MiB` and lands at `14,911 MiB/GPU`).
+- **Typed HTTP `400 context_over_budget`:** prompts exceeding `--max-seq` return OpenAI-formatted JSON `400` (`type: "context_over_budget"`, `code: "context_length_exceeded"`, plus integer `prompt_tokens`, `max_context_tokens`, `excess_tokens`, `active_slots`) without clobbering resident GPU slots.
+- **Automatic in-flight prefill coalescing:** active whenever `--serve` + `--prefix-cache` are combined (bounded `16`-slot hold queue, disconnect pruning, `0` FD leak). On a Dual-V100 `N=4` `13K` (`13,075`-tok) shared-prefix burst, total wall time drops **`90.74 -> 24.53 s` (`3.70×` speedup; `TTFT p50` `56.30 -> 23.49 s` = `2.40×`, `p95` `86.96 -> 24.30 s` = `3.58×`, `12,968 / 13,075` cached tokens on followers, `4/4` exact parity)**, identical `N=2` prompts clamp cleanly to `len - 1` (`3,767 / 3,768` cached tokens), and interleaved ABBA solo non-overlapping requests (`3,743` tok) measure **`1,273.28 -> 1,272.79 ms` (`-0.039%`)**.
+
 ---
 
 ### 2. Ultra-Long Context (`256K–512K`)
@@ -147,7 +168,34 @@ The built-in pure-NASM HTTP/SSE server parses `<think>` into `delta.reasoning_co
   -p "Summarize the key findings:" -n 256
 ```
 
-*VRAM tip:* `--embed-host` pins `embed_tokens` in NUMA Node-0 host RAM, freeing **`1.25 GiB/GPU`** of HBM2 for KV cache. For precision-sensitive `<= 256K` workloads, add `--kv-fp16q` (`Q8_0_64` KV + `HMMA.884` FP16-Q FlashDecode, `42.7×` lower Layer-63 error).
+*VRAM tip:* `--embed-host` pins `embed_tokens` in NUMA Node-0 host RAM, freeing **`1.25 GiB/GPU`** of HBM2 for KV cache (also auto-enabled when estimated VRAM exceeds `vram_total - 512 MiB` unless `--no-embed-host` is passed). For precision-sensitive `<= 256K` workloads, add `--kv-fp16q` (`Q8_0_64` KV + `HMMA.884` FP16-Q FlashDecode, `42.7×` lower Layer-63 error).
+
+#### Far-Context `DFlash2` Retrieval (`--df2-retrieve [32k|16k|off]`) & Dynamic `EV-tau` Draft Width (`--ev-tau` / `--no-ev-tau`)
+
+Standard `DFlash2` attends only to a `W=2048` sliding window. Add opt-in **`--df2-retrieve`** (default `off`; bare flag defaults to `32k`) to keep a Pre-RoPE symmetric `int8` Far-KV archive (`CHUNK=16`, `K=32`: `512` far + `1,536` recent = `2,048` draft attention tokens, **`0 B` extra pinned host RAM**, **`+88 MiB/GPU`** at `16k` / **`+174 MiB/GPU`** at `32k`):
+
+```bash
+# Far-KV passage retrieval (16k = +88 MiB/GPU, 32k = +174 MiB/GPU) + M8-SAM + default EV-tau
+./voltasm -m ./Qwen3.8-27B-V100-FP6-Diamond \
+  --dflash2 ./Qwen3.8-27B-V100-FP6-Diamond/dflash2 \
+  --df2-retrieve 32k --spec auto --sam-min-len 6 \
+  --max-seq 32768 -p "Edit the target routine from FILE A:" -n 384
+
+# Opt out of EV-tau dynamic draft width on --kv-q8 (default is ON)
+./voltasm -m ./Qwen3.8-27B-V100-FP6-Diamond \
+  --dflash2 ./Qwen3.8-27B-V100-FP6-Diamond/dflash2 \
+  --no-ev-tau --max-seq 16384 -p "Summarize the document:" -n 384
+```
+
+- **`--df2-retrieve` measured Dual-V100 `T=0` (`n=384`, `7.2K–11.0K` prompts vs `off`):**
+  - `far_code_edit` (`8,465` tok): **`+35.6%`** (`223.78 -> 303.42` at `16k` / `303.53 tok/s` at `32k`); **`320.15 tok/s` (`+43.1%` vs stock `DFlash2`, `+5.8%` vs SAM-only `302.56`)** when combined with `--spec auto --sam-min-len 6`.
+  - `far_doc_exact` (`8,914` tok): **`+42.2%`** (`238.27 -> 338.88` at `16k` / `338.73 tok/s` at `32k`).
+  - `far_qa_11k` (`11,005` tok): **`+12.3%`** at `16k` (`198.70 -> 223.18 tok/s`; `+12.1%` at `32k`).
+  - `far_doc_edit` (`8,941` tok): `+4.2%` at `16k` / `+1.8%` at `32k`.
+  - **Overhead & unfavorable regime:** **`+1.04–1.17%`** prefill overhead (`+89–181 ms` on `7.2K–11.0K` prompts), and **`-2.6%`** decode (`164.39 -> 160.11` / `160.07 tok/s`) on unrelated novel generation (`far_novel`). Incompatible with `--bench-joint-spec` (rejected fail-closed at launch).
+- **`--ev-tau` / `--no-ev-tau` (default ON for `--kv-q8`, `0 B` extra VRAM):** picks optimal even verify width `B in {2, 4, 6, 8}` against the `Q8_0_64` `IDP4A` `ceil(B/2)` verify latency staircase using distribution-only expectations (strictly lossless at `T > 0`; bit-exact greedy gated to `pos >= 2048` at `T = 0`). Automatically bypassed on `--kv-fp16q`, `--kv-fp4-nope`, `--kv-fp16`, `--loop-adapter`, `M8-SAM` steps, and plain `B=1` steps; active in both CLI and `--serve`.
+  - **Measured Dual-V100 (`n=384`):** `11K` `T=0` **`+1.9–11.0%`** (`far_qa_11k` `+1.87%`, `11k_quote` `+3.07%`, `11k_code` `+4.65%`, `11k_story` `+10.99%`; short-context `T=0` `0.00%` / `-0.01%`); pooled `11K` stochastic (`6` runs / `2,298` tok per arm) `T=0.6` **`+8.64%`** (`145.80 -> 158.39 tok/s`) and `T=1.0` **`+12.69%`** (`134.80 -> 151.91 tok/s`); short-context `T=0.6` `+3.67%` and `T=1.0` `+4.98%`.
+  - **Full stack on `far_qa_11k` (`T=0`):** `--spec auto --sam-min-len 6 --df2-retrieve 32k --ev-tau` reaches **`248.57 tok/s` (`+14.22%` vs `217.63` stock `DFlash2`, `384/384` token-ID exact across all 4 arms)** (`--no-ev-tau` stays `246.16 tok/s`, `+13.11%`).
 
 ---
 
@@ -178,7 +226,7 @@ python3 -c "from tools.diamond_loop import ace_gepa_runner; print(ace_gepa_runne
 
 ### 4. Creative Writing & Sampled Generation (`T=0.6` / `T=1.0`)
 
-`voltasm` implements native stochastic sampling (`--temp`, `--top-p`, `--top-k`, `--presence-penalty`, `--seed`) with **lossless probabilistic `DFlash2` rejection sampling** (exact target distribution; `--temp 0` uses the deterministic greedy fast path). `--spec auto` (and `--sam`) also run losslessly at `T > 0` (and with `--presence-penalty`) via exact point-mass `M8-SAM` proposals (`q_j(x_j) = 1.0`, `0 B` extra VRAM) — useful on `> 2K` prompts with verbatim recall or edits beyond `DFlash2`'s `W=2048` sliding window (`+23.7%` to `+53.9%` mean decode at `T=0.6` and `+50.7%` at `T=1.0` on `~8.5K–8.9K` prompts; neutral on fresh code/math).
+`voltasm` implements native stochastic sampling (`--temp`, `--top-p`, `--top-k`, `--presence-penalty`, `--seed`) with **lossless probabilistic `DFlash2` rejection sampling** (exact target distribution; `--temp 0` uses the deterministic greedy fast path). On default `--kv-q8`, lossless **`--ev-tau`** runs automatically at `T > 0` (`+8.64%` at `T=0.6` and `+12.69%` at `T=1.0` pooled across `11K` prompts; disable with `--no-ev-tau`). `--spec auto` (and `--sam`) also run losslessly at `T > 0` (and with `--presence-penalty`) via exact point-mass `M8-SAM` proposals (`q_j(x_j) = 1.0`, `0 B` extra VRAM) — useful on `> 2K` prompts with verbatim recall or edits beyond `DFlash2`'s `W=2048` sliding window (`+23.7%` to `+53.9%` mean decode at `T=0.6` and `+50.7%` at `T=1.0` on `~8.5K–8.9K` prompts; neutral on fresh math).
 
 ```bash
 # Multi-sample voting / balanced reasoning (T=0.6, up to ~226.4 tok/s with DFlash2)
@@ -231,14 +279,26 @@ Four Volta `BN=16/32` Tensor Core kernels scale continuous batching and Sarathi 
   --dflash2 ./Qwen3.8-27B-V100-FP6-Diamond/dflash2 \
   --batch-max 16 --bench-batch
 
-# Run operational preflight & live SSE wire-TTFT / gap probe
+# Phase-1 multi-slot joint speculative verify benchmark (U in 2..4, R=8/5/4, 0 new SASS)
+./voltasm -m ./Qwen3.8-27B-V100-FP6-Diamond \
+  --dflash2 ./Qwen3.8-27B-V100-FP6-Diamond/dflash2 \
+  --bench-joint-spec 4 -n 128
+
+# Run operational preflight, live SSE probe & joint multi-metric regression gate
 python3 tools/v100_ops_qa_gate.py preflight --expected-sm-clock 1530
 python3 tools/v100_ops_qa_gate.py sse-gap-probe \
   --url http://127.0.0.1:8080/v1/chat/completions \
   --model qwen3.8-27b --max-tokens 64
+python3 tools/v100_ops_qa_gate.py multi-gate \
+  --baseline base_metrics.json --candidate cand_metrics.json \
+  --noise-floor-pct 1.5 --max-regression-pct 2.0 \
+  --require-greedy-exact --out gate_report.json
 ```
 
-*(See [`tools/v100_ops_qa_gate.py`](../tools/v100_ops_qa_gate.py) for `kld-gate` and `hf-audit` subcommands.)*
+- **`--bench-joint-spec [2..4]`** *(Phase-1 standalone benchmark API; live concurrent `--serve` multi-slot scheduling is deferred)*: packs `U=2 / 3 / 4` active speculative slots (`R=8 / 5 / 4`, extra slab `44 / 86 / 128 MiB/GPU`, includes batched `--rope-fp64` fix for `L > 4096`) into the existing `BN=16` `HMMA.884` tile. Measured Dual-V100 (`n=128`): **`294.3 / 379.4 / 410.6 tok/s`** aggregate (`294.29 / 379.42 / 410.58`; **`2.30×`** plain `B=2`, `1.80×` plain `B=4`, `1.17× / 1.40× / 1.72×` vs sequential `U=1` `DFlash2`), **`3,697/3,697`** exact tokens (`3,671` greedy + `26` post-flush). Fails closed on VRAM admission overflow or `--df2-retrieve`.
+- **`multi-gate`** exits `0` (`KEEP`), `1` (`REJECT_REGRESSION`, including `greedy_exact=false` or `vram_delta_mib` cap violations), `2` (`NOISE_REJECT`, max gain `< --noise-floor-pct`), or `3` (`INVALID_INPUT` on malformed/NaN/zero-baseline JSON).
+
+*(See [`tools/v100_ops_qa_gate.py`](../tools/v100_ops_qa_gate.py) for `kld-selfconsistency`, `hf-audit`, and the offline `quantum-sim` policy/simulator helper for deferred concurrent `--serve` scheduling.)*
 
 ---
 
