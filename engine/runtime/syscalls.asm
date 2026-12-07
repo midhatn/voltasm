@@ -17,6 +17,7 @@ global sys_fstat
 global sys_mmap_file
 global sys_mmap_anon
 global sys_munmap
+global sys_fadvise64_dontneed
 global sys_write_all
 global sys_clock_ns
 global sys_exit_group
@@ -109,6 +110,25 @@ sys_mmap_anon:
 sys_munmap:
     mov     eax, SYS_munmap
     syscall
+    ret
+
+; ----------------------------------------------------------------------------
+; void sys_fadvise64_dontneed(int fd)
+; Best-effort Linux fadvise64(fd, 0, 0, POSIX_FADV_DONTNEED) to evict clean
+; unmapped page-cache pages for fd. Ignores return code; preserves all
+; callee-saved registers (and fd in rdi).
+; Linux x86-64 ABI: rax=221, rdi=fd, rsi=0, rdx=0, r10=4.
+; ----------------------------------------------------------------------------
+sys_fadvise64_dontneed:
+    test    edi, edi
+    js      .done
+    xor     esi, esi            ; offset = 0
+    xor     edx, edx            ; len = 0 (entire file)
+    mov     r10d, POSIX_FADV_DONTNEED
+    mov     eax, SYS_fadvise64
+    syscall
+.done:
+    xor     eax, eax
     ret
 
 ; ----------------------------------------------------------------------------

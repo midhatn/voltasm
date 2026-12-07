@@ -12,7 +12,7 @@ default rel
 
 %include "constants.inc"
 
-extern sys_openat_ro, sys_fstat, sys_mmap_file, sys_close
+extern sys_openat_ro, sys_fstat, sys_mmap_file, sys_close, sys_fadvise64_dontneed
 extern sys_write_str, sys_print_u64
 extern gpu_set_active, gpu_alloc, gpu_dma_copy
 extern q38_get_act_va, q38_get_stage_va, q38_repack_q8_0_planar
@@ -128,6 +128,7 @@ df2_mmap_base:    resq 1
 df2_mmap_size:    resq 1
 df2_data_base:    resq 1
 df2_alignment:    resq 1
+df2_mmap_fd_p1:   resd 1                        ; fd + 1 (0 = closed)
 df2_stat_buf:     resb 160
 df2_found_cnt:    resd 1
 
@@ -286,6 +287,8 @@ df2_gguf_load:
     push    r15
 
     mov     r14, rdi                            ; save original path_cstr
+    call    _df2_release_mmap
+    mov     rdi, r14
     mov     qword [rel df2_alignment], 32
     mov     dword [rel df2_mask_tok], 248070
     mov     dword [rel df2_found_cnt], 0
@@ -324,8 +327,8 @@ df2_gguf_load:
     ja      .err_close
     mov     [rel df2_mmap_base], rax
     mov     rbx, rax
-    mov     rdi, r12
-    call    sys_close
+    lea     eax, [r12 + 1]
+    mov     [rel df2_mmap_fd_p1], eax
 
     cmp     dword [rbx], 0x46554747
     je      .is_gguf
@@ -344,12 +347,7 @@ df2_gguf_load:
     lea     rdi, [rel df2_st_msg_err]
     call    sys_write_str
 .st_unmap_err:
-    mov     rdi, rbx
-    mov     rsi, r13
-    mov     eax, DF2_SYS_MUNMAP
-    syscall
-    mov     qword [rel df2_mmap_base], 0
-    mov     qword [rel df2_mmap_size], 0
+    call    _df2_release_mmap
     mov     rax, -1
     jmp     .ret
 .is_gguf:
@@ -569,6 +567,7 @@ df2_gguf_load:
     mov     rdi, r12
     call    sys_close
 .err:
+    call    _df2_release_mmap
     lea     rdi, [rel df2_msg_err]
     call    sys_write_str
     mov     rax, -1
@@ -1169,18 +1168,47 @@ df2_upload_weights:
     call    sys_write_str
 
     xor     eax, eax
-    jmp     .up_ret
+    jmp     .up_rel
 
 .up_err:
     lea     rdi, [rel df2_msg_up_err]
     call    sys_write_str
     mov     rax, -1
+.up_rel:
+    push    rax
+    call    _df2_release_mmap
+    pop     rax
 .up_ret:
     pop     r15
     pop     r14
     pop     r13
     pop     r12
     pop     rbp
+    pop     rbx
+    ret
+
+; Unmap drafter mmap, best-effort evict page cache via fadvise64(DONTNEED), close fd.
+_df2_release_mmap:
+    push    rbx
+    mov     rdi, [rel df2_mmap_base]
+    test    rdi, rdi
+    jz      .rm_fd
+    mov     rsi, [rel df2_mmap_size]
+    mov     eax, DF2_SYS_MUNMAP
+    syscall
+    mov     qword [rel df2_mmap_base], 0
+    mov     qword [rel df2_mmap_size], 0
+.rm_fd:
+    mov     ebx, [rel df2_mmap_fd_p1]
+    test    ebx, ebx
+    jz      .rm_done
+    mov     dword [rel df2_mmap_fd_p1], 0
+    dec     ebx
+    mov     edi, ebx
+    call    sys_fadvise64_dontneed
+    mov     edi, ebx
+    call    sys_close
+.rm_done:
     pop     rbx
     ret
 

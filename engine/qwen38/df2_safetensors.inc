@@ -936,6 +936,8 @@ df2_st_load_dir:
     push    r13
     push    r14
     mov     r14, rdi
+    call    _df2_release_mmap
+    mov     rdi, r14
 
     call    _df2_st_try_config
     test    rax, rax
@@ -981,20 +983,15 @@ df2_st_load_dir:
     ja      .err_cl
     mov     [rel df2_mmap_base], rax
     mov     rbx, rax
-    mov     rdi, r12
-    call    sys_close
+    lea     eax, [r12 + 1]
+    mov     [rel df2_mmap_fd_p1], eax
 
     mov     rdi, rbx
     mov     rsi, r13
     call    df2_st_load_mapped
     test    rax, rax
     jns     .ret
-    mov     rdi, rbx
-    mov     rsi, r13
-    mov     eax, DF2_SYS_MUNMAP
-    syscall
-    mov     qword [rel df2_mmap_base], 0
-    mov     qword [rel df2_mmap_size], 0
+    call    _df2_release_mmap
     mov     rax, -1
     jmp     .ret
 
@@ -2400,15 +2397,7 @@ df2_st_upload_weights:
     mov     rax, -1
 .up_unmap:
     push    rax
-    mov     rdi, [rel df2_mmap_base]
-    test    rdi, rdi
-    jz      .up_no_unmap
-    mov     rsi, [rel df2_mmap_size]
-    mov     eax, DF2_SYS_MUNMAP
-    syscall
-    mov     qword [rel df2_mmap_base], 0
-    mov     qword [rel df2_mmap_size], 0
-.up_no_unmap:
+    call    _df2_release_mmap
     pop     rax
 .up_ret:
     pop     r15
