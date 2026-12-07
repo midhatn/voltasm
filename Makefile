@@ -37,7 +37,8 @@ KERNEL_SRCS := \
 	engine/kernels/kernels_df2_retrieve_sm70.asm \
 	engine/kernels/kernels_fa2_q8_prefill_sm70.asm \
 	engine/kernels/kernels_fa_verify_hmma_q8_sm70.asm \
-	engine/kernels/kernels_fa2_fp4_prefill_sm70.asm
+	engine/kernels/kernels_fa2_fp4_prefill_sm70.asm \
+	engine/kernels/kernels_fa_verify_hmma_fp4_sm70.asm
 
 COMMON_OBJS := \
 	$(BUILD)/nvrm.o \
@@ -161,7 +162,8 @@ emu-ci: $(BUILD)/kernels_all_q38.o
 		tests/test_ops_qa_gate.py \
 		tests/test_serve_concurrent.py \
 		tests/test_fa2_q8_prefill.py \
-		tests/test_fa2_fp4_prefill.py
+		tests/test_fa2_fp4_prefill.py \
+		tests/test_fa_verify_hmma_fp4.py
 
 audit-cpu: $(BUILD)/kernels_all_q38.o voltasm
 	$(PYTHON) -B toolchain/sass.py verify --arch SM70 $(BUILD)/kernels_all_q38.o
