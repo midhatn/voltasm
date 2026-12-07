@@ -68,7 +68,7 @@ extern q38_dump_gdn_state
 %endif
 
 section .rodata
-m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--ev-tau|--no-ev-tau] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
+m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--serve-slots 1..4] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--ev-tau|--no-ev-tau] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
 m_fl_help:  db "--help", 0
 m_fl_h:     db "-h", 0
 m_def_p:    db "The capital of France is", 0
@@ -114,6 +114,7 @@ m_fl_dve:   db "--dump-vision-emb", 0
 m_fl_vmpx:  db "--vision-max-pixels", 0
 m_fl_vmpt:  db "--vision-max-patches", 0
 m_fl_srv:   db "--serve", 0
+m_fl_sslots: db "--serve-slots", 0
 m_fl_akey:  db "--api-key", 0
 m_fl_mid:   db "--model-id", 0
 m_fl_pth:   db "--prefill-think", 0
@@ -126,6 +127,12 @@ m_fl_bmax:  db "--batch-max", 0
 m_fl_bbat:  db "--bench-batch", 0
 m_fl_bjsp:  db "--bench-joint-spec", 0
 m_err_js_ret: db "[ERR] --bench-joint-spec is incompatible with --df2-retrieve (Phase-1 uses single shared far-KV ring)", 10, 0
+m_err_ss_need_srv: db "[ERR] --serve-slots 2..4 requires --serve [host:port]", 10, 0
+m_err_ss_need_df2: db "[ERR] --serve-slots 2..4 requires --dflash2 <df2_dir|gguf>", 10, 0
+m_err_ss_no_ret:   db "[ERR] --serve-slots 2..4 is incompatible with --df2-retrieve (Phase-1 uses single shared far-KV ring)", 10, 0
+m_err_ss_no_loop:  db "[ERR] --serve-slots 2..4 is incompatible with --loop-adapter", 10, 0
+m_err_ss_need_q8:  db "[ERR] --serve-slots 2..4 requires default Q8_0_64 KV (incompatible with --kv-fp16 / --kv-fp4-nope)", 10, 0
+m_err_ss_no_bjsp:  db "[ERR] --serve-slots 2..4 cannot be combined with --bench-joint-spec", 10, 0
 m_fl_hgca:  db "--hgca", 0
 m_fl_hthr:  db "--hgca-threads", 0
 m_fl_bhgc:  db "--bench-hgca", 0
@@ -240,6 +247,7 @@ global g_decode_raw
 g_decode_raw:   resd 1
 global g_decode_compact
 g_decode_compact: resd 1
+cfg_serve_slots: resd 1
 %ifdef DUMP_DF2_TAPS
 cfg_dump_path:  resq 1
 cfg_dump_fd:    resq 1
@@ -318,6 +326,7 @@ _start:
     mov     dword [rel g_vis_max_patches], 65536
     mov     dword [rel g_vis_n_images], 0
     mov     dword [rel g_serve_mode], 0
+    mov     dword [rel cfg_serve_slots], 1
     mov     qword [rel cfg_serve_addr], 0
     mov     qword [rel cfg_api_key], 0
     mov     qword [rel cfg_model_id], 0
@@ -871,7 +880,7 @@ _start:
     lea     rsi, [rel m_fl_srv]
     call    str_eq
     test    rax, rax
-    jz      .chk_akey
+    jz      .chk_sslots
     mov     dword [rel g_serve_mode], 1
     lea     rax, [rel m_def_srv]
     mov     [rel cfg_serve_addr], rax
@@ -883,6 +892,21 @@ _start:
     je      .arg_next
     mov     rbx, rcx
     mov     [rel cfg_serve_addr], rax
+    jmp     .arg_next
+.chk_sslots:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_sslots]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_akey
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    srv_parse_serve_slots_strict
+    test    eax, eax
+    js      .usage
+    mov     [rel cfg_serve_slots], eax
     jmp     .arg_next
 .chk_akey:
     mov     rdi, r14
@@ -1466,6 +1490,51 @@ _start:
     call    sys_write_str
     jmp     .die
 .js_ret_ok:
+    ; Early fail-closed validation for opt-in --serve-slots 2..4 (< 1 ms, 0 MiB!)
+    cmp     dword [rel cfg_serve_slots], 2
+    jb      .ss_cfg_ok
+    cmp     dword [rel g_serve_mode], 0
+    jne     .ss_has_srv
+    lea     rdi, [rel m_err_ss_need_srv]
+    call    sys_write_str
+    jmp     .die
+.ss_has_srv:
+    cmp     qword [rel cfg_df2_path], 0
+    jne     .ss_has_df2
+    lea     rdi, [rel m_err_ss_need_df2]
+    call    sys_write_str
+    jmp     .die
+.ss_has_df2:
+    cmp     dword [rel g_df2_ret_cap], 0
+    je      .ss_no_ret
+    lea     rdi, [rel m_err_ss_no_ret]
+    call    sys_write_str
+    jmp     .die
+.ss_no_ret:
+    cmp     qword [rel g_loop_path], 0
+    je      .ss_no_loop
+    lea     rdi, [rel m_err_ss_no_loop]
+    call    sys_write_str
+    jmp     .die
+.ss_no_loop:
+    mov     eax, [rel g_kv_fp16_force]
+    or      eax, [rel g_kv_fp4_nope]
+    jz      .ss_kv_ok
+    lea     rdi, [rel m_err_ss_need_q8]
+    call    sys_write_str
+    jmp     .die
+.ss_kv_ok:
+    cmp     dword [rel g_bench_jspec], 0
+    je      .ss_bjsp_ok
+    lea     rdi, [rel m_err_ss_no_bjsp]
+    call    sys_write_str
+    jmp     .die
+.ss_bjsp_ok:
+    mov     eax, [rel cfg_serve_slots]
+    cmp     [rel g_batch_max], eax
+    jae     .ss_cfg_ok
+    mov     [rel g_batch_max], eax
+.ss_cfg_ok:
     ; 1. Auto-detect Diamond .safetensors dir/file vs GGUF (zero GGUF regression!)
     cmp     qword [rel g_vfp6_dir], 0
     jne     .load_diamond
@@ -1605,14 +1674,31 @@ _start:
 .pfx_early_adm_ok:
 
     ; 2. Initialize Dual-V100 TP=2 Engine + Upload Weights + Compile 64-Layer Graph
+    ; When --serve-slots 2..4 is enabled, arm g_bench_jspec across q38_engine_init so
+    ; q38_pr4_init runs q38_jspec_preflight_init -> q38_batch_init_engine -> q38_jspec_init(U).
+    cmp     dword [rel cfg_serve_slots], 2
+    jb      .no_ss_js_arm
+    mov     eax, [rel cfg_serve_slots]
+    mov     [rel g_bench_jspec], eax
+.no_ss_js_arm:
     call    q38_engine_init
+    cmp     dword [rel cfg_serve_slots], 2
+    jb      .no_ss_js_clr
+    mov     dword [rel g_bench_jspec], 0
+.no_ss_js_clr:
     test    rax, rax
     js      .die
 
     ; 2a. Branch to --serve (OpenAI HTTP/SSE Server), --bench-batch, or --bench-hgca if requested!
     cmp     dword [rel g_serve_mode], 0
     je      .chk_bench_batch_mode
+    cmp     dword [rel cfg_serve_slots], 2
+    jae     .run_serve_conc
     call    serve_run_openai_loop
+    jmp     .chk_serve_rc
+.run_serve_conc:
+    call    serve_run_concurrent_loop
+.chk_serve_rc:
     test    rax, rax
     js      .die
     jmp     .exit_ok
@@ -3215,3 +3301,4 @@ main_parse_u64_strict:
 %include "hf_tokenizer.inc"
 %include "http_openai.inc"
 %include "serve_runtime.inc"
+%include "serve_concurrent.inc"

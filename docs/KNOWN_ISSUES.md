@@ -129,12 +129,26 @@ instruction slots.
   prefill (`542.51` vs `535.27 tok/s`, `+1.4%`). Default `--kv-q8` remains `IDP4A` so pure `B=1`
   long-context decode incurs zero regression (`66.57` vs `73.62 tok/s` `-9.6%` at `L=4015`,
   `48.19` vs `65.69 tok/s` `-26.6%` at `L=16012` under `--kv-fp16q`).
-- **Single-Connection Loop in `--serve`:** The pure-NASM HTTP/1.1 server processes requests
-  sequentially on a single worker loop (with non-blocking `poll` + Slowloris `408` timeouts,
-  early GPU abort on `stop` / client disconnect, and multi-turn DDR4 Hybrid URC reuse) rather than
-  dispatching concurrent HTTP clients into the `--batch-max N` continuous-batching scheduler;
-  `--bench-batch` exercises multi-slot `B=2..16` continuous batching, Sarathi, `TETRIS`, and
-  `ReplaySSM` directly on Dual-V100 (V100-FP6-Diamond + `Q8_0_64` KV required).
+- **Concurrent Multi-Slot `--serve` (`--serve-slots 2..4`) vs Default Single-Slot (`1`):** By
+  default (`--serve-slots 1`), the pure-NASM HTTP/1.1 server processes requests sequentially on a
+  single worker loop (`0 B` extra VRAM, non-blocking `epoll`, Slowloris `408` timeouts, early GPU
+  abort on `stop` / client disconnect, in-flight prefill coalescing, and multi-turn DDR4 Hybrid
+  URC reuse). Opt-in **`--serve-slots <2..4>`** (`engine/qwen38/serve_concurrent.inc`) wires
+  Phase-1 multi-slot joint speculative verify (`U in {2, 3, 4}`, `R in {8, 5, 4}`, `k_act * R <= 16`)
+  into the live concurrent non-blocking HTTP/SSE loop with proportional-fair quantum scheduling,
+  `CopyEngineGate` (`MAX_PEER_STREAK = 4`) offload DMA arbitration, bounded 16-entry pending and
+  isolated FIFO queues (HTTP `503` on overflow), immediate typed HTTP `400 context_over_budget`
+  responses reporting live `active_slots`, and isolated mid-stream disconnect cleanup. Remaining
+  scope boundaries: (1) concurrent joint verify is greedy text-only (`"temperature": 0`,
+  `presence_penalty == 0`, no `image_url`); requests with `temperature > 0` (including omitted
+  `temperature`, which defaults to `0.7` in `http_openai.inc`), `presence_penalty != 0`, or
+  multimodal `image_url` drain active greedy slots and execute on the exact lossless single-slot
+  handler with starvation-free alternation; (2) `--serve-slots 2..4` requires `V100-FP6-Diamond` +
+  `--dflash2` + default `Q8_0_64` KV and fails closed at startup if combined with `--df2-retrieve`,
+  `--loop-adapter`, `--kv-fp16`, `--kv-fp4-nope`, or `--bench-joint-spec`; (3) `GET /health`
+  remains `{"status":"ok"}` so `engine/qwen38/http_openai.inc` stays untouched (`< 16 KiB`
+  `.text`); (4) `--bench-batch` remains the benchmark harness for plain `B=2..16` batching,
+  Sarathi, `TETRIS`, and `ReplaySSM` (`U > 4` HTTP dispatch is not wired).
 - **Standalone / Probe Scope of `--hgca` & `--tp-asym auto`:** `q38_hgca_attention_mt` (`--hgca` /
   `--bench-hgca`) is verified via live Layer-63 GPU parity and DDR4 roofline sweeps, and is not yet
   auto-wired as an automatic GPU-to-CPU KV eviction fallback during `--serve`. Similarly,

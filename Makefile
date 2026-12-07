@@ -87,10 +87,10 @@ $(BUILD)/qwen38_engine.o: engine/qwen38/qwen38_engine.asm engine/qwen38/frspec_s
 $(BUILD)/qwen38_engine_prof.o: engine/qwen38/qwen38_engine.asm engine/qwen38/frspec_special_pin.inc engine/qwen38/spec_ctrl_runtime.inc engine/qwen38/sampler_x86.inc engine/qwen38/ev_tau_runtime.inc engine/qwen38/fast_divmod_x86.inc engine/qwen38/sam_cpu_x86.inc engine/qwen38/dflash2_runtime.inc engine/qwen38/vision_runtime.inc engine/qwen38/vision_engine.inc engine/qwen38/prefix_cache_x86.inc engine/qwen38/urc_df2_ring.inc engine/qwen38/serve_async_ttft.inc engine/qwen38/hgca_avx2.inc engine/qwen38/parallel_batch_runtime.inc engine/qwen38/serving_safety.inc engine/qwen38/serve_scale_runtime.inc engine/qwen38/joint_spec_runtime.inc engine/runtime/loop_runtime.inc engine/qwen38/loop_engine.inc engine/driver/async_ce_nvrm.inc engine/driver/nvrm_consts.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -DPROFILE_QMD -o $@ $<
 
-$(BUILD)/main.o: engine/qwen38/main.asm engine/qwen38/hf_tokenizer.inc engine/qwen38/http_openai.inc engine/qwen38/serve_runtime.inc engine/runtime/constants.inc | $(BUILD)
+$(BUILD)/main.o: engine/qwen38/main.asm engine/qwen38/hf_tokenizer.inc engine/qwen38/http_openai.inc engine/qwen38/serve_runtime.inc engine/qwen38/serve_concurrent.inc engine/runtime/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/main_prof.o: engine/qwen38/main.asm engine/qwen38/hf_tokenizer.inc engine/qwen38/http_openai.inc engine/qwen38/serve_runtime.inc engine/runtime/constants.inc | $(BUILD)
+$(BUILD)/main_prof.o: engine/qwen38/main.asm engine/qwen38/hf_tokenizer.inc engine/qwen38/http_openai.inc engine/qwen38/serve_runtime.inc engine/qwen38/serve_concurrent.inc engine/runtime/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -DPROFILE_QMD -o $@ $<
 
 $(BUILD)/tokenizer_gguf.o: engine/runtime/tokenizer_gguf.asm engine/runtime/pretokenizer.inc engine/runtime/unicode_categories.inc engine/runtime/constants.inc | $(BUILD)
@@ -161,7 +161,8 @@ emu-ci: $(BUILD)/kernels_all_q38.o
 		tests/test_df2_retrieve.py \
 		tests/test_joint_spec_runtime.py \
 		tests/test_ev_tau.py \
-		tests/test_ops_qa_gate.py
+		tests/test_ops_qa_gate.py \
+		tests/test_serve_concurrent.py
 
 audit-cpu: $(BUILD)/kernels_all_q38.o voltasm
 	$(PYTHON) -B toolchain/sass.py verify --arch SM70 $(BUILD)/kernels_all_q38.o
