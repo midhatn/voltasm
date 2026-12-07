@@ -110,7 +110,7 @@ extern k_df2_far_score_chunks_sm70, k_df2_far_topk_chunks_sm70, k_df2_far_gather
 
 extern k_df2_swiglu_q8_1_sm70, k_df2_quant_f32_to_q8_1_sm70
 extern k_gdn_ab_f16_sk10_sm70, k_ab_gates_sk10_reduce_sm70, k_alpha_beta_b8_f16_sm70
-extern k_kv_norm_rope_256_sm70, k_attn_gate_256_fa2_v2_32_sm70
+extern k_kv_norm_rope_256_sm70, k_attn_gate_256_fa2_v2_32_sm70, k_attn_gate_256_fa2_q8_32_sm70
 extern k_nvlink_ar_last_tok_f32_sm70, k_nvlink_rs_f16_res_rmsnorm_f16_sp256_b1_sm70, k_df2_l33_sp_tap_copy_sm70
 
 extern k_repack_q5k_soa16_sm70, k_repack_q6k_soa16_sm70, k_repack_q5k_q6fmt_soa16_sm70
@@ -4543,7 +4543,9 @@ q38_engine_init:
 .npa2:
 %endif
 
-    ; 4 (P3-7): Lightweight 2-KV-Head K-Norm + RoPE64 + FP16 KV Cache Write (12 Q-heads fused into FA2 v2!)
+    ; 4: KV cache write (when --kv-q8 active, write Q8_0_64 directly & skip 4K-bounded FP16 G_KV_VA!)
+    cmp     dword [rel g_kv_q8], 0
+    jne     .pf_do_kvq8
     EMIT_Q  k_kv_norm_rope_256_sm70, 2, 1, 128, 48, 0x400
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_BUFC_OFF]
@@ -4568,9 +4570,8 @@ q38_engine_init:
     mov     rdi, rax
     mov     esi, PT_GRID_Y_CEIL4
     call    add_patch
-    ; Populate Q8_0_64 KV cache during prefill when --kv-q8 is active!
-    cmp     dword [rel g_kv_q8], 0
-    je      .pf_no_kvq8
+    jmp     .pf_kv_wr_done
+.pf_do_kvq8:
     EMIT_Q  k_kv_write_q8_0_64_sm70, 2, 1, 128, 48, 0x400
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_BUFC_OFF]
@@ -4593,16 +4594,18 @@ q38_engine_init:
     mov     rdi, rax
     mov     esi, PT_GRID_Y_B
     call    add_patch
-.pf_no_kvq8:
+.pf_kv_wr_done:
 %ifdef PROFILE_QMD
     cmp     r14d, 3
     jne     .npa3
     mov     edi, 23
-    call    mark_prof                           ; mark 23: after L3 kv_norm_rope_256
+    call    mark_prof                           ; mark 23: after L3 KV write
 .npa3:
 %endif
 
-    ; 5 (P3-3 + P3-7): Br=32 2-CTA/SM D=256 Gated FA2 v2 + Fused Q-Norm/RoPE64 (192 CTAs @ B=512!)
+    ; 5: Br=32 2-CTA/SM D=256 Gated FA2 + Fused Q-Norm/RoPE64 (native Q8_0_64 up to 256K or FP16 <=4K)
+    cmp     dword [rel g_kv_q8], 0
+    jne     .pf_fa2_q8
     EMIT_Q  k_attn_gate_256_fa2_v2_32_sm70, 12, 1, 128, 128, 0x8000
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_XF16_OFF]
@@ -4624,6 +4627,27 @@ q38_engine_init:
     mov     [rdx + 0x190], r8                   ; rope_cos_va
     add     r8, [rel g_rope_sin_off]
     mov     [rdx + 0x198], r8                   ; rope_sin_va
+    jmp     .pf_fa2_patch
+.pf_fa2_q8:
+    EMIT_Q  k_attn_gate_256_fa2_q8_32_sm70, 12, 1, 128, 128, 0x8000
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_XF16_OFF]
+    mov     [rdx + 0x160], r8                   ; out_f16_va ([B, 12, 256] f16)
+    lea     r8, [rcx + ACT_BUFA_OFF]
+    mov     [rdx + 0x168], r8                   ; qg_f32_va ([B, 6144]: raw Q + gate!)
+    mov     r9, [rsp + 8]
+    mov     r8, [r9 + SL_ATT_QNORM*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x170], r8                   ; q_norm_va ([256] f32)
+    mov     esi, 0x178
+    call    fill_kv_q8_ptrs                     ; 0x178..0x190: k_q8, k_sc, v_q8, v_sc
+    lea     r8, [rcx + ACT_STATE_OFF]
+    mov     [rdx + 0x198], r8                   ; state_va
+    mov     r8, [r12 + G_ROPE_VA]
+    mov     [rdx + 0x1a0], r8                   ; rope_cos_va
+    add     r8, [rel g_rope_sin_off]
+    mov     [rdx + 0x1a8], r8                   ; rope_sin_va
+    mov     dword [rdx + 0x1b0], 0              ; kv_start_imm = 0 (full causal attention)
+.pf_fa2_patch:
     mov     rdi, rax
     mov     esi, PT_GRID_Y_CEIL32
     call    add_patch
@@ -7167,18 +7191,19 @@ q38_forward_batch:
     mov     eax, -1
     jmp     .fb_ret
 .fb_no_fp4_chunk:
-    ; Under --kv-q8 with B > 8: route through B<=8 Q8_0_64 KV graph whenever pos > g_kv_fp16_valid_end
-    ; (e.g. --turn2 after B<=8 decode!) OR pos+B > MAX_SEQ (4096), so FP16 prefill NEVER reads stale G_KV_VA!
+    ; Under --kv-q8: prefill graph reads/writes G_KV_Q8_VA natively via k_attn_gate_256_fa2_q8_32_sm70
+    ; across the full context (0..g_max_seq, multi-turn after decode, and warm prefix-cache restore)!
+    ; Chunk into <=512 only if a direct caller passes B > 512 (keeps ACT_* bounds and DFlash2 taps exact).
     cmp     dword [rel g_kv_q8], 0
     je      .fb_no_lc_chunk
-    cmp     r15d, 8
-    jle     .fb_no_lc_chunk
+    cmp     r15d, 512
+    jg      .fb_do_lc_chunk
+    ; Advance legacy watermark up to MAX_SEQ for callers that still inspect g_kv_fp16_valid_end.
     cmp     ebp, [rel g_kv_fp16_valid_end]
-    ja      .fb_do_lc_chunk
+    ja      .fb_no_lc_chunk
     lea     eax, [ebp + r15d]
     cmp     eax, MAX_SEQ
-    ja      .fb_do_lc_chunk
-    ; Fast <=4K contiguous prefill writes BOTH G_KV_VA and G_KV_Q8_VA -> advance valid watermark!
+    ja      .fb_no_lc_chunk
     cmp     eax, [rel g_kv_fp16_valid_end]
     jbe     .fb_no_lc_chunk
     mov     [rel g_kv_fp16_valid_end], eax
@@ -7191,9 +7216,9 @@ q38_forward_batch:
     mov     eax, r15d
     sub     eax, ebx
     jle     .fb_lc_done
-    cmp     eax, 8
+    cmp     eax, 512
     jle     .fb_lc_ok
-    mov     eax, 8
+    mov     eax, 512
 .fb_lc_ok:
     xor     edx, edx
     lea     ecx, [ebx + eax]

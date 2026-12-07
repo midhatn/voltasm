@@ -2028,30 +2028,11 @@ _start:
     mov     rax, rdx
 .pp_sz2:
     ; Under --kv-fp4-nope: cap prefill chunk <= 8 for exact B<=8 FP4-NoPE KV & DFlash2 tap ingestion!
+    ; (--kv-q8 uses native B<=512 FA2 across 0..g_max_seq with full DF2_TAP_OFF[0..B-1] preserved!)
     cmp     dword [rel g_kv_fp4_nope], 0
-    je      .pp_chk_q8
-    cmp     rax, 8
-    ja      .pp_cap8
-    jmp     .pp_sz3
-.pp_chk_q8:
-    ; Under --kv-q8: align prefill chunk to 4096 boundary and use B<=8 directly when >4K or after B<=8 decode
-    ; (guarantees 100% exact Q8_0_64 KV attention AND exact per-chunk DFlash2 tap ingestion!)
-    cmp     dword [rel g_kv_q8], 0
     je      .pp_sz3
     cmp     rax, 8
     jbe     .pp_sz3
-    mov     edx, [rel g_kv_fp16_valid_end]
-    cmp     rbx, rdx
-    ja      .pp_cap8
-    cmp     rbx, 4096
-    jae     .pp_cap8
-    lea     rcx, [rbx + rax]
-    cmp     rcx, 4096
-    jbe     .pp_sz3
-    mov     rax, 4096
-    sub     rax, rbx                            ; finish <=4K cleanly on fast FP16 prefill!
-    jmp     .pp_sz3
-.pp_cap8:
     mov     rax, 8
 .pp_sz3:
     ; Looped mode: cap chunk <= 8 (exact DFlash2 tap ingest) & honor causal <think>/<\/think> boundaries!

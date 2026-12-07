@@ -2676,29 +2676,11 @@ serve_handle_one_request:
     jbe     .sho_pp_c2
     mov     eax, ecx
 .sho_pp_c2:
-    ; Respect --kv-fp4-nope B<=8 and --kv-q8 <=4K / B<=8 chunking invariants (exact DFlash2 taps!)
+    ; Respect --kv-fp4-nope B<=8 chunking invariant (--kv-q8 uses native B<=512 FA2 up to g_max_seq!)
     cmp     dword [rel g_kv_fp4_nope], 0
-    je      .sho_pp_chk_q8
-    cmp     eax, 8
-    ja      .sho_pp_cap8
-    jmp     .sho_pp_go
-.sho_pp_chk_q8:
-    cmp     dword [rel g_kv_q8], 0
     je      .sho_pp_go
     cmp     eax, 8
     jbe     .sho_pp_go
-    mov     edx, [rel g_kv_fp16_valid_end]
-    cmp     ebx, edx
-    ja      .sho_pp_cap8
-    cmp     ebx, 4096
-    jae     .sho_pp_cap8
-    lea     ecx, [ebx + eax]
-    cmp     ecx, 4096
-    jbe     .sho_pp_go
-    mov     eax, 4096
-    sub     eax, ebx
-    jmp     .sho_pp_go
-.sho_pp_cap8:
     mov     eax, 8
 .sho_pp_go:
     lea     rdi, [prompt_buf + rbx*4]
