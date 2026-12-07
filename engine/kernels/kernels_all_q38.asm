@@ -49,6 +49,7 @@ sass_kernels_start:
 %include "kernels_df2_retrieve_sm70.asm"
 %include "kernels_fa2_q8_prefill_sm70.asm"
 %include "kernels_fa_verify_hmma_q8_sm70.asm"
+%include "kernels_fa2_fp4_prefill_sm70.asm"
 
 S_PAD_256
 sass_kernels_end:

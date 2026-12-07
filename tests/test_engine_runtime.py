@@ -311,27 +311,27 @@ class VoltasmBinaryAndKernelAuditTests(unittest.TestCase):
         obj = REPO_ROOT / "build/kernels_all_q38.o"
         exe = REPO_ROOT / "voltasm"
         entries = audit_sass_sm70.kernel_entries(obj)
-        self.assertEqual(len(entries), 158)
+        self.assertEqual(len(entries), 159)
 
         with tempfile.TemporaryDirectory() as td:
             ro = Path(td) / "ro.bin"
             subprocess.check_call(["objcopy", "-O", "binary", "-j", ".rodata", str(obj), str(ro)])
             raw = ro.read_bytes()
-        self.assertEqual(len(raw), 1266432)
-        self.assertEqual(len(raw) // 16, 79152)
+        self.assertEqual(len(raw), 1292800)
+        self.assertEqual(len(raw) // 16, 80800)
 
         n_k, n_s, n_b, backend = audit_sass_sm70.audit_blob(raw, entries, disasm_mode="builtin")
-        self.assertEqual((n_k, n_s, n_b, backend), (158, 79152, 1266432, "builtin"))
+        self.assertEqual((n_k, n_s, n_b, backend), (159, 80800, 1292800, "builtin"))
 
         # Confirm ./voltasm contains exact audited .rodata once
         audit_sass_sm70.audit(obj, exe, disasm_mode="builtin")
 
         n_checked, hard_errs, mio_war_errs = check_raw_sm70.audit_object(obj, disasm_mode="builtin")
-        self.assertEqual((n_checked, hard_errs, mio_war_errs), (158, 0, 0))
+        self.assertEqual((n_checked, hard_errs, mio_war_errs), (159, 0, 0))
 
         # Full 128-bit SM70 round-trip + CFG scoreboard check via toolchain/codec.py & hazards.py
         img = images.read_image(obj)
-        self.assertEqual(len(img.entries), 158)
+        self.assertEqual(len(img.entries), 159)
         ends = [off for off, _ in img.entries[1:]] + [len(img.data)]
         total_slots = 0
         for (off, _), end in zip(img.entries, ends):
@@ -342,7 +342,7 @@ class VoltasmBinaryAndKernelAuditTests(unittest.TestCase):
             self.assertEqual(codec.assemble(text, arch="SM70", base=off), chunk)
             errs = [f for f in hazards.audit(insns) if f.severity == "error"]
             self.assertEqual(errs, [])
-        self.assertEqual(total_slots, 79152)
+        self.assertEqual(total_slots, 80800)
 
 
 if __name__ == "__main__":
