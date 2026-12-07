@@ -53,6 +53,7 @@ sass_kernels_start:
 %include "kernels_batched_decode_sm70.asm"
 %include "kernels_loop_adapter_sm70.asm"
 %include "kernels_v100_ext_sm70.asm"
+%include "kernels_df2_retrieve_sm70.asm"
 
 S_PAD_256
 sass_kernels_end:

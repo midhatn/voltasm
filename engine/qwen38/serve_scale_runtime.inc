@@ -411,6 +411,15 @@ q38_check_host_ram_and_auto_embed:
     cmp     dword [rel df2_enabled], 0
     je      .cae_sc_bat
     add     rax, (DF2_AUX_TOTAL_BYTES + 0x40E00000)
+    mov     ecx, [rel g_df2_ret_cap]
+    cmp     ecx, 16384
+    jne     .cae_chk_df2r32
+    add     rax, (88 << 20)
+    jmp     .cae_sc_bat
+.cae_chk_df2r32:
+    cmp     ecx, 32768
+    jne     .cae_sc_bat
+    add     rax, (174 << 20)
 .cae_sc_bat:
     mov     edx, r14d
     dec     edx
@@ -1840,6 +1849,10 @@ q38_pfx_lookup_and_restore:
     mov     dword [rel g_df2_prev_a], 0
     mov     dword [rel g_df2_log_slot], 0
 .plr_no_df2_res:
+    ; Warm-URC prefix snapshots store only the W=2048 ring (no Far-KV archive);
+    ; clear far_pos/far_cpos to -1 so restored turns never leak prior-request chunks
+    ; and cleanly fall back to n_far=0 stock W=2048 SWA.
+    call    q38_df2_far_reset
     call    sys_clock_ns
     sub     rax, [rsp + 8]
     mov     [rel g_pfx_last_restore_ns], rax
