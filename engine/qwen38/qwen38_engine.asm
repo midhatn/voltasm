@@ -48,6 +48,7 @@ extern k_gemv_bn8_vfp6_bm32_multi_sm70
 extern k_gemv_bn8_i8g64_16w_sm70
 extern k_frspec_remap_top16_sm70
 extern k_kv_write_q8_0_64_sm70, k_flash_decode_q8_0_64_idp4a_sm70, k_flash_decode_q8_0_64_red_sm70
+extern k_fa_verify_hmma_q8_0_64_sm70
 extern k_pr7_tap_f32_to_f16_clamped_sm70, k_pr7_fast_divmod_u32_sm70
 extern k_pr7_i8g64_v2_unpack_test_sm70, k_pr7_top20_merge_sm70
 extern k_pr7_flash_decode_fp16q_q8kv_sm70
@@ -5616,14 +5617,11 @@ q38_engine_init:
 .b8_pa3_q8:
 %endif
 
-    ; 3. Split-K FlashDecoding: FP16-Q HMMA.884 (--kv-fp16q) OR 3-CTA/SM IDP.4A default (8.5 KiB SMEM, 56r)
+    ; 3. Split-K FlashDecoding: legacy --kv-fp16q OR single-pass T14-Bc32 HMMA.884 default (62.75 KiB SMEM, 96r, sk=40)
     cmp     dword [rel g_kv_fp16q], 0
     jne     .b8_fd_fp16q
-    EMIT_Q  k_flash_decode_q8_0_64_idp4a_sm70, 1, 2, 384, 56, 0x2200
-    mov     dword [rax + 14*4], 80              ; grid_z = split_k = 80 (B<=2; patched to {60,40,30} for B=3..8)
-    or      dword [rax + 5*4],  QMD_DW5_INV_CONST
-    or      dword [rax + 33*4], QMD_DW33_CBUF0_INV
-    mov     dword [rdx + 0x198], 80             ; split_k = 80 (B<=2 default)
+    EMIT_Q  k_fa_verify_hmma_q8_0_64_sm70, 2, 40, 384, 96, 0xFB00
+    mov     dword [rdx + 0x198], 40             ; split_k = 40 (static T14-Bc32, uniform 0x11 carveout)
     jmp     .b8_fd_args
 .b8_fd_fp16q:
     EMIT_Q  k_pr7_flash_decode_fp16q_q8kv_sm70, 4, 40, 128, 64, 0x9F00
@@ -5648,11 +5646,6 @@ q38_engine_init:
     mov     [rdx + 0x190], r8
     mov     dword [rdx + 0x19c], 0
     mov     dword [rdx + 0x1a0], 0
-    cmp     dword [rel g_kv_fp16q], 0
-    jne     .b8_fd_red
-    mov     rdi, rax
-    mov     esi, PT_FD_Q8_IDP4A
-    call    add_patch
 
 .b8_fd_red:
     ; 4. Split-K Online LSE Reduce + Attention Gate -> ACT_XF16_OFF
@@ -5666,20 +5659,13 @@ q38_engine_init:
     mov     [rdx + 0x170], r8
     mov     r8, [rel g_cur_state_va]
     mov     [rdx + 0x178], r8
-    mov     dword [rdx + 0x180], 40             ; split_k = 40 (fp16q)
+    mov     dword [rdx + 0x180], 40             ; split_k = 40 (static T14-Bc32 HMMA / fp16q)
     mov     dword [rdx + 0x184], 0
     mov     dword [rdx + 0x188], 0
     mov     dword [rdx + 0x18c], 0
     mov     qword [rdx + 0x190], 0
     mov     rdi, rax
     mov     esi, PT_GRID_Y_B
-    cmp     dword [rel g_kv_fp16q], 0
-    jne     .b8_fdr_patch
-    mov     dword [rdx + 0x180], 80             ; split_k = 80 (idp4a B<=2 default)
-    or      dword [rax + 5*4],  QMD_DW5_INV_CONST
-    or      dword [rax + 33*4], QMD_DW33_CBUF0_INV
-    mov     esi, PT_FD_Q8_RED
-.b8_fdr_patch:
     call    add_patch
     jmp     .b8_attn_kv_done
 

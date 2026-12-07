@@ -26,11 +26,13 @@
 ;   marking never couples B* to draws), the chosen width B* is strictly
 ;   independent of x_0..x_{B*-2}, preserving exact target token distribution.
 ;
-; Steady-state Dual-V100 --kv-q8 verify latency fit (3-CTA/SM 0x2200 SMEM,
-; regs=56, wave-exact split_k={80,60,40,30}; OLS-refit across L=160..65,000):
-;   t_ver(B, L) = 13.00 + 0.093 * L_K + 0.135 * (B - 1)
-;                 + (0.125 if B >= 2 else 0)
-;                 + (0.020 + 0.072 * L_K) * (ceil(B / 2) - 1)
+; Steady-state Dual-V100 --kv-q8 verify latency fit (single-pass T14-Bc32
+; HMMA.884, 0xFB00 SMEM, regs=96, static split_k=40, uniform 0x11 carveout;
+; OLS-refit across 32 points B=1..8 x L=160..65,000, MAE=0.066 ms):
+;   Single-pass Br=48 eliminates the ceil(B/2) staircase (c_kcnt0=c_kcnt_lk=0).
+;   t_ver(B, L) = 12.97 + 0.046 * L_K + 0.162 * (B - 1)
+;                 + (0.113 if B >= 2 else 0)
+;                 + (0.0 + 0.0 * L_K) * (ceil(B / 2) - 1)
 ;   t_draft(L)  = 1.69 (L < 1024) else 1.93 (+0.35 when --df2-retrieve active)
 ;   t_post      = 0.28 (flags & EV_TAU_FLAG_SAMPLING) else 0.0
 ;   t_switch    = 0.020 (1 <= prev_b <= 8 and B != prev_b) else 0.0
@@ -75,12 +77,12 @@ _ev_d_zero:         dq 0.0
 _ev_d_one:          dq 1.0
 _ev_d_neg_one:      dq -1.0
 _ev_d_1em3:         dq 0.001
-_ev_d_c0:           dq 13.00
-_ev_d_c_lk:         dq 0.093
-_ev_d_c_row:        dq 0.135
-_ev_d_c_b2:         dq 0.125
-_ev_d_c_kcnt0:      dq 0.020
-_ev_d_c_kcnt_lk:    dq 0.072
+_ev_d_c0:           dq 12.97
+_ev_d_c_lk:         dq 0.046
+_ev_d_c_row:        dq 0.162
+_ev_d_c_b2:         dq 0.113
+_ev_d_c_kcnt0:      dq 0.0
+_ev_d_c_kcnt_lk:    dq 0.0
 _ev_d_drf_short:    dq 1.69
 _ev_d_drf_long:     dq 1.93
 _ev_d_drf_farkv:    dq 0.35

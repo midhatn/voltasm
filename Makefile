@@ -35,7 +35,8 @@ KERNEL_SRCS := \
 	engine/kernels/kernels_loop_adapter_sm70.asm \
 	engine/kernels/kernels_v100_ext_sm70.asm \
 	engine/kernels/kernels_df2_retrieve_sm70.asm \
-	engine/kernels/kernels_fa2_q8_prefill_sm70.asm
+	engine/kernels/kernels_fa2_q8_prefill_sm70.asm \
+	engine/kernels/kernels_fa_verify_hmma_q8_sm70.asm
 
 COMMON_OBJS := \
 	$(BUILD)/nvrm.o \
@@ -151,6 +152,7 @@ emu-ci: $(BUILD)/kernels_all_q38.o
 		tests/test_v100_ext_upgrades.py \
 		tests/test_kv_value_centering.py \
 		tests/test_flash_decode_q8_2cta.py \
+		tests/test_fa_verify_hmma_q8.py \
 		tests/test_serving_coalesce.py \
 		tests/test_df2_retrieve.py \
 		tests/test_joint_spec_runtime.py \

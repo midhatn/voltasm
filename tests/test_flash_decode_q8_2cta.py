@@ -282,7 +282,7 @@ class TestFlashDecodeQ8PolicyAndWiring(unittest.TestCase):
                 rem -= sub_k
 
     def test_host_launch_sites_and_patchers_wired(self) -> None:
-        """Verify all 4 launch sites use smem=0x2200 and all 3 B-patch loops handle PT_FD_Q8_*."""
+        """Verify all 4 launch sites dispatch T14-Bc32 HMMA.884 (0xFB00, sk=40) and no stale 0xE400 remains."""
         q38 = (REPO_ROOT / "engine/qwen38/qwen38_engine.asm").read_text(encoding="utf-8")
         df2 = (REPO_ROOT / "engine/qwen38/dflash2_runtime.inc").read_text(encoding="utf-8")
         lp = (REPO_ROOT / "engine/qwen38/loop_engine.inc").read_text(encoding="utf-8")
@@ -293,10 +293,10 @@ class TestFlashDecodeQ8PolicyAndWiring(unittest.TestCase):
             self.assertNotIn("0xE400", txt, f"stale 0xE400 left in {name}")
             self.assertNotIn("0xe400", txt, f"stale 0xe400 left in {name}")
 
-        self.assertRegex(q38, r"EMIT_Q\s+k_flash_decode_q8_0_64_idp4a_sm70,\s*1,\s*2,\s*384,\s*56,\s*0x2200")
-        self.assertRegex(lp, r"EMIT_Q\s+k_flash_decode_q8_0_64_idp4a_sm70,\s*1,\s*2,\s*384,\s*56,\s*0x2200")
-        self.assertRegex(ssr, r"PBT_Q\s+k_flash_decode_q8_0_64_idp4a_sm70,\s*eax,\s*2,\s*384,\s*56,\s*0x2200")
-        self.assertRegex(ssr, r"lea\s+rsi,\s*\[rel k_flash_decode_q8_0_64_idp4a_sm70\]\s+mov\s+r8d,\s*56\s+mov\s+r9d,\s*0x2200")
+        self.assertRegex(q38, r"EMIT_Q\s+k_fa_verify_hmma_q8_0_64_sm70,\s*2,\s*40,\s*384,\s*96,\s*0xFB00")
+        self.assertRegex(lp, r"EMIT_Q\s+k_fa_verify_hmma_q8_0_64_sm70,\s*2,\s*40,\s*384,\s*96,\s*0xFB00")
+        self.assertRegex(ssr, r"PBT_Q\s+k_fa_verify_hmma_q8_0_64_sm70,\s*2,\s*40,\s*384,\s*96,\s*0xFB00")
+        self.assertRegex(ssr, r"lea\s+rsi,\s*\[rel k_fa_verify_hmma_q8_0_64_sm70\]\s+mov\s+r8d,\s*96\s+mov\s+r9d,\s*0xFB00")
 
         for name, txt in (("qwen38_engine.asm", q38), ("dflash2_runtime.inc", df2), ("loop_engine.inc", lp)):
             self.assertIn("PT_FD_Q8_IDP4A", txt, f"missing PT_FD_Q8_IDP4A in {name}")

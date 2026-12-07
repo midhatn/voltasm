@@ -3506,10 +3506,7 @@ lp_emit_one_layer:
     mov     esi, PT_GRID_Y_B
     call    add_patch
 
-    EMIT_Q  k_flash_decode_q8_0_64_idp4a_sm70, 1, 2, 384, 56, 0x2200
-    mov     dword [rax + 14*4], 80
-    or      dword [rax + 5*4],  QMD_DW5_INV_CONST
-    or      dword [rax + 33*4], QMD_DW33_CBUF0_INV
+    EMIT_Q  k_fa_verify_hmma_q8_0_64_sm70, 2, 40, 384, 96, 0xFB00
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_SK_OFF]
     mov     [rdx + 0x160], r8
@@ -3520,16 +3517,11 @@ lp_emit_one_layer:
     call    lp_fill_kv_q8_ptrs
     mov     r8, [rel g_cur_state_va]
     mov     [rdx + 0x190], r8
-    mov     dword [rdx + 0x198], 80
+    mov     dword [rdx + 0x198], 40
     mov     dword [rdx + 0x19c], 0
     mov     dword [rdx + 0x1a0], 0
-    mov     rdi, rax
-    mov     esi, PT_FD_Q8_IDP4A
-    call    add_patch
 
     EMIT_Q  k_flash_decode_q8_0_64_red_sm70, 12, 1, 32, 48, 0
-    or      dword [rax + 5*4],  QMD_DW5_INV_CONST
-    or      dword [rax + 33*4], QMD_DW33_CBUF0_INV
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_XF16_OFF]
     mov     [rdx + 0x160], r8
@@ -3539,13 +3531,13 @@ lp_emit_one_layer:
     mov     [rdx + 0x170], r8
     mov     r8, [rel g_cur_state_va]
     mov     [rdx + 0x178], r8
-    mov     dword [rdx + 0x180], 80
+    mov     dword [rdx + 0x180], 40
     mov     dword [rdx + 0x184], 0
     mov     dword [rdx + 0x188], 0
     mov     dword [rdx + 0x18c], 0
     mov     qword [rdx + 0x190], 0
     mov     rdi, rax
-    mov     esi, PT_FD_Q8_RED
+    mov     esi, PT_GRID_Y_B
     call    add_patch
 
 .el_fa_o_proj:
