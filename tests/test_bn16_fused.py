@@ -360,6 +360,18 @@ class TestBn16FusedSourceInvariants(unittest.TestCase):
                 re.I,
             ),
         )
+        # Engine wiring & anti-alias invariants
+        all_src = (REPO_ROOT / "engine/kernels/kernels_all_q38.asm").read_text(encoding="utf-8")
+        self.assertIn('%include "kernels_bn16_fused_sm70.asm"', all_src)
+        eng_src = (REPO_ROOT / "engine/qwen38/qwen38_engine.asm").read_text(encoding="utf-8")
+        self.assertIn("extern k_gemv_bn16_hmma_vfp6_pipe_sm70, k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70", eng_src)
+        ssr_src = (REPO_ROOT / "engine/qwen38/serve_scale_runtime.inc").read_text(encoding="utf-8")
+        self.assertIn("lea     rsi, [rel k_gemv_bn16_hmma_vfp6_pipe_sm70]", ssr_src)
+        self.assertIn("cmp     dword [rsp + 24], 7680", ssr_src)
+        self.assertIn("ja      .pbg_16_vfp6_leg", ssr_src)
+        self.assertIn("PBT_Q   k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70, (FFN_LOCAL / 16), 1, 256, 80, 0x4000", ssr_src)
+        self.assertIn("%ifdef BN16_LEGACY", ssr_src)
+        self.assertIn("lea     rdx, [rcx + ACT_BUFA_OFF]", ssr_src)
 
     def test_vfp6_distance8_all_64_codes_math(self) -> None:
         """All 64 E2M3 codes (incl. 14 subnormals & -0.0) reconstruct with 0.0 error."""
