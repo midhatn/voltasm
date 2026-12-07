@@ -41,7 +41,8 @@ KERNEL_SRCS := \
 	engine/kernels/kernels_fa_verify_hmma_fp4_sm70.asm \
 	engine/kernels/kernels_df2_swa_hmma_sm70.asm \
 	engine/kernels/kernels_b1_fused_sm70.asm \
-	engine/kernels/kernels_bn16_fused_sm70.asm
+	engine/kernels/kernels_bn16_fused_sm70.asm \
+	engine/kernels/kernels_attn_multislot_sm70.asm
 
 COMMON_OBJS := \
 	$(BUILD)/nvrm.o \
@@ -171,7 +172,8 @@ emu-ci: $(BUILD)/kernels_all_q38.o
 		tests/test_df2_qmd_prune.py \
 		tests/test_b1_barrier_qmd_trim.py \
 		tests/test_bn16_fused.py \
-		tests/test_gdn_multislot_sm70.py
+		tests/test_gdn_multislot_sm70.py \
+		tests/test_attn_multislot_sm70.py
 
 audit-cpu: $(BUILD)/kernels_all_q38.o voltasm
 	$(PYTHON) -B toolchain/sass.py verify --arch SM70 $(BUILD)/kernels_all_q38.o
