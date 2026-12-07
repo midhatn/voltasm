@@ -2225,6 +2225,217 @@ srv_coal_poll_and_drain:
     pop     rbx
     ret
 
+; Internal helper: returns eax=1 iff tok_decode_to_buf(edi) yields 1..31 bytes
+; consisting solely of ASCII newline bytes ('\n' = 0x0A or '\r' = 0x0D).
+; Conservative: returns 0 on empty/unknown token, >=32 B (possible truncation),
+; or any non-newline byte. System V ABI (preserves rbx, rbp, r12-r15).
+srv_tok_is_newline:
+    sub     rsp, 40                         ; 32B decode buf + 8B -> 16B aligned
+    mov     rsi, rsp
+    mov     edx, 32
+    call    tok_decode_to_buf
+    test    eax, eax
+    jz      .stnl_no
+    cmp     eax, 32
+    jae     .stnl_no
+    xor     ecx, ecx
+.stnl_lp:
+    cmp     ecx, eax
+    jae     .stnl_yes
+    movzx   edx, byte [rsp + rcx]
+    cmp     dl, 10                          ; '\n'
+    je      .stnl_ok
+    cmp     dl, 13                          ; '\r'
+    jne     .stnl_no
+.stnl_ok:
+    inc     ecx
+    jmp     .stnl_lp
+.stnl_yes:
+    mov     eax, 1
+    add     rsp, 40
+    ret
+.stnl_no:
+    xor     eax, eax
+    add     rsp, 40
+    ret
+
+; Internal helper: returns eax=1 iff prompt_buf[0..edx) is a verified
+; same-session Turn-2 <think>-strip continuation of srv_live_toks[0..esi)
+; diverging at common_len [edi], so --pc-evict-only can safely skip the
+; redundant blocking eviction snapshot. Handles both stripped/empty-think
+; (<think>\n\n</think>\n\n) continuations (t_off=0) and raw assistant content
+; whose leading newlines BPE-merge with "assistant\n" into "\n\n" / "\n\n\n"
+; (t_off=1 when live[common_len] is newline directly before <think>, skipping
+; 0..2 verified leading newline tokens on both prompt_buf and post-</think>
+; srv_live_toks). Conservative: returns 0 on rewind, mismatch, unclosed
+; <think>, empty/newline-only EOS, non-newline prefix edit, or common_len==0.
+srv_is_evict_think_strip:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    ; Stack (6 pushes + ret + 24 = 80B, 16B aligned):
+    ;   [0]=skip_p, [4]=tok_think_close, [8]=live_j, [12]=skip_live
+    sub     rsp, 24
+    mov     r12d, edi                       ; common_len (zero-extended)
+    mov     r13d, esi                       ; live_len
+    mov     r14d, edx                       ; prompt_len
+    test    r12d, r12d
+    jz      .sits_no
+    cmp     r12d, r13d
+    jae     .sits_no
+    cmp     r12d, r14d
+    jae     .sits_no
+    lea     r15, [rel srv_live_toks]
+    lea     rbp, [rel prompt_buf]
+    ; Exact/shorter-prompt rewind sets common_len = prompt_len - 1 -> equal tokens.
+    mov     eax, [r15 + r12*4]
+    cmp     eax, [rbp + r12*4]
+    je      .sits_no
+    mov     ebx, [rel g_http_srv + HSRV_TOK_THINK_OPEN]
+    test    ebx, ebx
+    jg      .sits_to_ok
+    mov     ebx, HTTP_TOK_THINK_OPEN_DEF
+.sits_to_ok:
+    cmp     eax, ebx
+    je      .sits_toff0
+    ; t_off = 1: live[r12] must be a newline token directly preceding <think>,
+    ; and prompt[r12] must be a merged newline token replacing it.
+    lea     ecx, [r12 + 1]
+    cmp     ecx, r13d
+    jae     .sits_no
+    cmp     [r15 + rcx*4], ebx
+    jne     .sits_no
+    mov     edi, eax
+    call    srv_tok_is_newline
+    test    eax, eax
+    jz      .sits_no
+    mov     edi, [rbp + r12*4]
+    call    srv_tok_is_newline
+    test    eax, eax
+    jz      .sits_no
+    inc     r12d                            ; p = common_len + 1; t_idx = common_len + 1
+    lea     eax, [r12 + 1]                  ; scan </think> from t_idx + 1
+    mov     dword [rsp + 0], 1              ; skip_p = 1 (at most 1 more newline skipped)
+    jmp     .sits_find_tc
+.sits_toff0:
+    lea     eax, [r12 + 1]                  ; scan </think> from common_len + 1
+    mov     dword [rsp + 0], 0              ; skip_p = 0 (at most 2 newlines skipped)
+.sits_find_tc:
+    mov     ecx, [rel g_http_srv + HSRV_TOK_THINK_CLOSE]
+    test    ecx, ecx
+    jg      .sits_tc_ok
+    mov     ecx, HTTP_TOK_THINK_CLOSE_DEF
+.sits_tc_ok:
+    mov     edx, eax                        ; k (zero-extended)
+.sits_scan_tc:
+    cmp     edx, r13d
+    jae     .sits_no
+    cmp     [r15 + rdx*4], ecx
+    je      .sits_found_tc
+    inc     edx
+    jmp     .sits_scan_tc
+.sits_found_tc:
+    mov     [rsp + 4], ecx                  ; save tok_think_close
+    inc     edx
+    mov     [rsp + 8], edx                  ; live_j = k + 1
+    mov     dword [rsp + 12], 0             ; skip_live = 0
+.sits_skip_live:
+    cmp     dword [rsp + 12], 2
+    jae     .sits_live_ok
+    mov     eax, [rsp + 8]
+    cmp     eax, r13d
+    jae     .sits_no
+    mov     edi, [r15 + rax*4]
+    call    srv_tok_is_newline
+    test    eax, eax
+    jz      .sits_live_ok
+    inc     dword [rsp + 8]
+    inc     dword [rsp + 12]
+    jmp     .sits_skip_live
+.sits_live_ok:
+    mov     eax, [rsp + 8]
+    cmp     eax, r13d
+    jae     .sits_no
+    mov     ecx, [r15 + rax*4]
+    cmp     ecx, [rel srv_tok_im_end]
+    je      .sits_no
+    cmp     dword [rsp + 12], 2
+    jb      .sits_skip_p
+    mov     edi, ecx
+    call    srv_tok_is_newline
+    test    eax, eax
+    jnz     .sits_no                        ; >2 unmerged leading newlines -> conservative dump
+.sits_skip_p:
+    cmp     dword [rsp + 0], 2
+    jae     .sits_p_ok
+    cmp     r12d, r14d
+    jae     .sits_no
+    mov     edi, [rbp + r12*4]
+    call    srv_tok_is_newline
+    test    eax, eax
+    jz      .sits_p_ok
+    inc     r12d
+    inc     dword [rsp + 0]
+    jmp     .sits_skip_p
+.sits_p_ok:
+    cmp     r12d, r14d
+    jae     .sits_no
+    mov     eax, [rbp + r12*4]
+    cmp     eax, ebx
+    je      .sits_no
+    cmp     eax, [rsp + 4]
+    je      .sits_no
+    cmp     eax, [rel srv_tok_im_end]
+    je      .sits_no
+    mov     esi, [rsp + 8]                  ; live_j (zero-extended)
+    mov     eax, r13d
+    sub     eax, esi                        ; rem_live >= 1
+    cmp     eax, 4
+    jbe     .sits_cap
+    mov     eax, 4                          ; need = min(rem_live, 4)
+.sits_cap:
+    mov     ecx, r14d
+    sub     ecx, r12d                       ; rem_p >= 1
+    cmp     ecx, eax
+    jb      .sits_no
+    cmp     eax, 2
+    jae     .sits_cmp
+    ; 1-token reply tail: skip only if prompt immediately follows with <|im_end|>.
+    cmp     ecx, 2
+    jb      .sits_no
+    mov     ecx, [rbp + r12*4 + 4]
+    cmp     ecx, [rel srv_tok_im_end]
+    jne     .sits_no
+.sits_cmp:
+    lea     r8, [r15 + rsi*4]               ; &srv_live_toks[live_j]
+    lea     r9, [rbp + r12*4]               ; &prompt_buf[p]
+    xor     ecx, ecx
+.sits_clp:
+    cmp     ecx, eax
+    jae     .sits_yes
+    mov     edx, [r8 + rcx*4]
+    cmp     edx, [r9 + rcx*4]
+    jne     .sits_no
+    inc     ecx
+    jmp     .sits_clp
+.sits_yes:
+    mov     eax, 1
+    jmp     .sits_ret
+.sits_no:
+    xor     eax, eax
+.sits_ret:
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
 ; ============================================================================
 ; 5. Handle One OpenAI Request (Multimodal + Prefix Cache + DFlash2 + Streaming!)
 ; ============================================================================
@@ -2472,6 +2683,16 @@ serve_handle_one_request:
     jb      .sho_eo_chk_dump
     lea     r8d, [r12d - 1]
 .sho_eo_chk_dump:
+    push    r8                              ; preserve common_len (5th arg to policy)
+    sub     rsp, 8                          ; keep 16B stack alignment before call
+    mov     edi, r8d
+    mov     esi, [rel srv_live_len]
+    mov     edx, r12d
+    call    srv_is_evict_think_strip
+    add     rsp, 8
+    pop     r8
+    test    eax, eax
+    jnz     .sho_eo_clr
     mov     edi, [rel g_pc_evict_only]
     mov     esi, PC_WHY_EVICT
     mov     edx, [rel srv_live_len]
