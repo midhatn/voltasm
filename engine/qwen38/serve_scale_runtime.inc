@@ -216,6 +216,7 @@ g_pbt_last_qmd:         resq 2
 g_pbt_nqmd:             resd 2
 g_pbt_global_ar_seq:    resd 1              ; monotonic AR call_seq (shared with g_call_seq!)
 g_pbt_cache_valid:      resd 1
+g_pbt_cache_jspec:      resd 1
 g_pbt_cache_n:          resd 1
 g_pbt_cache_btot:       resd 1
 g_pbt_cache_slots:      resd 16
@@ -557,7 +558,13 @@ q38_pr4_init:
     js      .pr4_fail
 .pr4_no_pfx:
 
-    ; 3. Optional --batch-max N (>1) or --bench-batch continuous batching arenas
+    ; 3. Optional --batch-max N (>1), --bench-batch, or --bench-joint-spec [2..4] arenas
+    cmp     dword [rel g_bench_jspec], 0
+    je      .pr4_no_jsp_pre
+    call    q38_jspec_preflight_init
+    test    eax, eax
+    js      .pr4_fail
+.pr4_no_jsp_pre:
     mov     eax, [rel g_batch_max]
     cmp     dword [rel g_bench_batch], 0
     je      .pr4_chk_bm
@@ -570,6 +577,12 @@ q38_pr4_init:
     jbe     .pr4_no_batch
     call    q38_batch_init_engine
     test    rax, rax
+    js      .pr4_fail
+    cmp     dword [rel g_bench_jspec], 0
+    je      .pr4_no_batch
+    mov     edi, [rel g_bench_jspec]
+    call    q38_jspec_init
+    test    eax, eax
     js      .pr4_fail
 .pr4_no_batch:
 
@@ -595,6 +608,7 @@ q38_pr4_init:
 q38_pr4_shutdown:
     push    rbx
     call    q38_pfx_async_fence
+    call    q38_jspec_shutdown
     call    q38_loop_shutdown
     cmp     dword [rel g_hgca_pool_inited], 0
     je      .pr4s_no_hgca
@@ -3405,6 +3419,15 @@ pbt_build_graph:
     mov     dword [rdx + 0x18c], 0
     mov     dword [rdx + 0x190], 0
 
+    ; Populate FP64 modular RoPE cos/sin[pos..pos+sub_k-1] per slot when --rope-fp64 is active (L > 4096)
+    cmp     dword [rel g_rope_fp64], 0
+    je      .pbg_no_rf64
+    mov     rdi, [rsp + 0]
+    mov     rsi, [rsp + 8]
+    mov     edx, [rsp + 16]
+    call    pbt_emit_rope_fp64_slots
+.pbg_no_rf64:
+
     ; L0 attn_norm (grid_x = B_tot)
     mov     ecx, [rsp + 20]
     PBT_Q   k_rmsnorm_batch_f16_q38, ecx, 1, 256, 48, 0x400
@@ -3573,6 +3596,23 @@ pbt_build_graph:
     mov     [rdx + 0x1d8], r8               ; slot-private state_va
     mov     qword [rdx + 0x1e0], 0
     mov     qword [rdx + 0x1e8], 0
+    cmp     dword [rel g_jspec_build_mode], 0
+    je      .pbg_gdn_md_ok
+    push    rdx
+    push    r9
+    mov     edi, r13d
+    mov     esi, ebp
+    mov     edx, r9d
+    call    jspec_slot_mechd_va
+    pop     r9
+    pop     rdx
+    lea     r8, [rax + MECHD_CONVH_OFF]
+    mov     [rdx + 0x1b8], r8               ; Mech-D conv_hist_va
+    lea     r8, [rax + MECHD_KVPOST_OFF]
+    mov     [rdx + 0x1e0], r8               ; Mech-D kv_post_va (spec_mode=1)
+    lea     r8, [rax + MECHD_GBLOG_OFF]
+    mov     [rdx + 0x1e8], r8               ; Mech-D gb_log_va
+.pbg_gdn_md_ok:
     mov     [rdx + 0x1f0], r9d              ; gdn_layer_id
 
     mov     eax, [rsp + 56]
@@ -3931,6 +3971,18 @@ pbt_build_graph:
 
     cmp     r14d, 63
     je      .pbg_ar2_last
+    cmp     dword [rel g_jspec_build_mode], 0
+    je      .pbg_ar2_std
+    mov     edi, r14d
+    call    jspec_is_tap_layer
+    test    eax, eax
+    jz      .pbg_ar2_std
+    mov     edi, [rsp + 20]
+    mov     rsi, [rsp + 24]
+    mov     rdx, [rsp + 32]
+    call    pbt_emit_ar2_tap_qmd
+    jmp     .pbg_l_nx
+.pbg_ar2_std:
     mov     ecx, [rsp + 20]
     PBT_Q   k_nvlink_ar_f16_res_rmsnorm_f16_v2_640, ecx, 1, 640, 48, 0x400
     mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
@@ -4172,10 +4224,26 @@ q38_batch_forward_ragged:
     cmp     eax, 32
     ja      .bfr_err
     mov     [rsp + 28], eax                 ; B_tot
+    cmp     dword [rel g_jspec_build_mode], 0
+    je      .bfr_js_ok
+    mov     rdi, [rsp + 0]
+    mov     rsi, [rsp + 16]
+    mov     edx, [rsp + 24]
+    call    q38_jspec_validate_ragged
+    test    eax, eax
+    js      .bfr_err
+    mov     rdi, [rsp + 0]
+    mov     rdx, [rsp + 16]
+    mov     ecx, [rsp + 24]
+    mov     eax, [rsp + 28]
+.bfr_js_ok:
 
     ; Check cached batched QMD graph match (avoids rebuilding graph on steady-state steps!)
     cmp     dword [rel g_pbt_cache_valid], 0
     je      .bfr_rebuild
+    mov     r9d, [rel g_jspec_build_mode]
+    cmp     r9d, [rel g_pbt_cache_jspec]
+    jne     .bfr_rebuild
     cmp     ecx, [rel g_pbt_cache_n]
     jne     .bfr_rebuild
     cmp     eax, [rel g_pbt_cache_btot]
@@ -4221,6 +4289,8 @@ q38_batch_forward_ragged:
     inc     ebx
     jmp     .bfr_csave
 .bfr_cdone:
+    mov     eax, [rel g_jspec_build_mode]
+    mov     [rel g_pbt_cache_jspec], eax
     mov     dword [rel g_pbt_cache_valid], 1
 
 .bfr_cache_hit:
@@ -4286,6 +4356,17 @@ q38_batch_forward_ragged:
     mov     dword [r15 + 20], r11d          ; call_seq (same per-step cseq across disjoint sub_idx sync banks!)
     mov     dword [r15 + 24], edx           ; conv_parity
     mov     dword [r15 + 28], 0
+    mov     qword [r15 + 32], 0
+    cmp     dword [rel g_jspec_build_mode], 0
+    je      .bfr_sub_md_ok
+    mov     edi, r8d
+    shl     edi, 5
+    push    rax
+    lea     rax, [rel g_jspec_meta]
+    mov     rax, [rax + rdi + 0]            ; lo32=prev_a, hi32=log_slot
+    mov     [r15 + 32], rax
+    pop     rax
+.bfr_sub_md_ok:
     add     r10d, eax
     xor     edx, 1
     sub     r9d, eax
@@ -4372,17 +4453,21 @@ q38_batch_forward_ragged:
     jae     .bfr_launch
     mov     r8d, [rdi + rbx*4]
     mov     r9d, [rdx + rbx*4]
-    lea     rax, [rel g_pbt_slot_pos]
-    add     [rax + r8*4], r9d
-    ; Advance per-slot cseq by 1 (disjoint sub-chunk sync banks keep epochs strictly monotonic!)
+    ; Always bump per-slot cseq by 1 (disjoint sub-chunk sync banks keep epochs monotonic!)
     lea     rax, [rel g_pbt_slot_cseq]
     inc     dword [rax + r8*4]
+    ; Under joint speculative verify, defer pos advance until POST-verify commit (cpar stays 0!)
+    cmp     dword [rel g_jspec_build_mode], 0
+    jne     .bfr_adv_nx
+    lea     rax, [rel g_pbt_slot_pos]
+    add     [rax + r8*4], r9d
     ; Flip conv_parity by (ceil(K_s / 8) & 1)
     lea     r10d, [r9d + 7]
     shr     r10d, 3
     and     r10d, 1
     lea     rax, [rel g_pbt_slot_cpar]
     xor     [rax + r8*4], r10d
+.bfr_adv_nx:
     inc     ebx
     jmp     .bfr_adv
 
@@ -6145,5 +6230,7 @@ pr4_print_f64_6dp:
     add     rsp, 32
     pop     rbx
     ret
+
+%include "joint_spec_runtime.inc"
 
 %endif ; PR4_SCALE_RUNTIME_INC
