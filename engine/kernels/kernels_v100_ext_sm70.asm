@@ -90,8 +90,8 @@ global k_pr7_flash_decode_q8rope_fp4nope_sm70
 %macro PR7_CLAMP_F16_VAL 3
     S_FSETP_R           CMP_EQ, P0, %1, %1, CTRL_ALU(6)
     S_SEL_R            %1, %1, RZ, P0, CTRL_ALU(6)
-    S_FMIN_R            %1, %1, %2, CTRL_ALU(4)
-    S_FMAX_R            %1, %1, %3, CTRL_ALU(4)
+    S_FMIN_R            %1, %1, %2, CTRL_ALU(6)
+    S_FMAX_R            %1, %1, %3, CTRL_ALU(6)
 %endmacro
 
 ; Clamp + Pack 4 FP32 regs (%1..%4) -> 2 packed FP16x2 regs (%5, %6)

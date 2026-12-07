@@ -51,7 +51,7 @@ before `FMNMX`).
 | `IADD3` | `FP32` (`FADD`/`FMUL`/`FFMA`/`FSEL`/`FMNMX`/`FSETP`) | `>= 5c` | `stall=4` hits a GV100 writeback bubble |
 | `INT` (`IADD3`/`LOP3`/`SHF`/`MOV`/`SEL`/`PRMT`/`LEA`) | `IMAD` (incl. `IMAD.MOV`) & reverse `IMAD -> INT` | `>= 6c` | Cross-pipe register-file writeback |
 | `FALU` (`FSEL` `0x0208` / `FMNMX` `0x0209`) | `FP32` FMA (`FADD`/`FSUB`/`FMUL`/`FFMA`) & reverse `FMA -> FALU` | `>= 6c` | Silicon-proven cross-pipe law: `FSEL`/`FMNMX` run on ALU/FCMP, not FP32 FMA (`4c` reads stale `-inf` / unscaled values) |
-| `FALU` (`FSEL` / `FMNMX`) | `F2F` / `F2I` / `MUFU` / `SHFL` / `LD*` / `ST*` / `IMAD` / `FP16x2` / `FALU` | `>= 6c` | Cross-pipe ALU/FCMP writeback (`IMAD -> FALU` also `>= 6c`; conservative `>= 6c` on `FALU -> FALU` for all new kernels) |
+| `FALU` (`FSEL` / `FMNMX`) | `F2F` / `F2I` / `MUFU` / `SHFL` / `LD*` / `ST*` / `IMAD` / `FP16x2` / `FALU` | `>= 6c` | Cross-pipe ALU/FCMP writeback (`IMAD -> FALU` and `FALU -> FALU` also `>= 6c`) |
 | `INT` | `FP16x2` (`HFMA2`/`HMUL2`/`HADD2`/`HSET2`/`HMNMX2`) | `>= 6c` | Cross-pipe INT-to-half2 path |
 | `ALU` / `FALU` / `IMAD` / `FP32` / `FP16x2` | `MIO` address `[Ra]` (`LDG`/`LDS`/`STG`/`STS`) or `SHFL` source | `>= 6c` | MIO issue queue samples addresses before late writeback |
 | `INT` (incl. `PRMT`) / `FALU` / `IMAD` / `FP32` | `MIO` store data (`STG`/`STS`) | `>= 6c` | Store payload registers (all bundle lanes for `.64`/`.128`) sampled early by MIO |
@@ -63,10 +63,8 @@ before `FMNMX`).
 
 Enforced by: `toolchain/audit_sass_sm70.py` (`HADD2.F32 <8c`, `IADD3->FP32 <5c`,
 `IMAD.WIDE->LDG/STG <4c`) and `toolchain/check_raw_sm70.py` Pass 1 (full-CFG multi-pipe RAW).
-Pre-existing `FMNMX < 6c` sites across `4` shipped kernels (`3` cross-pipe `FMNMX -> F2F.F16.F32`
-and `43` same-pipe `FMNMX -> FMNMX`) are pinned by exact `(kernel, prod_pc, cons_pc, reg, op, gap)`
-in `LEGACY_FMNMX_RAW_ALLOWLIST` with explicit warnings until bumped in a follow-up silicon-verified
-kernel update; all other rules have `0` pre-existing violations and all new kernels fail closed.
+All `159` shipped SM70 kernels satisfy every rule above fail-closed with `0` errors, `0` warnings,
+and no legacy allowlist.
 
 ---
 

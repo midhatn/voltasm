@@ -446,31 +446,10 @@ class CheckRawSm70BuiltinTests(unittest.TestCase):
                 errs_ok, _ = self._check(tmpl.format(s=6))
                 self.assertFalse(errs_ok, f"unexpected RAW error for {label} at stall=6: {errs_ok}")
 
-    def test_legacy_fmnmx_allowlist_is_strictly_scoped(self):
-        # Exact allowlisted tuple is partitioned as legacy warning, never silent pass for new sites.
-        sample_err = (0x0cf0, "F2F.F16.F32 R20, R20", "R20 from 0xce0(FMNMX) gap=4c < 6c")
-        hard, legacy = check_raw_sm70._split_legacy_fmnmx("k_pr7_kv_pack_fp4_nope_sm70", {sample_err})
-        self.assertEqual(hard, set())
-        self.assertEqual(legacy, {sample_err})
-
-        # Different kernel name MUST fail closed.
-        hard_new, legacy_new = check_raw_sm70._split_legacy_fmnmx("k_new_kernel_sm70", {sample_err})
-        self.assertEqual(hard_new, {sample_err})
-        self.assertEqual(legacy_new, set())
-
-        # Tighter gap (3c vs 4c) or shifted PC even on legacy kernel name MUST fail closed.
-        tighter = (0x0cf0, "F2F.F16.F32 R20, R20", "R20 from 0xce0(FMNMX) gap=3c < 6c")
-        shifted = (0x0d00, "F2F.F16.F32 R20, R20", "R20 from 0xcf0(FMNMX) gap=4c < 6c")
-        hard_mut, legacy_mut = check_raw_sm70._split_legacy_fmnmx(
-            "k_pr7_kv_pack_fp4_nope_sm70", {tighter, shifted}
-        )
-        self.assertEqual(hard_mut, {tighter, shifted})
-        self.assertEqual(legacy_mut, set())
-
-        # Zero FSEL or non-FMNMX entries are ever allowed in the legacy table.
-        for entry in check_raw_sm70.LEGACY_FMNMX_RAW_ALLOWLIST:
-            self.assertEqual(entry[4], "FMNMX")
-            self.assertIn(entry[5], ("FMNMX", "F2F.F16.F32"))
+    def test_no_legacy_fmnmx_allowlist_remains(self):
+        # All 46 pre-existing FMNMX <6c sites have been raised to >=6c; no bypass table exists.
+        self.assertFalse(hasattr(check_raw_sm70, "LEGACY_FMNMX_RAW_ALLOWLIST"))
+        self.assertFalse(hasattr(check_raw_sm70, "_split_legacy_fmnmx"))
 
 
 @unittest.skipUnless(shutil.which("nm") and shutil.which("objcopy"), "requires GNU binutils nm and objcopy")
@@ -549,17 +528,18 @@ class AuditorCliElfTests(unittest.TestCase):
             self.assertNotEqual(r7.returncode, 0)
             self.assertIn("not found", r7.stderr)
 
-            # New kernels with FSEL/FMNMX <6c, HMUL2->STS <9c, or PRMT->STS <6c fail closed via CLI
+            # All kernels (including previously allowlisted names) fail closed on <6c FSEL/FMNMX, <9c HMUL2->STS, <6c PRMT->STS
             bad_falu_obj = tdp / "bad_falu.o"
             bad_falu_obj.write_bytes(build_minimal_rodata_elf([
                 ("k_new_fsel_sub", sm70("FSEL R8, R4, R5, P0 | stall=4\nFADD R10, R6, -R8 | stall=4\nEXIT | stall=5")),
-                ("k_new_fmnmx_f2f", sm70("FMNMX R20, R20, R25, !PT | stall=4\nF2F.F16.F32 R20, R20 | wr=0 stall=4\nEXIT | wait=1 stall=5")),
+                ("k_pr7_kv_pack_fp4_nope_sm70", sm70("FMNMX R20, R20, R25, !PT | stall=4\nF2F.F16.F32 R20, R20 | wr=0 stall=4\nEXIT | wait=1 stall=5")),
                 ("k_new_hmul2_sts", sm70("HMUL2 R8, R4, R5 | stall=8\nSTS.64 [R2], R8 | rd=0 stall=4\nEXIT | wait=1 stall=5")),
                 ("k_new_prmt_sts", sm70("PRMT R8, R4, 0x5410, R5 | stall=5\nSTS [R2], R8 | rd=0 stall=4\nEXIT | wait=1 stall=5")),
             ]))
             r8 = self._run("check_raw_sm70.py", "--disasm", "builtin", bad_falu_obj)
             self.assertEqual(r8.returncode, 1)
             self.assertIn("4 kernels checked, 4 CFG RAW errors", r8.stdout)
+            self.assertNotIn("WARN", r8.stdout)
 
 
 
