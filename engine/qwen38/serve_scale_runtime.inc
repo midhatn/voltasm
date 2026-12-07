@@ -3257,6 +3257,11 @@ pbt_emit_qmd:
 .peq_no_nvl_ab:
     mov     [rdx + NVL_WD_ABORT_C0], rcx
     mov     qword [rdx + NVL_WD_TIMEOUT_C0], 0
+%ifndef DIA_I8G64_V2_C0
+%define DIA_I8G64_V2_C0         0x2e8
+%endif
+    mov     ecx, [rel g_vfp6_i8g64_v2]
+    mov     [rdx + DIA_I8G64_V2_C0], ecx
     pop     r15
     pop     r14
     pop     r12

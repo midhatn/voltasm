@@ -622,8 +622,7 @@ k_gemv_bn16_hmma_vfp6_sm70:
 align 256
 k_gemv_bn16_hmma_i8g64_sm70:
     Q26_BN16_SETUP_8W bn16i8, 8448, R50, R52, R53, R54, R55
-    S_MOV_I             R56, Q26_F16X2_1024,     CTRL_ALU(1)
-    S_MOV_I             R57, Q26_F16X2_NEG_1152, CTRL_ALU(1)
+    S_LOAD_I8G64_BIAS   R56, R57, P2, CTRL_ALU(1)           ; v1 (0x6400/-1152h) or v2 (0x4800/-9h)
 
     ; Rolling pointers from tile_base (R40:41):
     ;   q8_ptr (R40:41) = tile + warp_id*1024 + slot*32
@@ -1011,8 +1010,7 @@ k_gemv_bn32_hmma_vfp6_sm70:
 align 256
 k_gemv_bn32_hmma_i8g64_sm70:
     Q26_BN32_SETUP_8W bn32i8, 8448, R62, R66, R68, R69, R70, R71
-    S_MOV_I             R72, Q26_F16X2_1024,     CTRL_ALU(1)
-    S_MOV_I             R73, Q26_F16X2_NEG_1152, CTRL_ALU(1)
+    S_LOAD_I8G64_BIAS   R72, R73, P4, CTRL_ALU(1)           ; v1 (0x6400/-1152h) or v2 (0x4800/-9h)
 
     ; Rolling pointers from tile_base (R62:63):
     Q26_CALC_SLOT       R56, R38, R52, R53, R54

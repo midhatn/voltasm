@@ -2145,8 +2145,7 @@ global k_gemv_bn8_i8g64_16w_sm70
 %macro DF_SETUP_XW_SINGLE_RD32 1
     DF_ZERO_ACC_64
 %if %1 == 1
-    S_MOV_I             R138, DF_F16X2_1024,     CTRL_ALU(1)
-    S_MOV_I             R145, DF_F16X2_NEG_1152, CTRL_ALU(1)
+    S_LOAD_I8G64_BIAS   R138, R145, P3, CTRL_ALU(1)                 ; v1 (0x6400/-1152h) or v2 (0x4800/-9h)
 %endif
     S_MOV_I             R139, 1, CTRL_ALU(1)
     S_MOV_R             R140, R156, CTRL_ALU(1)                     ; sts_A0
@@ -3763,8 +3762,7 @@ k_gemv_bn8_hmma_i8g64_8w_sm70:
     S_IADD3_I           R27, R27, 8192, RZ,  CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R44, R27, 1, R40, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R40, R25, 1, R40, CTRL_ALU(1)
-    S_MOV_I             R24, DF_F16X2_1024,     CTRL_ALU(1)
-    S_MOV_I             R31, DF_F16X2_NEG_1152, CTRL_ALU(6)
+    S_LOAD_I8G64_BIAS   R24, R31, P2, CTRL_ALU(6)                   ; v1 or v2 via c0[0x2e8]
 
     S_ISETP_U32_R       CMP_GE, P2, R53, R54, CTRL_YLD(13)
     S_BRA               .i8g64_8w_ep, PRED_P2, CTRL_ALU(5)
@@ -3949,8 +3947,7 @@ k_lmhead_b8_hmma_i8g64_8w_sm70:
     S_IADD3_I           R27, R27, 8192, RZ,  CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R44, R27, 1, R40, CTRL_ALU(1)               ; sc_ptr
     S_IMAD_WIDE_U32_I   R40, R25, 1, R40, CTRL_ALU(1)               ; q8_ptr
-    S_MOV_I             R24, DF_F16X2_1024,     CTRL_ALU(1)
-    S_MOV_I             R31, DF_F16X2_NEG_1152, CTRL_YLD(12)
+    S_LOAD_I8G64_BIAS   R24, R31, P6, CTRL_YLD(12)                  ; v1 or v2 via c0[0x2e8]
 
     S_LDG_E_128_EF      R8,  R40, 0,  CTRL_WR(3, 1)
     S_LDG_E_128_EF      R12, R40, 16, CTRL_WR(3, 1)
@@ -4694,8 +4691,7 @@ k_gemv_bn8_i8g64_16w_sm70:
     S_IADD3_I           R27, R27, 8192, RZ,  CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R44, R27, 1, R40, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R40, R25, 1, R40, CTRL_ALU(1)
-    S_MOV_I             R24, DF_F16X2_1024,     CTRL_ALU(1)
-    S_MOV_I             R31, DF_F16X2_NEG_1152, CTRL_ALU(6)
+    S_LOAD_I8G64_BIAS   R24, R31, P2, CTRL_ALU(6)                   ; v1 or v2 via c0[0x2e8]
 
     S_ISETP_U32_R       CMP_GE, P2, R53, R54, CTRL_YLD(13)
     S_BRA               .i8g64_16w_ep, PRED_P2, CTRL_ALU(5)

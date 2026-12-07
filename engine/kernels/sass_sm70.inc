@@ -756,6 +756,45 @@
 %endif
 %endmacro
 
+; ============================================================================
+; Dual-Format diamond-vfp6-v1 / diamond-vfp6-v2 (INT8 g=64) Per-QMD Unpack ABI
+; ============================================================================
+; Uniform cbuf0 trailer word (immediately below NVL_WD_ABORT_C0 = 0x2f0):
+;   c0[0x2e8] u32 i8g64_v2_flag
+;     0 = diamond-vfp6-v1 default: magic=0x64006400 (+1024.0h), bias=0xe480e480 (-1152.0h), scale_shift=1.0
+;    !0 = diamond-vfp6-v2:         magic=0x48004800 (+8.0h),    bias=0xc880c880 (-9.0h),    scale_shift=128.0
+; Zero K-loop instructions, zero extra GPRs, 100% per-QMD isolated (supports mixed v2 main + v1 auxiliary).
+%ifndef DIA_I8G64_V2_C0
+%define DIA_I8G64_V2_C0           0x2e8
+%endif
+%ifndef DIA_I8G64_MAGIC_V1
+%define DIA_I8G64_MAGIC_V1        0x64006400
+%endif
+%ifndef DIA_I8G64_BIAS_V1
+%define DIA_I8G64_BIAS_V1         0xe480e480
+%endif
+%ifndef DIA_I8G64_MAGIC_V2
+%define DIA_I8G64_MAGIC_V2        0x48004800
+%endif
+%ifndef DIA_I8G64_BIAS_V2
+%define DIA_I8G64_BIAS_V2         0xc880c880
+%endif
+%ifndef DIA_I8G64_F32_INV128
+%define DIA_I8G64_F32_INV128      0x3c000000    ; 1.0f / 128.0f = 2^-7 (exact power-of-two FP32)
+%endif
+
+; S_LOAD_I8G64_BIAS r_magic, r_bias, pred_tmp, final_ctrl
+;   Selects v1 (0x6400/-1152.0h) or v2 (0x4800/-9.0h) once in prologue using 0 extra GPRs.
+;   Clobbers only r_magic, r_bias, and pred_tmp.
+%macro S_LOAD_I8G64_BIAS 4
+    S_MOV_C0            %1, DIA_I8G64_V2_C0, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_NE, %3, %1, 0, CTRL_ALU(1)
+    S_MOV_I             %1, DIA_I8G64_MAGIC_V2, CTRL_ALU(1)
+    S_MOV_I             %2, DIA_I8G64_BIAS_V2,  CTRL_YLD(11)
+    S_SEL_I             %1, %1, DIA_I8G64_MAGIC_V1, %3, CTRL_ALU(1)
+    S_SEL_I             %2, %2, DIA_I8G64_BIAS_V1,  %3, %4
+%endmacro
+
 ; Volta SM70 Streaming (.EF.SYS) and Constant (.CONSTANT.SYS) Cache-Hint Loads (verified via CUDA 12.x nvdisasm)
 %macro S_LDG_E_EF 4-5 PRED_PT
     dq (0x0381 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (((%3) & 0xffffff) << 40))

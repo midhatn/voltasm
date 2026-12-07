@@ -177,7 +177,8 @@ emu-ci: $(BUILD)/kernels_all_q38.o
 		tests/test_attn_multislot_sm70.py \
 		tests/test_nvlink_watchdog.py \
 		tests/test_dlsa_sm70.py \
-		tests/test_dlsa_host_runtime.py
+		tests/test_dlsa_host_runtime.py \
+		tests/test_diamond_v2_i8g64.py
 
 audit-cpu: $(BUILD)/kernels_all_q38.o voltasm
 	$(PYTHON) -B toolchain/sass.py verify --arch SM70 $(BUILD)/kernels_all_q38.o

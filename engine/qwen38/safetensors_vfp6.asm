@@ -225,7 +225,7 @@ global st_gpu_layers, st_gpu_embd, st_gpu_out_norm, st_gpu_lmhead, st_gpu_perm_l
 global st_tensors
 global st_perm_host_ptr
 global st_frspec_pre_sharded
-global g_vfp6_i8g64_v2
+global g_vfp6_i8g64_v2, g_vfp6_i8g64_offset_bin, g_vfp6_meta_err
 global st_parse_kv_v_center_file
 global st_parse_dlsa_router_file
 global dlsa_compute_vram_layout
@@ -239,7 +239,10 @@ s_ieo_str:      db "interleaved_even_odd", 0
 s_weight_map:   db "weight_map", 0
 s_metadata:     db "__metadata__", 0
 s_fmt_ver:      db "format_version", 0
+s_vfp6_v1:      db "diamond-vfp6-v1", 0
 s_vfp6_v2:      db "diamond-vfp6-v2", 0
+s_sc_shift:     db "i8g64_scale_shift", 0
+s_off_bin:      db "i8g64_v2_offset_binary", 0
 s_k_dtype:      db "dtype", 0
 s_k_shape:      db "shape", 0
 s_k_offsets:    db "data_offsets", 0
@@ -441,7 +444,13 @@ st_gpu_lmhead:      resb (2 * GSLOT_SIZE)
 st_gpu_perm_lut:    resb (2 * GSLOT_SIZE)
 st_gpu_layers:      resb (2 * 64 * GLAYER_STRIDE)
 st_perm_host_ptr:   resq 1
-g_vfp6_i8g64_v2:    resd 1
+g_vfp6_i8g64_v2:        resd 1          ; 0 = diamond-vfp6-v1, 1 = diamond-vfp6-v2 (0x4800/-9.0h)
+g_vfp6_i8g64_offset_bin: resd 1         ; 1 = i8g64 weights already offset-binary uint8(q+128)
+g_vfp6_meta_err:        resd 1          ; 0 = ok, 1 = bad format_version, 2 = bad scale_shift, 3 = bad offset_binary
+st_meta_fmt_seen:       resd 1          ; 0 = unset, 1 = v1, 2 = v2
+st_meta_shift_seen:     resd 1          ; 0 = unset, 1 = 1.0, 2 = 128.0
+st_meta_offbin_seen:    resd 1          ; 0 = unset, 1 = "0", 2 = "1"
+alignb 8
 st_embd_host_va:    resq 1
 st_frspec_pre_sharded: resd 1
 
@@ -616,6 +625,54 @@ _st_streq:
     ret
 .eq_no:
     xor     eax, eax
+    ret
+
+; Strict parser for "__metadata__.i8g64_scale_shift":
+;   rdi = NUL-terminated string -> eax: 1 ("1" / "1.0+"), 2 ("128" / "128.0+"), 0 (invalid)
+_st_match_scale_shift:
+    cmp     byte [rdi], '1'
+    jne     .mss_bad
+    movzx   eax, byte [rdi + 1]
+    test    al, al
+    jz      .mss_v1
+    cmp     al, '.'
+    je      .mss_v1_dot
+    cmp     al, '2'
+    jne     .mss_bad
+    cmp     byte [rdi + 2], '8'
+    jne     .mss_bad
+    movzx   eax, byte [rdi + 3]
+    test    al, al
+    jz      .mss_v2
+    cmp     al, '.'
+    jne     .mss_bad
+    lea     rcx, [rdi + 4]
+    mov     edx, 2
+    jmp     .mss_zeros
+.mss_v1_dot:
+    lea     rcx, [rdi + 2]
+    mov     edx, 1
+.mss_zeros:
+    cmp     byte [rcx], '0'
+    jne     .mss_bad
+.mss_zlp:
+    inc     rcx
+    movzx   eax, byte [rcx]
+    test    al, al
+    jz      .mss_ret
+    cmp     al, '0'
+    je      .mss_zlp
+.mss_bad:
+    xor     eax, eax
+    ret
+.mss_v1:
+    mov     eax, 1
+    ret
+.mss_v2:
+    mov     eax, 2
+    ret
+.mss_ret:
+    mov     eax, edx
     ret
 
 ; const char *_st_strip_prefix(const char *s [rdi], const char *pfx [rsi])
@@ -1473,21 +1530,104 @@ _st_parse_shard:
     lea     rsi, [rel s_fmt_ver]
     call    _st_streq
     test    eax, eax
+    jnz     .ps_meta_fmt
+    lea     rdi, [rel st_tmp_key]
+    lea     rsi, [rel s_sc_shift]
+    call    _st_streq
+    test    eax, eax
+    jnz     .ps_meta_shift
+    lea     rdi, [rel st_tmp_key]
+    lea     rsi, [rel s_off_bin]
+    call    _st_streq
+    test    eax, eax
     jz      .ps_meta_skip_val
     cmp     byte [rbx], '"'
-    jne     .ps_meta_skip_val
+    jne     .ps_meta_ob_err
     lea     rdi, [rel st_tmp_key]
     mov     esi, 256
     call    _json_str
     test    rax, rax
     js      .ps_err
     lea     rdi, [rel st_tmp_key]
+    cmp     byte [rdi + 1], 0
+    jne     .ps_meta_ob_err
+    movzx   ecx, byte [rdi]
+    mov     eax, 1
+    cmp     cl, '0'
+    je      .ps_meta_ob_set
+    mov     eax, 2
+    cmp     cl, '1'
+    jne     .ps_meta_ob_err
+.ps_meta_ob_set:
+    mov     ecx, [rel st_meta_offbin_seen]
+    test    ecx, ecx
+    jz      .ps_meta_ob_ok
+    cmp     ecx, eax
+    jne     .ps_meta_ob_err
+.ps_meta_ob_ok:
+    mov     [rel st_meta_offbin_seen], eax
+    cmp     eax, 2
+    jne     .ps_meta_sep
+    mov     dword [rel g_vfp6_i8g64_offset_bin], 1
+    jmp     .ps_meta_sep
+.ps_meta_ob_err:
+    mov     dword [rel g_vfp6_meta_err], 3
+    jmp     .ps_err
+.ps_meta_shift:
+    cmp     byte [rbx], '"'
+    jne     .ps_meta_sh_err
+    lea     rdi, [rel st_tmp_key]
+    mov     esi, 256
+    call    _json_str
+    test    rax, rax
+    js      .ps_err
+    lea     rdi, [rel st_tmp_key]
+    call    _st_match_scale_shift
+    test    eax, eax
+    jz      .ps_meta_sh_err
+    mov     ecx, [rel st_meta_shift_seen]
+    test    ecx, ecx
+    jz      .ps_meta_sh_ok
+    cmp     ecx, eax
+    jne     .ps_meta_sh_err
+.ps_meta_sh_ok:
+    mov     [rel st_meta_shift_seen], eax
+    jmp     .ps_meta_sep
+.ps_meta_sh_err:
+    mov     dword [rel g_vfp6_meta_err], 2
+    jmp     .ps_err
+.ps_meta_fmt:
+    cmp     byte [rbx], '"'
+    jne     .ps_meta_fmt_err
+    lea     rdi, [rel st_tmp_key]
+    mov     esi, 256
+    call    _json_str
+    test    rax, rax
+    js      .ps_err
+    lea     rdi, [rel st_tmp_key]
+    lea     rsi, [rel s_vfp6_v1]
+    call    _st_streq
+    test    eax, eax
+    jnz     .ps_meta_is_v1
+    lea     rdi, [rel st_tmp_key]
     lea     rsi, [rel s_vfp6_v2]
     call    _st_streq
     test    eax, eax
-    jz      .ps_meta_sep
+    jz      .ps_meta_fmt_err
+    cmp     dword [rel st_meta_fmt_seen], 1
+    je      .ps_meta_fmt_err
+    mov     dword [rel st_meta_fmt_seen], 2
     mov     dword [rel g_vfp6_i8g64_v2], 1
     jmp     .ps_meta_sep
+.ps_meta_is_v1:
+    cmp     dword [rel st_meta_fmt_seen], 2
+    je      .ps_meta_fmt_err
+    mov     dword [rel st_meta_fmt_seen], 1
+    mov     dword [rel g_vfp6_i8g64_v2], 0
+    jmp     .ps_meta_sep
+.ps_meta_fmt_err:
+    mov     dword [rel g_vfp6_meta_err], 1
+    jmp     .ps_err
 .ps_meta_skip_val:
     call    _json_skip_val
     test    rax, rax
@@ -1784,6 +1924,11 @@ st_vfp6_load_dir:
     mov     dword [rel st_frspec_pre_sharded], 0
     mov     qword [rel st_perm_host_ptr], 0
     mov     dword [rel g_vfp6_i8g64_v2], 0
+    mov     dword [rel g_vfp6_i8g64_offset_bin], 0
+    mov     dword [rel g_vfp6_meta_err], 0
+    mov     dword [rel st_meta_fmt_seen], 0
+    mov     dword [rel st_meta_shift_seen], 0
+    mov     dword [rel st_meta_offbin_seen], 0
     cld
     lea     rdi, [rel st_slot_map]
     mov     eax, -1
@@ -1949,6 +2094,24 @@ st_vfp6_load_dir:
 
 .ld_ok:
 .ld_post_parse:
+    ; Cross-key & cross-shard diamond-vfp6 metadata consistency validation (fail-closed)
+    cmp     dword [rel g_vfp6_i8g64_v2], 0
+    jne     .ld_chk_v2_meta
+    cmp     dword [rel st_meta_shift_seen], 2
+    jne     .ld_chk_v1_ob
+    mov     dword [rel g_vfp6_meta_err], 2
+    jmp     .ld_fail_close
+.ld_chk_v1_ob:
+    cmp     dword [rel st_meta_offbin_seen], 2
+    jne     .ld_meta_ok
+    mov     dword [rel g_vfp6_meta_err], 3
+    jmp     .ld_fail_close
+.ld_chk_v2_meta:
+    cmp     dword [rel st_meta_shift_seen], 1
+    jne     .ld_meta_ok
+    mov     dword [rel g_vfp6_meta_err], 2
+    jmp     .ld_fail_close
+.ld_meta_ok:
     ; Check <dir>/quantize_config.json for "interleaved_even_odd" FR-Spec pre-sharding!
     lea     rdi, [rel st_path_buf]
     lea     rsi, [rel st_dir_buf]
@@ -2066,6 +2229,8 @@ st_vfp6_load_dir:
 .ld_fail_close:
     call    st_vfp6_close
 .ld_fail:
+    mov     dword [rel g_vfp6_i8g64_v2], 0
+    mov     dword [rel g_vfp6_i8g64_offset_bin], 0
     mov     rax, -1
 .ld_ret:
     add     rsp, 32
@@ -5586,8 +5751,11 @@ _st_pack_2d_rd32:
 
     mov     [rsp + 88], ecx
     xor     eax, eax
+    cmp     dword [rel g_vfp6_i8g64_offset_bin], 0
+    jne     .p2d_sgn_ok
     cmp     dword [rdi + TREC_DTYPE], ST_DT_I8
     sete    al
+.p2d_sgn_ok:
     mov     [rsp + 92], eax
 
     mov     eax, [rdi + TREC_FLAGS]

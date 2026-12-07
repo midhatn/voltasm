@@ -19,7 +19,7 @@ extern q38_gguf_load, q38_engine_init, q38_engine_reset, q38_forward_batch
 extern df2_gguf_load, q38_df2_ingest_tap_slice, q38_df2_begin_decode
 extern q38_df2_step, q38_df2_commit_meta, q38_df2_flush
 extern g_df2_steps, g_df2_acc_total, g_df2_draft_ns, g_df2_verify_ns
-extern st_vfp6_load_dir, g_vfp6_i8g64_v2
+extern st_vfp6_load_dir, g_vfp6_i8g64_v2, g_vfp6_meta_err
 extern g_vfp6_dir, g_tok_gguf_path, g_prompt_ids_str
 %define SCFG_TEMPERATURE        0
 %define SCFG_TOP_P              4
@@ -1750,14 +1750,17 @@ _start:
     mov     rdi, [rel g_vfp6_dir]
     call    st_vfp6_load_dir
     test    rax, rax
-    js      .die
-    cmp     dword [rel g_vfp6_i8g64_v2], 0
-    je      .vfp6_ver_ok
-    cmp     dword [rel g_bench_pr7], 0
-    jne     .vfp6_ver_ok
-    lea     rdi, [rel m_err_vfp6_v2]
+    jns     .vfp6_loaded
+    cmp     dword [rel g_vfp6_meta_err], 0
+    je      .die
+    lea     rdi, [rel m_err_vfp6_meta]
     call    sys_write_str
     jmp     .die
+.vfp6_loaded:
+    cmp     dword [rel g_vfp6_i8g64_v2], 0
+    je      .vfp6_ver_ok
+    lea     rdi, [rel m_info_vfp6_v2]
+    call    sys_write_str
 .vfp6_ver_ok:
     ; Tokenizer: explicit --tokenizer <gguf> override OR native HF vocab.json + merges.txt!
     mov     rdi, [rel g_tok_gguf_path]
@@ -3403,7 +3406,8 @@ parse_f32_arg:
     ret
 section .rodata
 m_err_fp4_loop: db "[ERR] --kv-fp4-nope is not supported with --loop-adapter (use default Q8_0_64 or --kv-fp16).", 10, 0
-m_err_vfp6_v2:  db "[ERR] diamond-vfp6-v2 checkpoint detected: inference kernels expect diamond-vfp6-v1 (0x6400); pass --bench-v100 to verify the opt-in 0x4800 v2 unpack kernel.", 10, 0
+m_info_vfp6_v2:  db "[INFO] Diamond format: v2 (i8g64 0x4800/-9.0h, scale_shift=128)", 10, 0
+m_err_vfp6_meta: db "[ERR] Unsupported or inconsistent diamond-vfp6 __metadata__ (supported: v1 scale_shift=1.0, v2 scale_shift=128.0).", 10, 0
 align 8
 pf_d_10:    dq 10.0
 pf_d_01:    dq 0.1
