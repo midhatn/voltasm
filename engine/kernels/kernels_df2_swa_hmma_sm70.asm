@@ -304,7 +304,7 @@ global k_df2_swa_attn_b8_hmma_red_sm70
     S_F2I_S32_RN        %9,  %3, CTRL_WR(2, 1)
     S_F2I_S32_RN        %10, %4, CTRL_WR(3, 4)
     S_PRMT_I            %7, %7, 0x0040, %8,  CTRL_WAIT(3, 1)
-    S_PRMT_I            %9, %9, 0x0040, %10, CTRL_WAIT(12, 4)
+    S_PRMT_I            %9, %9, 0x0040, %10, CTRL_WAIT(12, 6)
     S_PRMT_I            %6, %7, 0x5410, %9,  CTRL_ALU(6)
 %endmacro
 
@@ -567,7 +567,7 @@ k_df2_swa_attn_b8_hmma_sm70:
     ; Predicated on (row < B) -> ZERO OOB reads when caller maps only B rows!
     S_IMAD_I            R55, R65, 4, R71, CTRL_ALU(1)       ; qh = kh*4 + w
     S_LOP3_I            R56, R67, 15, LOP3_AND, CTRL_ALU(6) ; c16 = lane & 15
-    S_IMAD_I            R57, R74, 2048, RZ, CTRL_ALU(4)     ; r_sub * 2048
+    S_IMAD_I            R57, R74, 2048, RZ, CTRL_ALU(6)     ; r_sub * 2048
     S_IMAD_I            R57, R55, 128, R57, CTRL_ALU(6)     ; + qh * 128
     S_IMAD_I            R57, R56, 8, R57, CTRL_ALU(6)       ; + c16 * 8
     S_MOV_C0            R60, 0x168, CTRL_ALU(1)             ; q_blk_f32_va
@@ -895,7 +895,7 @@ k_df2_swa_attn_b8_hmma_sm70:
     S_BRA               .df2swah_epilogue, PRED_P0, CTRL_ALU(5)
 
     ; Mark in_blk = 1 in meta (R84 |= 1 << 14)
-    S_LOP3_I            R84, R84, 0x4000, LOP3_OR, CTRL_ALU(4)
+    S_LOP3_I            R84, R84, 0x4000, LOP3_OR, CTRL_ALU(6)
     S_LOP3_I            R32, R84, 15, LOP3_AND, CTRL_ALU(1) ; c16
     S_SHF_R_U32_I       R33, R84, 4,  CTRL_ALU(1)
     S_SHF_R_U32_I       R34, R84, 7,  CTRL_ALU(1)

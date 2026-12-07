@@ -876,8 +876,12 @@ build_df2_graphs:
     call    emit_df2_far_layer_retrieve
 .df2_no_far_ret:
 
-    ; 5a. Q19a-1 Split-K=16 FlashDecoding SWA Stage 1 (256 CTAs -> O_part + ML_part in ACT_SK_OFF)
-    EMIT_Q  k_df2_swa_attn_b8_splitk_sm70, 16, 16, 256, 64, 0x2000
+%ifndef DF2_SWA_SPLITK
+%define DF2_SWA_SPLITK 16
+%endif
+    ; 5a. GQA-4 Cooperative HMMA.884 Split-K FlashDecoding SWA Stage 1 (Br=32, Bc=32, D=128)
+    ;     Default sk=16 (64 CTAs = 1 full wave on 80 SMs, aligned 4x32 tiles @ W=2048, 1.02 MiB L2)
+    EMIT_Q  k_df2_swa_attn_b8_hmma_sm70, 4, DF2_SWA_SPLITK, 128, 96, 0x4800
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_SK_OFF]
     mov     [rdx + 0x160], r8                   ; sk_buf_va
@@ -897,6 +901,7 @@ build_df2_graphs:
     lea     r8, [rcx + ACT_STATE_OFF]
     mov     [rdx + 0x190], r8                   ; state_va ([+44]=df2_ctx_len)
     mov     dword [rdx + 0x198], 0              ; s_imm (unused when state_va != 0)
+    mov     dword [rdx + 0x19c], 0              ; b_imm = 0 -> B = 8
     lea     r9, [rel g_df2_far_va]
     mov     r8, [r9 + r13*8]
     test    r8, r8
@@ -916,9 +921,12 @@ build_df2_graphs:
     mov     qword [rdx + 0x1a8], 0
     mov     qword [rdx + 0x1b0], 0
 .df2_swa_far_ok:
+    mov     dword [rdx + 0x1b8], 0              ; ring_cap = 0 -> W = 2048
+    mov     dword [rdx + 0x1bc], DF2_SWA_SPLITK ; split_k
+    mov     dword [rdx + 0x1c0], 0              ; flags = 0 -> bidirectional block (is_causal=0)
 
-    ; 5b. Q19a-1 Split-K=16 FlashDecoding SWA Stage 2 Reduce
-    EMIT_Q  k_df2_swa_attn_b8_splitk_red_sm70, 16, 8, 32, 48, 0x400
+    ; 5b. GQA-4 HMMA Split-K FlashDecoding SWA Stage 2 Reduce
+    EMIT_Q  k_df2_swa_attn_b8_hmma_red_sm70, 16, 8, 32, 48, 0x400
     mov     rcx, [r12 + G_ACT_VA]
     cmp     dword [rel df2_mode], 0
     jne     .df2_swar_f32
@@ -939,6 +947,19 @@ build_df2_graphs:
     lea     r8, [rcx + ACT_STATE_OFF]
     mov     [rdx + 0x180], r8                   ; state_va
     mov     dword [rdx + 0x188], 0              ; s_imm
+    mov     dword [rdx + 0x18c], 0              ; ring_cap = 0 -> W = 2048
+    mov     dword [rdx + 0x190], DF2_SWA_SPLITK ; split_k
+    mov     dword [rdx + 0x194], 0              ; reserved
+    lea     r9, [rel g_df2_far_va]
+    mov     r8, [r9 + r13*8]
+    test    r8, r8
+    jz      .df2_swar_nofar
+    add     r8, [rel g_df2_far_off_wsn]
+    mov     [rdx + 0x198], r8                   ; ws_far_nfar_va
+    jmp     .df2_swar_far_ok
+.df2_swar_nofar:
+    mov     qword [rdx + 0x198], 0
+.df2_swar_far_ok:
     cmp     dword [rel df2_mode], 0
     je      .df2_swar_done
     ; Convert [8, 2048] = 16,384 floats (covered by 4 x 5120 = 20,480 in 10 MiB ACT_X_OFF -> ACT_XF16_OFF)
