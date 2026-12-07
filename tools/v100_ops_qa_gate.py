@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""V100 Silicon-Ops Preflight, Forced-Decode KLD, SSE Gap & HF Model-Card QA Gate.
+"""V100 Silicon-Ops Preflight, Forced-Decode KLD, SSE Gap, Multi-Metric & HF QA Gate.
 
 Zero third-party dependencies (pure Python standard library).
 Designed for pre-FP8 Tensor Core serving stacks (SM70 Volta, SM75 Turing,
@@ -32,12 +32,29 @@ SM80/SM86 Ampere) — specifically guarding V100-16GB serving and release QA:
        - Audits Hugging Face `README.md` YAML frontmatter
          (`base_model_relation: quantized`, `pipeline_tag: image-text-to-text`,
          `base_model`, `license`) plus repository hygiene checks.
+  5. `multi-gate`:
+       - Compares baseline vs candidate JSON metrics across joint throughput
+         (higher-is-better) and latency (lower-is-better) dimensions plus
+         optional `greedy_exact` and `vram_delta_mib` invariants.
+       - Enforces noise-floor hysteresis (`--noise-floor-pct 1.5` default) and
+         a hard regression ceiling (`--max-regression-pct 2.0` default) with
+         distinct exit codes (`KEEP=0`, `REJECT_REGRESSION=1`, `NOISE_REJECT=2`,
+         `INVALID_INPUT=3`) and optional JSON report (`--out`).
+  6. `quantum-sim`:
+       - **Offline policy/simulator helper** (not wired into live NASM engine
+         execution) modeling proportional-fair nonpreemptible `QMDv02_02`
+         service-quantum scheduling (`GraphQuantumScheduler`) over measured
+         Dual-V100 graph timings (`B=1..16`, `U=2..4` joint spec verify, and
+         `EV-tau` `B in {2,4,6,8}`) plus starvation-bounded Copy-Engine
+         arbitration (`CopyEngineGate`, `MAX_PEER_STREAK=4`) for the deferred
+         live concurrent `--serve` multi-slot loop.
 """
 
 from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
+from enum import Enum
 import hashlib
 import json
 import math
@@ -47,6 +64,7 @@ import re
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 import urllib.request
@@ -891,6 +909,1091 @@ def audit_hf_readme(
 
 
 # ---------------------------------------------------------------------------
+# Gate 5: Multi-Metric Regression & Noise-Floor Gate (`multi-gate`)
+# ---------------------------------------------------------------------------
+VERDICT_KEEP: str = "KEEP"
+VERDICT_REJECT_REGRESSION: str = "REJECT_REGRESSION"
+VERDICT_NOISE_REJECT: str = "NOISE_REJECT"
+VERDICT_INVALID_INPUT: str = "INVALID_INPUT"
+
+MULTI_GATE_EXIT_CODES: Dict[str, int] = {
+    VERDICT_KEEP: 0,
+    VERDICT_REJECT_REGRESSION: 1,
+    VERDICT_NOISE_REJECT: 2,
+    VERDICT_INVALID_INPUT: 3,
+}
+
+DEFAULT_THROUGHPUT_METRICS: Tuple[str, ...] = (
+    "c1_tps",
+    "c4_tps",
+    "c8_tps",
+    "c8_agg_tps",
+    "c16_tps",
+    "long_ctx_tps",
+)
+
+DEFAULT_LATENCY_METRICS: Tuple[str, ...] = (
+    "ttft_ms",
+    "ttft_p50_ms",
+    "ttft_p95_ms",
+    "itl_p95_ms",
+    "burst_wall_ms",
+)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant rejected: {token!r}")
+
+
+def _strict_json_loads(text: str) -> Any:
+    """Parse JSON while rejecting NaN / Infinity / -Infinity fail-closed."""
+    return json.loads(text, parse_constant=_reject_json_constant)
+
+
+def _require_finite_number(
+    name: str,
+    value: Any,
+    *,
+    strictly_positive: bool = False,
+    non_negative: bool = False,
+) -> float:
+    """Validate that `value` is a finite int/float (never bool) with optional sign checks."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number (got {type(value).__name__}: {value!r})")
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"{name} must be finite (got {value!r})")
+    if strictly_positive and num <= 0.0:
+        raise ValueError(f"{name} must be strictly positive (got {num!r})")
+    if non_negative and num < 0.0:
+        raise ValueError(f"{name} must be non-negative (got {num!r})")
+    return num
+
+
+def _write_json_lf(path: Path, payload: Dict[str, Any]) -> None:
+    """Write UTF-8 JSON with pure LF line endings on all platforms."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(payload, indent=2) + "\n")
+
+
+@dataclass(frozen=True)
+class MultiMetricGateResult:
+    verdict: str
+    passed: bool
+    exit_code: int
+    reason: str
+    thresholds: Dict[str, Any]
+    best_metric: Optional[str]
+    max_gain_pct: Optional[float]
+    metrics: Dict[str, Dict[str, Any]]
+    invariants: Dict[str, Dict[str, Any]]
+    regressions: List[str]
+    invariant_failures: List[str]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "verdict": self.verdict,
+            "passed": self.passed,
+            "exit_code": self.exit_code,
+            "reason": self.reason,
+            "thresholds": self.thresholds,
+            "best_metric": self.best_metric,
+            "max_gain_pct": self.max_gain_pct,
+            "metrics": self.metrics,
+            "invariants": self.invariants,
+            "regressions": list(self.regressions),
+            "invariant_failures": list(self.invariant_failures),
+        }
+
+
+class MultiMetricGate:
+    """Accept candidates only when all joint metrics clear regression caps and beat noise.
+
+    Enforces:
+      - Zero throughput regressions below `-max_regression_pct` (higher is better).
+      - Zero latency regressions above `+max_regression_pct` (lower is better).
+      - Optional exactness (`greedy_exact`) and VRAM delta (`vram_delta_mib`) invariants.
+      - At least one evaluated metric improving by `>= noise_floor_pct`.
+    """
+
+    def __init__(
+        self,
+        noise_floor_pct: float = 1.5,
+        max_regression_pct: float = 2.0,
+        throughput_metrics: Sequence[str] = DEFAULT_THROUGHPUT_METRICS,
+        latency_metrics: Sequence[str] = DEFAULT_LATENCY_METRICS,
+        max_vram_delta_mib: Optional[float] = None,
+        require_greedy_exact: bool = False,
+    ) -> None:
+        self.noise_floor_pct = _require_finite_number(
+            "noise_floor_pct", noise_floor_pct, non_negative=True
+        )
+        self.max_regression_pct = _require_finite_number(
+            "max_regression_pct", max_regression_pct, non_negative=True
+        )
+        if not isinstance(require_greedy_exact, bool):
+            raise ValueError("require_greedy_exact must be a bool")
+        self.require_greedy_exact = require_greedy_exact
+        self.max_vram_delta_mib = (
+            _require_finite_number("max_vram_delta_mib", max_vram_delta_mib)
+            if max_vram_delta_mib is not None
+            else None
+        )
+
+        tp_clean = tuple(dict.fromkeys(str(k).strip() for k in throughput_metrics if str(k).strip()))
+        lat_clean = tuple(dict.fromkeys(str(k).strip() for k in latency_metrics if str(k).strip()))
+        overlap = sorted(set(tp_clean) & set(lat_clean))
+        if overlap:
+            raise ValueError(f"Metrics cannot be both throughput and latency: {', '.join(overlap)}")
+        self.throughput_metrics = tp_clean
+        self.latency_metrics = lat_clean
+
+    def evaluate(
+        self,
+        baseline: Dict[str, Any],
+        candidate: Dict[str, Any],
+    ) -> MultiMetricGateResult:
+        """Compare `baseline` vs `candidate` metric dicts; raises ValueError on invalid inputs."""
+        if not isinstance(baseline, dict) or not isinstance(candidate, dict):
+            raise ValueError("baseline and candidate payloads must both be JSON objects")
+
+        metric_rows: Dict[str, Dict[str, Any]] = {}
+        regressions: List[str] = []
+
+        ordered_specs: List[Tuple[str, str]] = [
+            (k, "higher_is_better") for k in self.throughput_metrics
+        ] + [
+            (k, "lower_is_better") for k in self.latency_metrics
+        ]
+
+        for key, direction in ordered_specs:
+            in_base = key in baseline
+            in_cand = key in candidate
+            if not in_base and not in_cand:
+                continue
+            if in_base != in_cand:
+                missing_side = "candidate" if in_base else "baseline"
+                raise ValueError(f"Metric {key!r} is missing from {missing_side} snapshot")
+
+            base_val = _require_finite_number(
+                f"baseline.{key}", baseline[key], strictly_positive=True
+            )
+            cand_val = _require_finite_number(
+                f"candidate.{key}", candidate[key], strictly_positive=True
+            )
+            delta_pct = (cand_val - base_val) / base_val * 100.0
+            gain_pct = delta_pct if direction == "higher_is_better" else -delta_pct
+
+            if gain_pct < -self.max_regression_pct:
+                status = "REGRESSED"
+                regressions.append(
+                    f"{key} regressed {delta_pct:+.2f}% "
+                    f"(baseline={base_val:.4g}, candidate={cand_val:.4g}, "
+                    f"limit={self.max_regression_pct:.2f}%)"
+                )
+            elif gain_pct >= self.noise_floor_pct:
+                status = "IMPROVED"
+            else:
+                status = "WITHIN_NOISE"
+
+            metric_rows[key] = {
+                "direction": direction,
+                "baseline": base_val,
+                "candidate": cand_val,
+                "delta_pct": round(delta_pct, 6),
+                "gain_pct": round(gain_pct, 6),
+                "status": status,
+            }
+
+        if not metric_rows:
+            raise ValueError(
+                "No comparable throughput or latency metrics found in baseline/candidate snapshots"
+            )
+
+        # Invariant checks: greedy_exact and vram_delta_mib
+        invariant_failures: List[str] = []
+        invariants: Dict[str, Dict[str, Any]] = {}
+
+        if "greedy_exact" in baseline and not isinstance(baseline["greedy_exact"], bool):
+            raise ValueError(
+                f"baseline.greedy_exact must be a bool (got {baseline['greedy_exact']!r})"
+            )
+        if "greedy_exact" in candidate:
+            ge_val = candidate["greedy_exact"]
+            if not isinstance(ge_val, bool):
+                raise ValueError(f"candidate.greedy_exact must be a bool (got {ge_val!r})")
+            ge_ok = ge_val is True
+            if not ge_ok:
+                invariant_failures.append("greedy_exact=False (candidate failed exact parity)")
+            invariants["greedy_exact"] = {"checked": True, "value": ge_val, "passed": ge_ok}
+        elif self.require_greedy_exact:
+            invariant_failures.append("candidate missing required 'greedy_exact' invariant")
+            invariants["greedy_exact"] = {"checked": True, "value": None, "passed": False}
+        else:
+            invariants["greedy_exact"] = {"checked": False, "value": None, "passed": True}
+
+        vram_delta: Optional[float] = None
+        if "vram_mib" in baseline:
+            base_vram = _require_finite_number(
+                "baseline.vram_mib", baseline["vram_mib"], non_negative=True
+            )
+        else:
+            base_vram = None
+        if "vram_mib" in candidate:
+            cand_vram = _require_finite_number(
+                "candidate.vram_mib", candidate["vram_mib"], non_negative=True
+            )
+        else:
+            cand_vram = None
+        if "vram_delta_mib" in candidate:
+            vram_delta = _require_finite_number(
+                "candidate.vram_delta_mib", candidate["vram_delta_mib"]
+            )
+        elif base_vram is not None and cand_vram is not None:
+            vram_delta = cand_vram - base_vram
+
+        if self.max_vram_delta_mib is not None:
+            if vram_delta is None:
+                invariant_failures.append(
+                    "missing 'vram_delta_mib' (or baseline+candidate 'vram_mib') "
+                    f"for max_vram_delta_mib={self.max_vram_delta_mib:.2f}"
+                )
+                invariants["vram_delta_mib"] = {
+                    "checked": True,
+                    "value": None,
+                    "limit": self.max_vram_delta_mib,
+                    "passed": False,
+                }
+            else:
+                vram_ok = vram_delta <= self.max_vram_delta_mib
+                if not vram_ok:
+                    invariant_failures.append(
+                        f"vram_delta_mib={vram_delta:+.2f} > limit {self.max_vram_delta_mib:+.2f} MiB"
+                    )
+                invariants["vram_delta_mib"] = {
+                    "checked": True,
+                    "value": round(vram_delta, 6),
+                    "limit": self.max_vram_delta_mib,
+                    "passed": vram_ok,
+                }
+        else:
+            invariants["vram_delta_mib"] = {
+                "checked": False,
+                "value": round(vram_delta, 6) if vram_delta is not None else None,
+                "limit": None,
+                "passed": True,
+            }
+
+        best_metric = max(metric_rows.keys(), key=lambda k: metric_rows[k]["gain_pct"])
+        max_gain_raw = (
+            (metric_rows[best_metric]["candidate"] - metric_rows[best_metric]["baseline"])
+            / metric_rows[best_metric]["baseline"]
+            * 100.0
+        )
+        if metric_rows[best_metric]["direction"] == "lower_is_better":
+            max_gain_raw = -max_gain_raw
+
+        thresholds = {
+            "noise_floor_pct": self.noise_floor_pct,
+            "max_regression_pct": self.max_regression_pct,
+            "max_vram_delta_mib": self.max_vram_delta_mib,
+            "require_greedy_exact": self.require_greedy_exact,
+        }
+
+        if regressions or invariant_failures:
+            all_issues = regressions + invariant_failures
+            return MultiMetricGateResult(
+                verdict=VERDICT_REJECT_REGRESSION,
+                passed=False,
+                exit_code=MULTI_GATE_EXIT_CODES[VERDICT_REJECT_REGRESSION],
+                reason=f"Rejected: {'; '.join(all_issues)}",
+                thresholds=thresholds,
+                best_metric=best_metric,
+                max_gain_pct=round(max_gain_raw, 6),
+                metrics=metric_rows,
+                invariants=invariants,
+                regressions=regressions,
+                invariant_failures=invariant_failures,
+            )
+
+        if max_gain_raw < self.noise_floor_pct:
+            return MultiMetricGateResult(
+                verdict=VERDICT_NOISE_REJECT,
+                passed=False,
+                exit_code=MULTI_GATE_EXIT_CODES[VERDICT_NOISE_REJECT],
+                reason=(
+                    f"Noise reject: best gain {best_metric}={max_gain_raw:+.2f}% "
+                    f"below {self.noise_floor_pct:.2f}% noise floor"
+                ),
+                thresholds=thresholds,
+                best_metric=best_metric,
+                max_gain_pct=round(max_gain_raw, 6),
+                metrics=metric_rows,
+                invariants=invariants,
+                regressions=[],
+                invariant_failures=[],
+            )
+
+        improved_summary = ", ".join(
+            f"{k}={row['gain_pct']:+.2f}%"
+            for k, row in metric_rows.items()
+            if row["status"] == "IMPROVED"
+        )
+        return MultiMetricGateResult(
+            verdict=VERDICT_KEEP,
+            passed=True,
+            exit_code=MULTI_GATE_EXIT_CODES[VERDICT_KEEP],
+            reason=f"Accepted: {improved_summary}",
+            thresholds=thresholds,
+            best_metric=best_metric,
+            max_gain_pct=round(max_gain_raw, 6),
+            metrics=metric_rows,
+            invariants=invariants,
+            regressions=[],
+            invariant_failures=[],
+        )
+
+
+def evaluate_multi_metric_files(
+    baseline_path: Path,
+    candidate_path: Path,
+    gate: MultiMetricGate,
+) -> Dict[str, Any]:
+    """Load baseline/candidate JSON snapshots strictly and evaluate via `gate`."""
+    try:
+        base_obj = _strict_json_loads(baseline_path.read_text(encoding="utf-8"))
+        cand_obj = _strict_json_loads(candidate_path.read_text(encoding="utf-8"))
+        return gate.evaluate(base_obj, cand_obj).to_dict()
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        return {
+            "verdict": VERDICT_INVALID_INPUT,
+            "passed": False,
+            "exit_code": MULTI_GATE_EXIT_CODES[VERDICT_INVALID_INPUT],
+            "reason": f"Invalid input: {exc}",
+            "error": str(exc),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Gate 6 (Offline Policy / Simulator Helper): QMDv02_02 Graph-Quantum
+# Scheduler & Starvation-Bounded CopyEngineGate (deferred live --serve loop)
+# ---------------------------------------------------------------------------
+PEER_GRAPH_GATE_TIMEOUT: float = 120.0
+MAX_PEER_STREAK_WHILE_OFFLOAD_WAITING: int = 4
+
+
+def ev_tau_step_cost_ms(
+    width_b: int,
+    context_k: float,
+    *,
+    sampling: bool = False,
+    far_kv: bool = False,
+    prev_b: Optional[int] = None,
+) -> float:
+    """Dual-V100 Q8_0_64 EV-tau step latency fit (ms) matching `ev_tau_runtime.inc`."""
+    if isinstance(width_b, bool) or not isinstance(width_b, int) or width_b < 1 or width_b > 8:
+        raise ValueError(f"width_b must be an integer in 1..8 (got {width_b!r})")
+    lk = _require_finite_number("context_k", context_k, non_negative=True)
+    k_cnt = (width_b + 1) // 2
+    t_ver = (
+        13.00
+        + 0.145 * lk
+        + 0.135 * (width_b - 1)
+        + (0.125 if width_b >= 2 else 0.0)
+        + (0.140 + 0.118 * lk) * (k_cnt - 1)
+    )
+    t_draft = (1.69 if lk < 1.024 else 1.93) + (0.35 if far_kv else 0.0)
+    t_post = 0.28 if sampling else 0.0
+    t_switch = 0.020 if (prev_b is not None and 1 <= prev_b <= 8 and width_b != prev_b) else 0.0
+    return t_ver + t_draft + t_post + t_switch
+
+
+@dataclass(frozen=True)
+class GraphQuantum:
+    """Nonpreemptible captured QMDv02_02 graph service quantum (offline simulator)."""
+
+    name: str
+    prefill_cap: int
+    decode_lanes: int
+    verify_width: int
+    duration_ms: float
+    stale: bool = False
+    source: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "name": self.name,
+            "prefill_cap": self.prefill_cap,
+            "decode_lanes": self.decode_lanes,
+            "verify_width": self.verify_width,
+            "duration_ms": round(self.duration_ms, 4),
+            "stale": self.stale,
+            "source": self.source,
+        }
+
+
+def default_voltasm_qmd_quanta(
+    context_k: float = 0.2,
+    *,
+    sampling: bool = False,
+    far_kv: bool = False,
+) -> List[GraphQuantum]:
+    """Return offline `GraphQuantum` catalog populated from measured Dual-V100 timings.
+
+    Timing anchors (2x Tesla V100-SXM2-16GB, Qwen3.8-27B-V100-FP6-Diamond, Q8_0_64 KV):
+      - Plain batched decode `B=1..16`: measured `--bench-batch` ms/step.
+      - Joint speculative verify `U=2..4` (`R=8,5,4`): measured `--bench-joint-spec`
+        draft + verify ms/step (Phase-1 benchmark API).
+      - `EV-tau` single-slot widths `B in {2,4,6,8}`: `ev_tau_runtime.inc` steady-state fit.
+      - Prefill chunks: anchored to measured Dual-V100 prefill runs (`43-62`, `2.1K`, `10.5K`).
+    """
+    lk = _require_finite_number("context_k", context_k, non_negative=True)
+    # Piecewise linear interpolation between measured 2.1K (168 ms / 512 tok) and 10.5K (760 ms / 512 tok)
+    if lk <= 2.1:
+        pp512_ms = 168.0
+    else:
+        pp512_ms = 168.0 + (lk - 2.1) * ((760.0 - 168.0) / (10.5 - 2.1))
+
+    quanta: List[GraphQuantum] = [
+        GraphQuantum(
+            "prefill_64", 64, 0, 0, 47.30,
+            source="measured Dual-V100 short prefill anchor (43-62 tok: 46.3-49.3 ms)",
+        ),
+        GraphQuantum(
+            "prefill_512", 512, 0, 0, round(pp512_ms, 3),
+            source="measured Dual-V100 chunked prefill anchor (2.1K=168ms, 10.5K=760ms per 512 tok)",
+        ),
+        GraphQuantum("decode_b1", 0, 1, 1, 14.58, source="measured --bench-batch B=1 (68.58 tok/s)"),
+        GraphQuantum("decode_b2", 0, 2, 1, 15.66, source="measured --bench-batch B=2 (127.71 tok/s)"),
+        GraphQuantum("decode_b4", 0, 4, 1, 17.54, source="measured --bench-batch B=4 (228.11 tok/s)"),
+        GraphQuantum("decode_b8", 0, 8, 1, 21.60, source="measured --bench-batch B=8 (370.40 tok/s)"),
+        GraphQuantum("decode_b16", 0, 16, 1, 29.48, source="measured --bench-batch B=16 (542.73 tok/s)"),
+        GraphQuantum(
+            "jspec_u2_r8", 0, 2, 8, 20.55,
+            source="measured --bench-joint-spec 2 (2.44 draft + 18.11 verify ms/step)",
+        ),
+        GraphQuantum(
+            "jspec_u3_r5", 0, 3, 5, 22.83,
+            source="measured --bench-joint-spec 3 (3.86 draft + 18.97 verify ms/step)",
+        ),
+        GraphQuantum(
+            "jspec_u4_r4", 0, 4, 4, 25.77,
+            source="measured --bench-joint-spec 4 (5.56 draft + 20.21 verify ms/step)",
+        ),
+    ]
+    for width_b in (2, 4, 6, 8):
+        cost = ev_tau_step_cost_ms(width_b, lk, sampling=sampling, far_kv=far_kv)
+        quanta.append(
+            GraphQuantum(
+                f"ev_tau_b{width_b}",
+                0,
+                1,
+                width_b,
+                round(cost, 4),
+                source=f"ev_tau_runtime.inc fit (L_K={lk:g}, sampling={sampling}, far_kv={far_kv})",
+            )
+        )
+    return quanta
+
+
+@dataclass
+class RequestStreamState:
+    """Simulated request state for `GraphQuantumScheduler` (offline policy helper)."""
+
+    req_id: str
+    remaining_prompt_tokens: int
+    emitted_output_tokens: int = 0
+    max_output_tokens: int = 32
+    service_received_ms: float = 0.0
+    decode_steps_completed: int = 0
+    mean_accept_len: float = 1.0
+    priority_weight: float = 1.0
+    first_token_ms: Optional[float] = None
+    finish_ms: Optional[float] = None
+    wait_streak_steps: int = 0
+    max_wait_steps: int = 0
+
+    def __post_init__(self) -> None:
+        if self.remaining_prompt_tokens < 0:
+            raise ValueError("remaining_prompt_tokens must be non-negative")
+        if self.emitted_output_tokens < 0 or self.max_output_tokens < 0:
+            raise ValueError("emitted_output_tokens and max_output_tokens must be non-negative")
+        _require_finite_number("service_received_ms", self.service_received_ms, non_negative=True)
+        _require_finite_number("mean_accept_len", self.mean_accept_len, strictly_positive=True)
+        _require_finite_number("priority_weight", self.priority_weight, strictly_positive=True)
+
+    def is_finished(self) -> bool:
+        return (
+            self.remaining_prompt_tokens == 0
+            and self.emitted_output_tokens >= self.max_output_tokens
+        )
+
+    def decode_lanes_eligible(self) -> bool:
+        return (
+            self.remaining_prompt_tokens == 0
+            and self.emitted_output_tokens < self.max_output_tokens
+        )
+
+
+class GraphQuantumScheduler:
+    """Offline proportional-fair nonpreemptible service-quantum scheduler.
+
+    Standalone simulator/policy helper for the deferred live concurrent `--serve`
+    multi-slot loop; not wired into live NASM engine execution.
+    """
+
+    def __init__(
+        self,
+        quanta: Sequence[GraphQuantum],
+        beta_output_value: float = 2.0,
+        remeasure_budget_ms: float = 25.0,
+        fairness_eps: float = 1.0,
+    ) -> None:
+        self.beta = _require_finite_number(
+            "beta_output_value", beta_output_value, strictly_positive=True
+        )
+        self.remeasure_budget_ms = _require_finite_number(
+            "remeasure_budget_ms", remeasure_budget_ms, non_negative=True
+        )
+        self.fairness_eps = _require_finite_number(
+            "fairness_eps", fairness_eps, strictly_positive=True
+        )
+        self.quanta = list(quanta)
+        for q in self.quanta:
+            _require_finite_number(f"quantum.{q.name}.duration_ms", q.duration_ms, strictly_positive=True)
+        self.remeasure_credit_ms = 0.0
+
+    def update_graph_timing(self, quantum_name: str, observed_ms: float, ema: float = 0.3) -> None:
+        obs = _require_finite_number("observed_ms", observed_ms, strictly_positive=True)
+        alpha = _require_finite_number("ema", ema, strictly_positive=True)
+        if alpha > 1.0:
+            raise ValueError(f"ema must be in (0, 1] (got {alpha!r})")
+        for i, q in enumerate(self.quanta):
+            if q.name == quantum_name:
+                blended = (1.0 - alpha) * q.duration_ms + alpha * max(obs, 0.05)
+                self.quanta[i] = GraphQuantum(
+                    name=q.name,
+                    prefill_cap=q.prefill_cap,
+                    decode_lanes=q.decode_lanes,
+                    verify_width=q.verify_width,
+                    duration_ms=blended,
+                    stale=False,
+                    source=q.source,
+                )
+                return
+        raise KeyError(f"Unknown quantum_name: {quantum_name!r}")
+
+    def _pf_weight(self, req: RequestStreamState) -> float:
+        age_bonus = 1.0 + 0.15 * min(req.decode_steps_completed, 10)
+        return (req.priority_weight * age_bonus) / (req.service_received_ms + self.fairness_eps)
+
+    def select_action(
+        self,
+        requests: Sequence[RequestStreamState],
+    ) -> Optional[Tuple[GraphQuantum, List[RequestStreamState], float]]:
+        """Score each prepared graph quantum by proportional-fair useful work per ms."""
+        runnable = [r for r in requests if not r.is_finished()]
+        if not runnable:
+            return None
+
+        decode_candidates = [r for r in runnable if r.decode_lanes_eligible()]
+        prefill_candidates = [r for r in runnable if r.remaining_prompt_tokens > 0]
+        sorted_dec = sorted(decode_candidates, key=self._pf_weight, reverse=True)
+        sorted_pre = sorted(prefill_candidates, key=self._pf_weight, reverse=True)
+
+        best: Optional[Tuple[GraphQuantum, List[RequestStreamState], float]] = None
+        for q in self.quanta:
+            if q.duration_ms <= 0.0:
+                continue
+            assigned: List[RequestStreamState] = []
+            useful_work = 0.0
+
+            if q.decode_lanes > 0 and sorted_dec:
+                for r in sorted_dec[: q.decode_lanes]:
+                    exp_emit = min(
+                        float(q.verify_width),
+                        r.mean_accept_len,
+                        float(r.max_output_tokens - r.emitted_output_tokens),
+                    )
+                    if exp_emit <= 0.0:
+                        continue
+                    useful_work += self._pf_weight(r) * (self.beta * exp_emit)
+                    assigned.append(r)
+
+            rem_prefill = q.prefill_cap
+            if rem_prefill > 0 and sorted_pre:
+                for r in sorted_pre:
+                    if rem_prefill <= 0:
+                        break
+                    take = min(rem_prefill, r.remaining_prompt_tokens)
+                    useful_work += self._pf_weight(r) * float(take)
+                    rem_prefill -= take
+                    if r not in assigned:
+                        assigned.append(r)
+
+            if not assigned:
+                continue
+            stale_bonus = 1.15 if (q.stale and self.remeasure_credit_ms >= q.duration_ms) else 1.0
+            score = (useful_work / q.duration_ms) * stale_bonus
+            if best is None or score > best[2]:
+                best = (q, assigned, score)
+
+        if best is not None:
+            chosen_q = best[0]
+            if chosen_q.stale and self.remeasure_credit_ms >= chosen_q.duration_ms:
+                self.remeasure_credit_ms -= chosen_q.duration_ms
+            else:
+                self.remeasure_credit_ms = min(
+                    self.remeasure_budget_ms * 2.0,
+                    self.remeasure_credit_ms + 0.25 * chosen_q.duration_ms,
+                )
+        return best
+
+    def simulate_discrete_event(
+        self,
+        requests: Sequence[RequestStreamState],
+        max_steps: int = 500,
+    ) -> Dict[str, Any]:
+        """Run discrete-event simulation to completion, reporting fairness & starvation metrics."""
+        if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 1:
+            raise ValueError(f"max_steps must be a positive int (got {max_steps!r})")
+
+        steps = 0
+        total_ms = 0.0
+        quantum_counts: Dict[str, int] = {}
+        stale_refreshes = 0
+        initial_emitted = sum(r.emitted_output_tokens for r in requests)
+
+        while steps < max_steps:
+            pick = self.select_action(requests)
+            if pick is None:
+                break
+            q, assigned, _score = pick
+            steps += 1
+            total_ms += q.duration_ms
+            quantum_counts[q.name] = quantum_counts.get(q.name, 0) + 1
+            if q.stale:
+                self.update_graph_timing(q.name, observed_ms=q.duration_ms * 0.95)
+                stale_refreshes += 1
+
+            assigned_ids = {id(r) for r in assigned}
+            for r in requests:
+                if r.is_finished():
+                    continue
+                if id(r) in assigned_ids:
+                    r.wait_streak_steps = 0
+                else:
+                    r.wait_streak_steps += 1
+                    if r.wait_streak_steps > r.max_wait_steps:
+                        r.max_wait_steps = r.wait_streak_steps
+
+            per_req_share = q.duration_ms / max(len(assigned), 1)
+            rem_prefill = q.prefill_cap
+            dec_used = 0
+            for r in assigned:
+                r.service_received_ms += per_req_share
+                if r.remaining_prompt_tokens > 0 and rem_prefill > 0:
+                    take = min(rem_prefill, r.remaining_prompt_tokens)
+                    r.remaining_prompt_tokens -= take
+                    rem_prefill -= take
+                elif r.decode_lanes_eligible() and dec_used < q.decode_lanes:
+                    emit = max(1, int(round(min(float(q.verify_width), r.mean_accept_len))))
+                    prev_emitted = r.emitted_output_tokens
+                    r.emitted_output_tokens = min(
+                        r.max_output_tokens, r.emitted_output_tokens + emit
+                    )
+                    if prev_emitted == 0 and r.emitted_output_tokens > 0 and r.first_token_ms is None:
+                        r.first_token_ms = total_ms
+                    r.decode_steps_completed += 1
+                    dec_used += 1
+                if r.is_finished() and r.finish_ms is None:
+                    r.finish_ms = total_ms
+
+        shares = [r.service_received_ms / r.priority_weight for r in requests if r.service_received_ms > 0.0]
+        if shares:
+            sum_x = sum(shares)
+            sum_x2 = sum(x * x for x in shares)
+            jain = (sum_x * sum_x) / (len(shares) * sum_x2) if sum_x2 > 0.0 else 1.0
+        else:
+            jain = 1.0
+
+        emitted_delta = sum(r.emitted_output_tokens for r in requests) - initial_emitted
+        agg_tps = (emitted_delta * 1000.0 / total_ms) if total_ms > 0.0 else 0.0
+        all_done = all(r.is_finished() for r in requests)
+        return {
+            "steps": steps,
+            "total_ms": round(total_ms, 4),
+            "all_finished": all_done,
+            "stale_refreshes": stale_refreshes,
+            "quantum_counts": quantum_counts,
+            "total_output_tokens": emitted_delta,
+            "agg_output_tok_s": round(agg_tps, 2),
+            "jain_fairness_index": round(jain, 6),
+            "max_wait_steps": max((r.max_wait_steps for r in requests), default=0),
+            "requests": [
+                {
+                    "req_id": r.req_id,
+                    "finished": r.is_finished(),
+                    "remaining_prompt_tokens": r.remaining_prompt_tokens,
+                    "emitted_output_tokens": r.emitted_output_tokens,
+                    "max_output_tokens": r.max_output_tokens,
+                    "decode_steps_completed": r.decode_steps_completed,
+                    "service_received_ms": round(r.service_received_ms, 4),
+                    "first_token_ms": round(r.first_token_ms, 4) if r.first_token_ms is not None else None,
+                    "finish_ms": round(r.finish_ms, 4) if r.finish_ms is not None else None,
+                    "max_wait_steps": r.max_wait_steps,
+                }
+                for r in requests
+            ],
+        }
+
+
+class GateTurn(Enum):
+    PEER = "peer"
+    OFFLOAD = "offload"
+
+
+@dataclass
+class CopyGateStats:
+    peer_admissions: int = 0
+    offload_admissions: int = 0
+    offload_waves_granted: int = 0
+    peer_wait_events: int = 0
+    offload_wait_events: int = 0
+    max_observed_peer_streak: int = 0
+
+    def to_dict(self) -> Dict[str, int]:
+        return {
+            "peer_admissions": self.peer_admissions,
+            "offload_admissions": self.offload_admissions,
+            "offload_waves_granted": self.offload_waves_granted,
+            "peer_wait_events": self.peer_wait_events,
+            "offload_wait_events": self.offload_wait_events,
+            "max_observed_peer_streak": self.max_observed_peer_streak,
+        }
+
+
+class CopyEngineGate:
+    """Thread-safe starvation-bounded Copy-Engine arbitration gate (offline helper).
+
+    Arbitrates between peer-copy graph submissions (NVLink) and host<->device
+    offload DMA batches (`NVC3B5`), bounding peer admissions while offload waits
+    to `max_peer_streak` (default `MAX_PEER_STREAK_WHILE_OFFLOAD_WAITING = 4`).
+    Never acquires locks in `__del__`; release explicitly via `with` or `.close()`.
+    """
+
+    def __init__(
+        self,
+        max_peer_streak: int = MAX_PEER_STREAK_WHILE_OFFLOAD_WAITING,
+        timeout_sec: float = PEER_GRAPH_GATE_TIMEOUT,
+    ) -> None:
+        if isinstance(max_peer_streak, bool) or not isinstance(max_peer_streak, int) or max_peer_streak < 1:
+            raise ValueError(f"max_peer_streak must be an integer >= 1 (got {max_peer_streak!r})")
+        self.max_peer_streak = max_peer_streak
+        self.timeout_sec = _require_finite_number("timeout_sec", timeout_sec, strictly_positive=True)
+
+        self._cond = threading.Condition()
+        self._peer_active = 0
+        self._peer_waiting = 0
+        self._offload_active = 0
+        self._offload_waiting = 0
+        self._peer_entries_while_offload_waiting = 0
+        self._turn = GateTurn.PEER
+        self._offload_wave_remaining = 0
+        self.stats = CopyGateStats()
+
+    def _should_yield_locked(self) -> bool:
+        return self._turn == GateTurn.OFFLOAD or (
+            self._offload_waiting > 0
+            and self._peer_entries_while_offload_waiting >= self.max_peer_streak
+        )
+
+    def should_yield_to_offload(self) -> bool:
+        """Return True when waiting offload batches have earned the next Copy-Engine turn."""
+        with self._cond:
+            return self._should_yield_locked()
+
+    def _maybe_arm_offload_wave_locked(self) -> bool:
+        if (
+            self._peer_active == 0
+            and self._turn == GateTurn.PEER
+            and self._offload_waiting > 0
+            and self._peer_entries_while_offload_waiting >= self.max_peer_streak
+        ):
+            self._turn = GateTurn.OFFLOAD
+            self._offload_wave_remaining = self._offload_waiting
+            self._peer_entries_while_offload_waiting = 0
+            self.stats.offload_waves_granted += 1
+            return True
+        return False
+
+    def acquire_peer_graph(
+        self,
+        *,
+        timeout_sec: Optional[float] = None,
+        allow_reentrant_peer: bool = False,
+    ) -> "PeerGraphGuard":
+        timeout = (
+            self.timeout_sec
+            if timeout_sec is None
+            else _require_finite_number("timeout_sec", timeout_sec, strictly_positive=True)
+        )
+        with self._cond:
+            if self._maybe_arm_offload_wave_locked():
+                self._cond.notify_all()
+
+            def needs_wait() -> bool:
+                if self._offload_active > 0:
+                    return True
+                if allow_reentrant_peer:
+                    # Single-thread pipelined submission: avoid self-deadlock while own frame is active
+                    return (
+                        self._peer_active == 0
+                        and self._turn == GateTurn.OFFLOAD
+                        and self._offload_wave_remaining > 0
+                    )
+                return self._should_yield_locked()
+
+            if needs_wait():
+                self._peer_waiting += 1
+                self.stats.peer_wait_events += 1
+                deadline = time.monotonic() + timeout
+                try:
+                    while needs_wait():
+                        rem = deadline - time.monotonic()
+                        if rem <= 0.0:
+                            raise TimeoutError(
+                                f"CopyEngineGate peer timeout after {timeout:.2f}s "
+                                f"(offload_active={self._offload_active}, "
+                                f"offload_waiting={self._offload_waiting}, "
+                                f"turn={self._turn.value}, wave_rem={self._offload_wave_remaining})"
+                            )
+                        self._cond.wait(timeout=rem)
+                finally:
+                    self._peer_waiting -= 1
+                    if self._peer_waiting == 0:
+                        self._cond.notify_all()
+
+            self._turn = GateTurn.PEER
+            if self._offload_waiting > 0:
+                self._peer_entries_while_offload_waiting += 1
+                if self._peer_entries_while_offload_waiting > self.stats.max_observed_peer_streak:
+                    self.stats.max_observed_peer_streak = self._peer_entries_while_offload_waiting
+            else:
+                self._peer_entries_while_offload_waiting = 0
+            self._peer_active += 1
+            self.stats.peer_admissions += 1
+            return PeerGraphGuard(self)
+
+    def _release_peer_graph(self) -> None:
+        with self._cond:
+            if self._peer_active <= 0:
+                raise RuntimeError("CopyEngineGate peer release underflow")
+            self._peer_active -= 1
+            if self._peer_active == 0:
+                if not self._maybe_arm_offload_wave_locked() and self._offload_waiting == 0:
+                    self._peer_entries_while_offload_waiting = 0
+                    if self._offload_wave_remaining == 0:
+                        self._turn = GateTurn.PEER
+                self._cond.notify_all()
+
+    def acquire_offload_batch(
+        self,
+        *,
+        timeout_sec: Optional[float] = None,
+    ) -> "OffloadBatchGuard":
+        timeout = (
+            self.timeout_sec
+            if timeout_sec is None
+            else _require_finite_number("timeout_sec", timeout_sec, strictly_positive=True)
+        )
+        with self._cond:
+            def must_wait() -> bool:
+                return self._peer_active > 0 or (
+                    self._peer_waiting > 0
+                    and not (self._turn == GateTurn.OFFLOAD and self._offload_wave_remaining > 0)
+                )
+
+            if must_wait():
+                self._offload_waiting += 1
+                self.stats.offload_wait_events += 1
+                deadline = time.monotonic() + timeout
+                acquired_wait = False
+                try:
+                    while must_wait():
+                        rem = deadline - time.monotonic()
+                        if rem <= 0.0:
+                            raise TimeoutError(
+                                f"CopyEngineGate offload timeout after {timeout:.2f}s "
+                                f"(peer_active={self._peer_active}, peer_waiting={self._peer_waiting})"
+                            )
+                        self._cond.wait(timeout=rem)
+                    acquired_wait = True
+                finally:
+                    self._offload_waiting -= 1
+                    if not acquired_wait and self._turn == GateTurn.OFFLOAD:
+                        # Prevent a timed-out offload waiter from stranding waiting peer threads
+                        self._offload_wave_remaining = min(
+                            self._offload_wave_remaining, self._offload_waiting
+                        )
+                        if self._offload_wave_remaining == 0:
+                            self._turn = GateTurn.PEER
+                        self._cond.notify_all()
+
+            if self._turn == GateTurn.OFFLOAD and self._offload_wave_remaining > 0:
+                self._offload_wave_remaining -= 1
+                if self._offload_wave_remaining == 0:
+                    self._turn = GateTurn.PEER
+            self._offload_active += 1
+            self.stats.offload_admissions += 1
+            return OffloadBatchGuard(self)
+
+    def _release_offload_batch(self) -> None:
+        with self._cond:
+            if self._offload_active <= 0:
+                raise RuntimeError("CopyEngineGate offload release underflow")
+            self._offload_active -= 1
+            if self._offload_active == 0:
+                self._cond.notify_all()
+
+
+class PeerGraphGuard:
+    """RAII context guard for peer-copy graph submission (no lock acquisition in `__del__`)."""
+
+    def __init__(self, gate: CopyEngineGate) -> None:
+        self._gate: Optional[CopyEngineGate] = gate
+
+    def __enter__(self) -> "PeerGraphGuard":
+        return self
+
+    def close(self) -> None:
+        if self._gate is not None:
+            g = self._gate
+            self._gate = None
+            g._release_peer_graph()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+
+class OffloadBatchGuard:
+    """RAII context guard for host<->device offload DMA batch (no lock in `__del__`)."""
+
+    def __init__(self, gate: CopyEngineGate) -> None:
+        self._gate: Optional[CopyEngineGate] = gate
+
+    def __enter__(self) -> "OffloadBatchGuard":
+        return self
+
+    def close(self) -> None:
+        if self._gate is not None:
+            g = self._gate
+            self._gate = None
+            g._release_offload_batch()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+
+def run_copy_gate_contention_sim(
+    *,
+    max_peer_streak: int = MAX_PEER_STREAK_WHILE_OFFLOAD_WAITING,
+    peer_iters: int = 32,
+    offload_iters: int = 12,
+    num_peer_threads: int = 2,
+    num_offload_threads: int = 1,
+    work_fn_peer: Optional[Callable[[int], None]] = None,
+    work_fn_offload: Optional[Callable[[int], None]] = None,
+) -> CopyGateStats:
+    """Run multi-threaded peer vs offload contention check through `CopyEngineGate`."""
+    gate = CopyEngineGate(max_peer_streak=max_peer_streak)
+    errors: List[BaseException] = []
+
+    def peer_worker(tid: int) -> None:
+        try:
+            for i in range(peer_iters):
+                with gate.acquire_peer_graph():
+                    if work_fn_peer is not None:
+                        work_fn_peer(tid * 10000 + i)
+                    else:
+                        time.sleep(0.0004)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    def offload_worker(tid: int) -> None:
+        try:
+            for i in range(offload_iters):
+                with gate.acquire_offload_batch():
+                    if work_fn_offload is not None:
+                        work_fn_offload(tid * 10000 + i)
+                    else:
+                        time.sleep(0.0006)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=peer_worker, args=(t,)) for t in range(num_peer_threads)
+    ] + [
+        threading.Thread(target=offload_worker, args=(t,)) for t in range(num_offload_threads)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=20.0)
+    if errors:
+        raise errors[0]
+    alive = [t for t in threads if t.is_alive()]
+    if alive:
+        raise TimeoutError(f"CopyEngineGate contention sim hung: {len(alive)} threads alive")
+    return gate.stats
+
+
+def _default_sim_workload() -> List[RequestStreamState]:
+    return [
+        RequestStreamState("req_code_0", remaining_prompt_tokens=512, max_output_tokens=64, mean_accept_len=4.6),
+        RequestStreamState("req_doc_1", remaining_prompt_tokens=1024, max_output_tokens=64, mean_accept_len=6.0),
+        RequestStreamState("req_chat_2", remaining_prompt_tokens=64, max_output_tokens=48, mean_accept_len=3.4),
+        RequestStreamState("req_qa_3", remaining_prompt_tokens=256, max_output_tokens=48, mean_accept_len=4.9),
+    ]
+
+
+def _load_sim_workload(path: Path) -> List[RequestStreamState]:
+    raw = _strict_json_loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        raise ValueError("workload JSON must be a list of request objects")
+    out: List[RequestStreamState] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"workload[{idx}] must be a JSON object")
+        req_id = str(item.get("req_id", f"req_{idx}"))
+        rem_pp = item.get("remaining_prompt_tokens", 0)
+        max_out = item.get("max_output_tokens", 32)
+        emitted = item.get("emitted_output_tokens", 0)
+        if any(isinstance(v, bool) or not isinstance(v, int) for v in (rem_pp, max_out, emitted)):
+            raise ValueError(f"workload[{idx}] token counts must be integers")
+        out.append(
+            RequestStreamState(
+                req_id=req_id,
+                remaining_prompt_tokens=rem_pp,
+                emitted_output_tokens=emitted,
+                max_output_tokens=max_out,
+                mean_accept_len=_require_finite_number(
+                    f"workload[{idx}].mean_accept_len",
+                    item.get("mean_accept_len", 1.0),
+                    strictly_positive=True,
+                ),
+                priority_weight=_require_finite_number(
+                    f"workload[{idx}].priority_weight",
+                    item.get("priority_weight", 1.0),
+                    strictly_positive=True,
+                ),
+            )
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
 def _build_parser() -> argparse.ArgumentParser:
@@ -924,6 +2027,83 @@ def _build_parser() -> argparse.ArgumentParser:
     sp_hf.add_argument("--dir", type=Path, required=True)
     sp_hf.add_argument("--write-sums", action="store_true")
     sp_hf.add_argument("--ref-tokenizer", type=Path, default=None)
+
+    sp_mg = sub.add_parser(
+        "multi-gate",
+        help=(
+            "Joint throughput/latency regression + noise-floor gate "
+            "(exit codes: 0=KEEP, 1=REJECT_REGRESSION, 2=NOISE_REJECT, 3=INVALID_INPUT)"
+        ),
+    )
+    sp_mg.add_argument("--baseline", type=Path, required=True, help="Baseline metrics JSON path")
+    sp_mg.add_argument("--candidate", type=Path, required=True, help="Candidate metrics JSON path")
+    sp_mg.add_argument(
+        "--noise-floor-pct",
+        type=float,
+        default=1.5,
+        help="Minimum improvement (%%) required on >= 1 metric to accept (default: 1.5)",
+    )
+    sp_mg.add_argument(
+        "--max-regression-pct",
+        type=float,
+        default=2.0,
+        help="Maximum allowed regression (%%) on any single metric (default: 2.0)",
+    )
+    sp_mg.add_argument(
+        "--max-vram-delta-mib",
+        type=float,
+        default=None,
+        help="Optional hard ceiling on candidate vram_delta_mib (MiB)",
+    )
+    sp_mg.add_argument(
+        "--require-greedy-exact",
+        action="store_true",
+        help="Fail closed unless candidate JSON includes greedy_exact=true",
+    )
+    sp_mg.add_argument(
+        "--throughput-metrics",
+        type=str,
+        default=None,
+        help="Optional comma-separated higher-is-better metric keys (overrides defaults)",
+    )
+    sp_mg.add_argument(
+        "--latency-metrics",
+        type=str,
+        default=None,
+        help="Optional comma-separated lower-is-better metric keys (overrides defaults)",
+    )
+    sp_mg.add_argument("--out", type=Path, default=None, help="Optional output JSON report path")
+
+    sp_qs = sub.add_parser(
+        "quantum-sim",
+        help=(
+            "Offline QMDv02_02 GraphQuantumScheduler + CopyEngineGate policy simulator "
+            "(not wired into live NASM engine)"
+        ),
+    )
+    sp_qs.add_argument(
+        "--context-k",
+        type=float,
+        default=0.2,
+        help="Context length in thousands of tokens for EV-tau/prefill anchors (default: 0.2)",
+    )
+    sp_qs.add_argument("--sampling", action="store_true", help="Include T>0 sampling overhead (+0.28 ms)")
+    sp_qs.add_argument("--far-kv", action="store_true", help="Include --df2-retrieve draft cost (+0.35 ms)")
+    sp_qs.add_argument("--workload-json", type=Path, default=None, help="Optional JSON request stream list")
+    sp_qs.add_argument("--max-steps", type=int, default=500)
+    sp_qs.add_argument("--beta", type=float, default=2.0, help="Decode token value weight (default: 2.0)")
+    sp_qs.add_argument(
+        "--run-copy-gate-sim",
+        action="store_true",
+        help="Also run multi-threaded CopyEngineGate (MAX_PEER_STREAK) fairness check",
+    )
+    sp_qs.add_argument(
+        "--max-peer-streak",
+        type=int,
+        default=MAX_PEER_STREAK_WHILE_OFFLOAD_WAITING,
+        help="CopyEngineGate peer streak limit while offload waits (default: 4)",
+    )
+    sp_qs.add_argument("--out", type=Path, default=None, help="Optional output JSON report path")
 
     return p
 
@@ -986,6 +2166,93 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         }
         print(json.dumps(out, indent=2))
         return 0 if overall else 1
+
+    if args.cmd == "multi-gate":
+        tp_keys = (
+            [s.strip() for s in args.throughput_metrics.split(",") if s.strip()]
+            if args.throughput_metrics is not None
+            else DEFAULT_THROUGHPUT_METRICS
+        )
+        lat_keys = (
+            [s.strip() for s in args.latency_metrics.split(",") if s.strip()]
+            if args.latency_metrics is not None
+            else DEFAULT_LATENCY_METRICS
+        )
+        try:
+            gate = MultiMetricGate(
+                noise_floor_pct=args.noise_floor_pct,
+                max_regression_pct=args.max_regression_pct,
+                throughput_metrics=tp_keys,
+                latency_metrics=lat_keys,
+                max_vram_delta_mib=args.max_vram_delta_mib,
+                require_greedy_exact=args.require_greedy_exact,
+            )
+        except ValueError as exc:
+            report = {
+                "verdict": VERDICT_INVALID_INPUT,
+                "passed": False,
+                "exit_code": MULTI_GATE_EXIT_CODES[VERDICT_INVALID_INPUT],
+                "reason": f"Invalid threshold configuration: {exc}",
+                "error": str(exc),
+            }
+        else:
+            report = evaluate_multi_metric_files(args.baseline, args.candidate, gate)
+        if args.out is not None:
+            _write_json_lf(args.out, report)
+        print(json.dumps(report, indent=2))
+        return int(report["exit_code"])
+
+    if args.cmd == "quantum-sim":
+        try:
+            quanta = default_voltasm_qmd_quanta(
+                context_k=args.context_k,
+                sampling=args.sampling,
+                far_kv=args.far_kv,
+            )
+            sched = GraphQuantumScheduler(quanta, beta_output_value=args.beta)
+            workload = (
+                _load_sim_workload(args.workload_json)
+                if args.workload_json is not None
+                else _default_sim_workload()
+            )
+            sim = sched.simulate_discrete_event(workload, max_steps=args.max_steps)
+            report_qs: Dict[str, Any] = {
+                "scope": "offline_policy_simulator",
+                "note": (
+                    "Offline policy/simulator helper for the deferred concurrent --serve "
+                    "multi-slot loop; not wired into live NASM engine execution."
+                ),
+                "context_k": args.context_k,
+                "sampling": bool(args.sampling),
+                "far_kv": bool(args.far_kv),
+                "quanta_catalog": [q.to_dict() for q in quanta],
+                "simulation": sim,
+            }
+            passed_qs = bool(sim["all_finished"])
+            if args.run_copy_gate_sim:
+                cg_stats = run_copy_gate_contention_sim(max_peer_streak=args.max_peer_streak)
+                cg_ok = cg_stats.max_observed_peer_streak <= args.max_peer_streak
+                report_qs["copy_engine_gate"] = {
+                    "max_peer_streak": args.max_peer_streak,
+                    "fairness_ok": cg_ok,
+                    "stats": cg_stats.to_dict(),
+                }
+                passed_qs = passed_qs and cg_ok
+            report_qs["passed"] = passed_qs
+        except (OSError, ValueError, TypeError, TimeoutError, json.JSONDecodeError) as exc:
+            report_qs = {
+                "scope": "offline_policy_simulator",
+                "passed": False,
+                "error": str(exc),
+            }
+            if args.out is not None:
+                _write_json_lf(args.out, report_qs)
+            print(json.dumps(report_qs, indent=2))
+            return 3
+        if args.out is not None:
+            _write_json_lf(args.out, report_qs)
+        print(json.dumps(report_qs, indent=2))
+        return 0 if report_qs["passed"] else 1
 
     return 2
 
