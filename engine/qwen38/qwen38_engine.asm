@@ -52,6 +52,9 @@ extern k_gemv_bn8_hmma_i8g64_8w_sm70
 extern k_lmhead_b8_hmma_i8g64_8w_sm70
 extern k_gemv_bn8_vfp6_bm32_multi_sm70
 extern k_gemv_bn8_i8g64_16w_sm70
+extern k_gemv_bn8_ffn_swiglu_i3g128_sm70
+extern k_gemv_bn8_i3g128_bm32_multi_sm70
+extern k_gemv_bn8_i3g128_16w_sm70
 extern k_frspec_remap_top16_sm70
 extern k_kv_write_q8_0_64_sm70, k_flash_decode_q8_0_64_idp4a_sm70, k_flash_decode_q8_0_64_red_sm70
 extern k_fa_verify_hmma_q8_0_64_sm70
@@ -1994,6 +1997,18 @@ emit_bn8_gemm:
     mov     r15d, 0x2400
     jmp     .bn8_rd32_cfg
 .bn8_i3g128:
+    cmp     ecx, 5120
+    jne     .bn8_i3g128_8w
+    test    r8d, 511
+    jnz     .bn8_i3g128_8w
+    lea     rbx, [rel k_gemv_bn8_i3g128_16w_sm70]
+    mov     dword [rsp + 40], 512               ; 16 warps x 160 CTAs = 2 CTAs/SM = 32 warps/SM
+    mov     ebp, ecx
+    shr     ebp, 5                              ; grid_x = 160
+    mov     r14d, 1                             ; split_k = 1
+    mov     r15d, 0x4800
+    jmp     .bn8_emit
+.bn8_i3g128_8w:
     lea     rbx, [rel k_gemv_bn8_hmma_i3g128_sm70]
     mov     r15d, 0x2400
     jmp     .bn8_rd32_cfg
@@ -5481,11 +5496,18 @@ q38_engine_init:
 
     ; ===================== B<=8 GDN LAYER (r15 = 0..47) =====================
     mov     rax, [rsp + 8]
-    cmp     dword [rax + SL_GDN_QKV*GSLOT_SIZE  + GSLOT_QTYPE], QT_VFP6_RD32
+    mov     ecx, [rax + SL_GDN_QKV*GSLOT_SIZE  + GSLOT_QTYPE]
+    cmp     ecx, [rax + SL_GDN_GATE*GSLOT_SIZE + GSLOT_QTYPE]
     jne     .b8_gdn_qkv_unfused
-    cmp     dword [rax + SL_GDN_GATE*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
+    cmp     ecx, QT_VFP6_RD32
+    je      .b8_gdn_qkv_vfp6
+    cmp     ecx, QT_I3G128_RD32
     jne     .b8_gdn_qkv_unfused
+    EMIT_Q  k_gemv_bn8_i3g128_bm32_multi_sm70, 256, 1, 256, 64, 0x2400
+    jmp     .b8_gdn_qkv_cbuf
+.b8_gdn_qkv_vfp6:
     EMIT_Q  k_gemv_bn8_vfp6_bm32_multi_sm70, 256, 1, 256, 64, 0x2400
+.b8_gdn_qkv_cbuf:
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_BUFA_OFF]
     mov     [rdx + 0x160], r8                   ; Y0_va = gdn_qkv [B, 5120]
@@ -5655,13 +5677,20 @@ q38_engine_init:
     ; ===================== B<=8 FULL ATTENTION LAYER (ebp = 0..15) =====================
 .b8_full_attn:
     mov     rax, [rsp + 8]
-    cmp     dword [rax + SL_ATT_Q*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
+    mov     ecx, [rax + SL_ATT_Q*GSLOT_SIZE + GSLOT_QTYPE]
+    cmp     ecx, [rax + SL_ATT_K*GSLOT_SIZE + GSLOT_QTYPE]
     jne     .b8_att_qkv_unfused
-    cmp     dword [rax + SL_ATT_K*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
+    cmp     ecx, [rax + SL_ATT_V*GSLOT_SIZE + GSLOT_QTYPE]
     jne     .b8_att_qkv_unfused
-    cmp     dword [rax + SL_ATT_V*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
+    cmp     ecx, QT_VFP6_RD32
+    je      .b8_att_qkv_vfp6
+    cmp     ecx, QT_I3G128_RD32
     jne     .b8_att_qkv_unfused
+    EMIT_Q  k_gemv_bn8_i3g128_bm32_multi_sm70, 224, 1, 256, 64, 0x2400
+    jmp     .b8_att_qkv_cbuf
+.b8_att_qkv_vfp6:
     EMIT_Q  k_gemv_bn8_vfp6_bm32_multi_sm70, 224, 1, 256, 64, 0x2400
+.b8_att_qkv_cbuf:
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_BUFA_OFF]
     mov     [rdx + 0x160], r8                   ; Y0_va = att_q [B, 6144]
@@ -6176,10 +6205,17 @@ q38_engine_init:
     xor     r10d, r10d                          ; swap_gu = 0
     mov     edx, (FFN_LOCAL / 16)               ; 544 CTAs (homog Split-Lane BM=16)
     cmp     eax, QT_VFP6_RD32
-    jne     .b8_fc_chk_compact
+    jne     .b8_fc_chk_i3g128
     cmp     ecx, QT_VFP6_RD32
     jne     .b8_fc_chk_compact
     lea     rsi, [rel k_gemv_bn8_ffn_swiglu_vfp6_sm70]
+    jmp     .b8_ffn_fused_emit
+.b8_fc_chk_i3g128:
+    cmp     eax, QT_I3G128_RD32
+    jne     .b8_fc_chk_compact
+    cmp     ecx, QT_I3G128_RD32
+    jne     .b8_fc_chk_compact
+    lea     rsi, [rel k_gemv_bn8_ffn_swiglu_i3g128_sm70]
     jmp     .b8_ffn_fused_emit
 .b8_fc_chk_compact:
     cmp     dword [rel g_decode_compact], 0
