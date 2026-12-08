@@ -31,6 +31,7 @@ extern g_vfp6_dir, g_tok_gguf_path, g_prompt_ids_str
 extern g_kv_q8, g_kv_fp16_force, g_max_seq, g_rope_fp64, g_kv_fp16_valid_end
 extern g_kv_fp16q, g_kv_fp4_nope, g_kv_k8v4, g_bench_pr7, q38_run_bench_pr7
 extern g_no_b1_qmd_trim
+extern g_tp1_mode, g_n_ranks, g_gpu_index
 extern g_kv_v_center_path, g_no_kv_v_center, g_kv_v_center_hash
 extern g_dlsa_enabled, g_dlsa_router_path, g_dlsa_min_seq
 extern g_dlsa_key_int8, g_dlsa_sal_scale_bits, g_dlsa_hash
@@ -73,7 +74,7 @@ extern q38_dump_gdn_state
 %endif
 
 section .rodata
-m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--serve-slots 1..4] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-k8v4|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--attn-dlsa [path.safetensors]] [--attn-dlsa-min-seq N] [--attn-dlsa-key-fmt fp16|int8] [--dlsa-sal-scale F] [--no-b1-qmd-trim] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|1bit|1bit-512|1bit-1k|off] [--sam] [--spec auto|sam] [--ev-tau|--no-ev-tau] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
+m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [--single-card] [--gpu N] [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--serve-slots 1..4] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-k8v4|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--attn-dlsa [path.safetensors]] [--attn-dlsa-min-seq N] [--attn-dlsa-key-fmt fp16|int8] [--dlsa-sal-scale F] [--no-b1-qmd-trim] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|1bit|1bit-512|1bit-1k|off] [--sam] [--spec auto|sam] [--ev-tau|--no-ev-tau] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
 m_fl_help:  db "--help", 0
 m_fl_h:     db "-h", 0
 m_def_p:    db "The capital of France is", 0
@@ -187,6 +188,24 @@ m_fl_noevtau: db "--no-ev-tau", 0
 m_fl_nob1qt: db "--no-b1-qmd-trim", 0
 m_fl_bv100: db "--bench-v100", 0
 m_fl_bpr7:  db "--bench-pr7", 0
+m_fl_scard: db "--single-card", 0
+m_fl_gpu:   db "--gpu", 0
+m_err_gpu_val:   db "[ERR] --gpu: expected integer device index in 0..15", 10, 0
+m_err_gpu_need:  db "[ERR] --gpu requires --single-card", 10, 0
+m_err_tp1_df2:   db "[ERR] --single-card: --dflash2 is not supported yet in TP=1 mode", 10, 0
+m_err_tp1_df2o:  db "[ERR] --single-card: --df2-retrieve / --df2-flush-at require --dflash2 (unsupported in TP=1 mode)", 10, 0
+m_err_tp1_fr1b:  db "[ERR] --single-card: --frspec 1bit requires --dflash2 (unsupported in TP=1 mode)", 10, 0
+m_err_tp1_ss:    db "[ERR] --single-card: --serve-slots 2..4 is not supported in TP=1 mode (use solo --serve / --serve-slots 1)", 10, 0
+m_err_tp1_bmax:  db "[ERR] --single-card: --batch-max >= 2 is not supported in TP=1 mode", 10, 0
+m_err_tp1_loop:  db "[ERR] --single-card: --loop-adapter / --bench-loop are not supported in TP=1 mode", 10, 0
+m_err_tp1_bbat:  db "[ERR] --single-card: --bench-batch is not supported in TP=1 mode", 10, 0
+m_err_tp1_bjsp:  db "[ERR] --single-card: --bench-joint-spec is not supported in TP=1 mode", 10, 0
+m_err_tp1_hgca:  db "[ERR] --single-card: --hgca / --bench-hgca are not supported in TP=1 mode", 10, 0
+m_err_tp1_tpa:   db "[ERR] --single-card: --tp-asym is incompatible with single-GPU TP=1 mode", 10, 0
+m_err_tp1_vis:   db "[ERR] --single-card: --image / --mmproj / --dump-vision-emb are not supported yet in TP=1 mode", 10, 0
+m_err_tp1_dlsa:  db "[ERR] --single-card: --attn-dlsa is not supported yet in TP=1 mode", 10, 0
+m_err_tp1_pfx:   db "[ERR] --single-card: --prefix-cache is not supported yet in TP=1 mode", 10, 0
+m_err_tp1_gguf:  db "[ERR] --single-card: GGUF checkpoints are not supported yet; pass a Diamond safetensors directory or file", 10, 0
 align 4
 cli_f32_one: dd 0x3f800000
 m_val_on:   db "on", 0
@@ -280,6 +299,7 @@ global g_decode_compact
 g_decode_compact: resd 1
 cfg_serve_slots: resd 1
 cfg_kv_q8_explicit: resd 1
+cfg_gpu_explicit: resd 1
 %ifdef DUMP_DF2_TAPS
 cfg_dump_path:  resq 1
 cfg_dump_fd:    resq 1
@@ -330,6 +350,10 @@ _start:
     mov     dword [rel g_kv_k8v4], 0
     mov     dword [rel g_no_kv_v_center], 0
     mov     dword [rel g_no_b1_qmd_trim], 0
+    mov     dword [rel g_tp1_mode], 0
+    mov     dword [rel g_n_ranks], 2
+    mov     dword [rel g_gpu_index], 0
+    mov     dword [rel cfg_gpu_explicit], 0
     mov     qword [rel g_kv_v_center_path], 0
     mov     qword [rel g_kv_v_center_hash], 0
     mov     dword [rel g_dlsa_enabled], 0
@@ -1621,6 +1645,37 @@ _start:
     mov     dword [rel g_bench_pr7], 1
     jmp     .arg_next
 .chk_extra_fl2:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_scard]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_gpu_fl
+    mov     dword [rel g_tp1_mode], 1
+    mov     dword [rel g_n_ranks], 1
+    jmp     .arg_next
+.chk_gpu_fl:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_gpu]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_dump_fl
+    inc     rbx
+    cmp     rbx, r12
+    jge     .bad_gpu_arg
+    mov     rdi, [r13 + rbx*8]
+    call    main_parse_u64_strict
+    test    edx, edx
+    jz      .bad_gpu_arg
+    cmp     rax, 15
+    ja      .bad_gpu_arg
+    mov     [rel g_gpu_index], eax
+    mov     dword [rel cfg_gpu_explicit], 1
+    jmp     .arg_next
+.bad_gpu_arg:
+    lea     rdi, [rel m_err_gpu_val]
+    call    sys_write_str
+    jmp     .die
+.chk_dump_fl:
 %ifdef DUMP_DF2_TAPS
     mov     rdi, r14
     lea     rsi, [rel m_fl_dump]
@@ -1657,6 +1712,101 @@ _start:
     jmp     .arg_lp
 
 .args_done:
+    ; Early fail-closed validation for --gpu N and --single-card (TP=1) BEFORE touching any GPU!
+    cmp     dword [rel cfg_gpu_explicit], 0
+    je      .gpu_req_ok
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .gpu_req_ok
+    lea     rdi, [rel m_err_gpu_need]
+    call    sys_write_str
+    jmp     .die
+.gpu_req_ok:
+    cmp     dword [rel g_tp1_mode], 0
+    je      .tp1_cfg_ok
+    cmp     qword [rel cfg_df2_path], 0
+    je      .tp1_no_df2
+    lea     rdi, [rel m_err_tp1_df2]
+    call    sys_write_str
+    jmp     .die
+.tp1_no_df2:
+    mov     eax, [rel g_df2_ret_cap]
+    or      rax, [rel cfg_flush_at]
+    jz      .tp1_no_df2o
+    lea     rdi, [rel m_err_tp1_df2o]
+    call    sys_write_str
+    jmp     .die
+.tp1_no_df2o:
+    cmp     dword [rel g_lmh_1bit_kg], 0
+    je      .tp1_no_fr1b
+    lea     rdi, [rel m_err_tp1_fr1b]
+    call    sys_write_str
+    jmp     .die
+.tp1_no_fr1b:
+    cmp     dword [rel cfg_serve_slots], 2
+    jb      .tp1_no_ss
+    lea     rdi, [rel m_err_tp1_ss]
+    call    sys_write_str
+    jmp     .die
+.tp1_no_ss:
+    cmp     dword [rel g_batch_max], 2
+    jb      .tp1_no_bmax
+    lea     rdi, [rel m_err_tp1_bmax]
+    call    sys_write_str
+    jmp     .die
+.tp1_no_bmax:
+    mov     rax, [rel g_loop_path]
+    mov     ecx, [rel g_bench_loop]
+    or      rax, rcx
+    jz      .tp1_no_loop
+    lea     rdi, [rel m_err_tp1_loop]
+    call    sys_write_str
+    jmp     .die
+.tp1_no_loop:
+    cmp     dword [rel g_bench_batch], 0
+    je      .tp1_no_bbat
+    lea     rdi, [rel m_err_tp1_bbat]
+    call    sys_write_str
+    jmp     .die
+.tp1_no_bbat:
+    cmp     dword [rel g_bench_jspec], 0
+    je      .tp1_no_bjsp
+    lea     rdi, [rel m_err_tp1_bjsp]
+    call    sys_write_str
+    jmp     .die
+.tp1_no_bjsp:
+    mov     eax, [rel g_hgca_enabled]
+    or      eax, [rel g_bench_hgca]
+    jz      .tp1_no_hgca
+    lea     rdi, [rel m_err_tp1_hgca]
+    call    sys_write_str
+    jmp     .die
+.tp1_no_hgca:
+    cmp     dword [rel g_tp_asym_mode], 0
+    je      .tp1_no_tpa
+    lea     rdi, [rel m_err_tp1_tpa]
+    call    sys_write_str
+    jmp     .die
+.tp1_no_tpa:
+    mov     eax, [rel g_vis_n_images]
+    or      rax, [rel g_vis_mmproj_path]
+    or      rax, [rel g_vis_dump_emb_path]
+    jz      .tp1_no_vis
+    lea     rdi, [rel m_err_tp1_vis]
+    call    sys_write_str
+    jmp     .die
+.tp1_no_vis:
+    cmp     dword [rel g_dlsa_enabled], 0
+    je      .tp1_no_dlsa
+    lea     rdi, [rel m_err_tp1_dlsa]
+    call    sys_write_str
+    jmp     .die
+.tp1_no_dlsa:
+    cmp     dword [rel g_pfx_budget_mib], 0
+    je      .tp1_cfg_ok
+    lea     rdi, [rel m_err_tp1_pfx]
+    call    sys_write_str
+    jmp     .die
+.tp1_cfg_ok:
     ; Enforce --max-seq <= 262144 unless --kv-fp4-nope is enabled (up to 524288)!
     cmp     dword [rel g_max_seq], 262144
     jbe     .mseq_lim_ok
@@ -1905,6 +2055,12 @@ _start:
     jmp     .load_done
 
 .load_gguf:
+    cmp     dword [rel g_tp1_mode], 0
+    je      .load_gguf_go
+    lea     rdi, [rel m_err_tp1_gguf]
+    call    sys_write_str
+    jmp     .die
+.load_gguf_go:
     mov     rdi, [rel cfg_model]
     call    q38_gguf_load
     test    rax, rax
@@ -2312,9 +2468,14 @@ _start:
     mov     rax, r12
     sub     rax, rbp
     jle     .pp_done
-    cmp     rax, 512
+    mov     ecx, 512
+    cmp     dword [rel g_tp1_mode], 0
+    je      .pp_chk_lim
+    mov     ecx, 256
+.pp_chk_lim:
+    cmp     rax, rcx
     jbe     .pp_sz_ok
-    mov     rax, 512
+    mov     rax, rcx
 .pp_sz_ok:
     mov     edx, [rel g_max_seq]
     sub     rdx, rbx

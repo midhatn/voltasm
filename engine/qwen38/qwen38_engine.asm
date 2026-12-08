@@ -32,7 +32,7 @@ extern df2_gpu_fc_sc, df2_gpu_5l_kv_sc, df2_gpu_sel_hid_sc, df2_gpu_layers_sc
 
 extern q38_upload_weights, q38_gguf_estimate_vram_tp2
 extern q38_gpu_layers, q38_gpu_embd, q38_gpu_out_norm, q38_gpu_lmhead
-extern st_vfp6_upload_tp2, st_vfp6_close, st_vfp6_estimate_vram_tp2, st_gpu_embd, st_gpu_out_norm, st_gpu_lmhead, st_gpu_perm_lut, st_gpu_layers, st_perm_host_ptr, st_parse_kv_v_center_file, g_vfp6_i8g64_v2
+extern st_vfp6_upload_tp2, st_vfp6_upload_tp1_split, st_vfp6_needs_wf16_dq, st_vfp6_close, st_vfp6_estimate_vram_tp2, st_gpu_embd, st_gpu_out_norm, st_gpu_lmhead, st_gpu_perm_lut, st_gpu_layers, st_perm_host_ptr, st_parse_kv_v_center_file, g_vfp6_i8g64_v2
 extern st_parse_dlsa_router_file, dlsa_compute_vram_layout, dlsa_plan_step
 extern k_dq_vfp6_f16_sm70
 
@@ -55,6 +55,7 @@ extern k_gemv_bn8_i8g64_16w_sm70
 extern k_gemv_bn8_ffn_swiglu_i3g128_sm70
 extern k_gemv_bn8_i3g128_bm32_multi_sm70
 extern k_gemv_bn8_i3g128_16w_sm70
+extern k_tp1_f16_res_rmsnorm_sm70, k_tp1_f16_res_rmsnorm_b8_sm70, k_tp1_f32_res_rmsnorm_b8_sm70
 extern k_frspec_remap_top16_sm70
 extern k_kv_write_q8_0_64_sm70, k_flash_decode_q8_0_64_idp4a_sm70, k_flash_decode_q8_0_64_red_sm70
 extern k_fa_verify_hmma_q8_0_64_sm70
@@ -168,6 +169,7 @@ global q38_engine_init
 global q38_engine_reset
 global q38_forward_batch
 global g_pf_skip_tail
+global g_tp1_mode, g_n_ranks, g_gpu_index
 global q38_get_act_va
 global q38_get_stage_va
 global q38_predeq_tensor
@@ -442,6 +444,14 @@ global q38_print_profile
 %define PEER_AGFLAG_OFF       0x2009000 ; 4 KiB: u32 monotonic peer NVC3B5 IADD 1 AllGather-done flag
 %define PEER_TOTAL_BYTES      0x2100000 ; 33 MiB (+11 MiB/GPU)
 
+; Local-only scratch slab for --single-card (TP=1, B<=256, NO GPU_ALLOC_PEER): 14 MiB total!
+%define TP1_MAX_PP_CHUNK      256
+%define TP1_XNORM_OFF         0x0000000 ; [256, 5120] f16 = 0x280000 (2.5 MiB read-only X_norm)
+%define TP1_PART0_OFF         0x0300000 ; [256, 5120] f32 = 0x500000 (5.0 MiB half-0 partial / top16_a)
+%define TP1_PART1_OFF         0x0800000 ; [256, 5120] f32 = 0x500000 (5.0 MiB half-1 partial / top16_b)
+%define TP1_GDN_SYNC1_OFF     0x0D00000 ; 16 KiB half-1 monotonic GDN decode sync flags
+%define TP1_SCRATCH_BYTES     0x0E00000 ; 14 MiB pure local VRAM (vs 33 MiB peer slab)
+
 ; Offsets inside G_CTRL_VA (64 KiB low-VA sysmem):
 %define CTRL_PB_OFF           0x0000
 %define CTRL_PB_B8_OFF        0x0080
@@ -458,6 +468,7 @@ global q38_print_profile
 %define CTRL_SEM_OFF          0x1000
 %define CTRL_TOKS_OFF         0x2000
 %define CTRL_OUT_OFF          0x3000
+%define CTRL_OUT_TP1_OFF      0x3100    ; [8] {f32 val, u32 id} = 64 B half-1 argmax output (TP=1)
 %define CTRL_PROF_OFF         0x4000
 %define CTRL_DF2_STATE_OFF    0x5000    ; 256 B contiguous host mirror of ACT_STATE_OFF
 %define CTRL_DF2_RCOS_CTX_OFF 0x5100    ; 2 KB [8, 64] cos (ctx)
@@ -493,6 +504,9 @@ d_neg_2_64:     dq -0.03125             ; -2.0 / 64.0
 d_neg_2_128:    dq -0.015625            ; -2.0 / 128.0
 
 msg_eng_ok:     db "[OK] Dual-V100 TP=2 Qwen3.8-27B engine initialized (QMDs/GPU=", 0
+msg_eng_tp1_ok1: db "[OK] Single-V100 TP=1 (GPU ", 0
+msg_eng_tp1_ok2: db ") Qwen3.8-27B engine initialized (QMDs=", 0
+msg_tp1_hint:   db "[INFO] Only 1 GPU detected; pass --single-card [--gpu 0] for single-GPU TP=1 mode.", 10, 0
 msg_eng_b8:     db ", B8=", 0
 msg_eng_df2:    db ", DF2=", 0
 msg_eng_end:    db ")", 10, 0
@@ -589,6 +603,14 @@ g_b8_lmh_qmd:   resq 2
 g_spec_lmh_qmd: resq 2
 g_kv_fp4_va:    resq 2
 g_kv_v_center_va: resq 2                ; separate from g_dev (preserves G_STRIDE = 256!)
+g_tp1_mode:       resd 1                ; 0 = Dual-V100 TP=2 (default), 1 = Single-GPU TP=1
+g_n_ranks:        resd 1                ; 2 (default) or 1 (--single-card)
+g_gpu_index:      resd 1                ; 0-based device index for --single-card --gpu N (0..15)
+g_tp1_needs_wf16_dq: resd 1             ; 0 = all layers fused HMMA.884 (1 MiB WF16), 1 = 176 MiB
+g_tp1_scratch_va: resq 1                ; 14 MiB pure-local TP=1 scratch slab (no peer mapping)
+g_tp1_st_va:      resq 1                ; 80 MiB half-1 GDN conv+ssm recurrent state on GPU 0
+g_tp1_kv_va:      resq 1                ; 128 MiB half-1 FP16 KV on GPU 0 (0 if Q8/FP4 active)
+g_tp1_kv_q8_va:   resq 1                ; half-1 Q8/K8V4 KV on GPU 0 (0 if FP16/FP4 active)
 g_t20_first_qmd: resq 1
 g_t20_remap_qmd: resq 1
 g_t20_last_qmd:  resq 1
@@ -2561,6 +2583,21 @@ q38_engine_reset:
     dec     ebp
     jnz     .z_lp
 
+    cmp     dword [rel g_tp1_mode], 0
+    je      .z_chk_df2
+    mov     r13, [rel g_tp1_st_va]
+    test    r13, r13
+    jz      .z_chk_df2
+    mov     ebp, 5                              ; 5 x 16 MiB = 80 MiB half-1 GDN state on GPU 0!
+.z_tp1_lp:
+    mov     rdi, r13
+    mov     rsi, [rel g_zero_stage]
+    mov     rdx, (16 << 20)
+    call    gpu_dma_copy
+    add     r13, (16 << 20)
+    dec     ebp
+    jnz     .z_tp1_lp
+.z_chk_df2:
     cmp     dword [rel df2_enabled], 0
     je      .z_nodf2
     mov     rdi, [rbx + G_DF2_AUX_VA]
@@ -2575,7 +2612,7 @@ q38_engine_reset:
 .z_nodf2:
 
     inc     r12d
-    cmp     r12d, 2
+    cmp     r12d, [rel g_n_ranks]
     jl      .r_lp
     mov     dword [rel g_conv_parity], 0        ; both conv_st0 & conv_st1 zeroed in G_ST_VA -> safe to reset!
     mov     dword [rel g_kv_fp16_valid_end], 0
@@ -3100,15 +3137,38 @@ q38_engine_init:
     push    r15
     sub     rsp, 48
 
-    ; 1. Init GPU 0 & GPU 1 with NVLink 2.0 peer access
+    ; Ensure g_n_ranks defaults cleanly to 2 if caller didn't initialize it
+    cmp     dword [rel g_n_ranks], 0
+    jne     .nr_inited
+    mov     dword [rel g_n_ranks], 2
+.nr_inited:
+    mov     qword [rel g_tp1_scratch_va], 0
+    mov     qword [rel g_tp1_st_va], 0
+    mov     qword [rel g_tp1_kv_va], 0
+    mov     qword [rel g_tp1_kv_q8_va], 0
+    mov     dword [rel g_tp1_needs_wf16_dq], 1
+
+    ; 1. Init GPU 0 (or --gpu N in --single-card mode); skip GPU 1 & NVLink peer in TP=1!
     xor     edi, edi
+    cmp     dword [rel g_tp1_mode], 0
+    je      .init_g0
+    mov     edi, [rel g_gpu_index]
+.init_g0:
     call    gpu_init
     test    rax, rax
     js      .init_fail
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .skip_peer_init
     mov     edi, 1
     call    gpu_init_peer
     test    rax, rax
-    js      .init_fail
+    jns     .peer_init_ok
+    cmp     rax, -7
+    jne     .init_fail
+    lea     rdi, [rel msg_tp1_hint]
+    call    sys_write_str
+    jmp     .init_fail
+.peer_init_ok:
 
 %ifndef DUMP_DF2_TAPS
     ; 1b. Q18: Initialize Dedicated Async NVLink Copy Engine (COPY4, 5 PCEs, 0 edits to dense/nvrm.asm!)
@@ -3121,6 +3181,7 @@ q38_engine_init:
     test    eax, eax
     jnz     .init_fail
 %endif
+.skip_peer_init:
     mov     dword [rel g_ce_call_seq], 0
     mov     dword [rel g_last_ce_B], 0
     mov     dword [rel g_last_sp_active], -1
@@ -3253,6 +3314,14 @@ q38_engine_init:
     call    sys_write_str
 .ms_no_k8v4_log:
 
+    ; In single-card TP=1 Diamond mode, shrink G_WF16_VA 176 MiB -> 1 MiB when zero layers need DQ!
+    cmp     dword [rel g_tp1_mode], 0
+    je      .cae_call
+    cmp     qword [rel g_vfp6_dir], 0
+    je      .cae_call
+    call    st_vfp6_needs_wf16_dq
+    mov     [rel g_tp1_needs_wf16_dq], eax
+.cae_call:
     ; Host-RAM admission for explicit --embed-host + VRAM-overflow auto --embed-host check
     call    q38_check_host_ram_and_auto_embed
     test    eax, eax
@@ -3263,6 +3332,8 @@ q38_engine_init:
     sfence
     ; Backup clean 1D base RoPE table (1 MiB host anon) when --image, --mmproj, or --serve (Diamond/mmproj) active
     mov     qword [rel g_vis_rope1d_host], 0
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .no_vis_rope_bak
     cmp     dword [rel g_vis_n_images], 0
     jne     .do_vis_rope_bak
     cmp     qword [rel g_vis_mmproj_path], 0
@@ -3401,6 +3472,11 @@ q38_engine_init:
 .wf16_chk_dia:
       cmp     qword [rel g_vfp6_dir], 0
       je      .wf16_chk_zero
+      cmp     dword [rel g_tp1_mode], 0
+      je      .wf16_dia_need
+      cmp     dword [rel g_tp1_needs_wf16_dq], 0
+      je      .wf16_chk_zero                    ; TP=1 fused Diamond: 0 DQ QMDs -> 1 MiB (saves 175 MiB!)
+.wf16_dia_need:
       or      eax, 1                            ; Diamond uses G_WF16_VA for prefill DQ & lm_head logits!
 .wf16_chk_zero:
       test    eax, eax
@@ -3430,23 +3506,48 @@ q38_engine_init:
     jz      .init_fail
     mov     [r12 + G_ACT_VA], rax
 
-    ; Recurrent states slab (80 MiB VRAM)
+    ; Recurrent states slab (80 MiB VRAM; TP=1 allocates second 80 MiB slab for head-half 1 on GPU 0)
     mov     rdi, ST_TOTAL_BYTES
     xor     esi, esi
     call    gpu_alloc
     test    rax, rax
     jz      .init_fail
     mov     [r12 + G_ST_VA], rax
+    cmp     dword [rel g_tp1_mode], 0
+    je      .no_tp1_st_alloc
+    mov     rdi, ST_TOTAL_BYTES
+    xor     esi, esi
+    call    gpu_alloc
+    test    rax, rax
+    jz      .init_fail
+    mov     [rel g_tp1_st_va], rax
+.no_tp1_st_alloc:
 
-    ; KV cache slab (128 MiB FP16 VRAM; retained for <=4K prefill FA2 v2 even when --kv-q8 active)
+    ; KV cache slab (128 MiB FP16 VRAM; skipped completely in TP=1 when Q8/K8V4/FP4 active -> saves 256 MiB!)
+    mov     qword [r12 + G_KV_VA], 0
+    cmp     dword [rel g_tp1_mode], 0
+    je      .alloc_kv_f16
+    mov     eax, [rel g_kv_q8]
+    or      eax, [rel g_kv_fp4_nope]
+    jnz     .skip_kv_f16
+.alloc_kv_f16:
     mov     rdi, KV_TOTAL_BYTES
     xor     esi, esi
     call    gpu_alloc
     test    rax, rax
     jz      .init_fail
     mov     [r12 + G_KV_VA], rax
+    cmp     dword [rel g_tp1_mode], 0
+    je      .skip_kv_f16
+    mov     rdi, KV_TOTAL_BYTES
+    xor     esi, esi
+    call    gpu_alloc
+    test    rax, rax
+    jz      .init_fail
+    mov     [rel g_tp1_kv_va], rax
+.skip_kv_f16:
 
-    ; Optional Q8_0_64 KV cache slab (16 * g_max_seq * 1088 B: 71.3 MiB @ 4K, 4.25 GiB @ 256K!)
+    ; Optional Q8_0_64 / K8V4 KV cache slab (TP=1 allocates both halves on GPU 0)
     mov     qword [r12 + G_KV_Q8_VA], 0
     cmp     dword [rel g_kv_q8], 0
     je      .no_kv_q8_alloc
@@ -3457,6 +3558,15 @@ q38_engine_init:
     test    rax, rax
     jz      .init_fail
     mov     [r12 + G_KV_Q8_VA], rax
+    cmp     dword [rel g_tp1_mode], 0
+    je      .no_kv_q8_alloc
+    mov     rdi, [rel g_kv_q8_layer_bytes]
+    shl     rdi, 4
+    xor     esi, esi
+    call    gpu_alloc
+    test    rax, rax
+    jz      .init_fail
+    mov     [rel g_tp1_kv_q8_va], rax
 .no_kv_q8_alloc:
     cmp     dword [rel g_kv_fp4_nope], 0
     je      .no_kv_fp4_alloc
@@ -3468,15 +3578,36 @@ q38_engine_init:
     jz      .init_fail
     lea     rcx, [rel g_kv_fp4_va]
     mov     [rcx + r13*8], rax
+    cmp     dword [rel g_tp1_mode], 0
+    je      .no_kv_fp4_alloc
+    mov     rdi, [rel g_kv_fp4_layer_bytes]
+    shl     rdi, 4
+    xor     esi, esi
+    call    gpu_alloc
+    test    rax, rax
+    jz      .init_fail
+    mov     [rel g_kv_fp4_va + 8], rax
 .no_kv_fp4_alloc:
 
-    ; Peer-mapped NVLink slab (33 MiB VRAM with GPU_ALLOC_PEER!)
+    ; Peer-mapped NVLink slab (TP=2: 33 MiB GPU_ALLOC_PEER; TP=1: 14 MiB local scratch, G_PEER_VA=0!)
+    mov     qword [r12 + G_PEER_VA], 0
+    cmp     dword [rel g_tp1_mode], 0
+    je      .alloc_peer_tp2
+    mov     rdi, TP1_SCRATCH_BYTES
+    xor     esi, esi
+    call    gpu_alloc
+    test    rax, rax
+    jz      .init_fail
+    mov     [rel g_tp1_scratch_va], rax
+    jmp     .peer_alloc_done
+.alloc_peer_tp2:
     mov     rdi, PEER_TOTAL_BYTES
     mov     rsi, GPU_ALLOC_PEER
     call    gpu_alloc
     test    rax, rax
     jz      .init_fail
     mov     [r12 + G_PEER_VA], rax
+.peer_alloc_done:
 
     ; RoPE tables (2 * g_rope_sin_off + 4 KiB for inv_freq_f64[32])
     mov     rdi, [rel g_rope_invf_off]
@@ -3528,7 +3659,7 @@ q38_engine_init:
 .no_df2_aux:
 
     inc     r13d
-    cmp     r13d, 2
+    cmp     r13d, [rel g_n_ranks]
     jl      .alloc_lp
 
     ; 3b. Optional FP4-NoPE per-channel V-mean centering sidecar (32 KiB/GPU VRAM, 0 when off/absent)
@@ -3544,8 +3675,14 @@ q38_engine_init:
     ; 4. Upload TP=2 weights: Diamond safetensors (.vfp6 / .i8g64) OR GGUF (zero regression!)
     cmp     qword [rel g_vfp6_dir], 0
     je      .up_gguf_path
+    cmp     dword [rel g_tp1_mode], 0
+    je      .up_st_tp2
+    call    st_vfp6_upload_tp1_split
+    jmp     .up_st_chk
+.up_st_tp2:
     mov     edi, 2
     call    st_vfp6_upload_tp2
+.up_st_chk:
     test    rax, rax
     js      .init_fail
     ; Copy st_gpu_* GSLOT descriptors directly into q38_gpu_* so all 64-layer builders are unified!
@@ -3623,6 +3760,8 @@ q38_engine_init:
     lea     r12, [rel g_dev]
     add     r12, rax
     mov     rdi, [r12 + G_PEER_VA]
+    test    rdi, rdi
+    jz      .zp_skip_peer
     mov     rsi, [rel g_zero_stage]
     mov     rdx, 8192
     call    gpu_dma_copy
@@ -3634,11 +3773,20 @@ q38_engine_init:
     mov     rdx, 8192
     call    gpu_dma_copy
 %endif
+.zp_skip_peer:
     mov     rdi, [r12 + G_ACT_VA]
     add     rdi, ACT_SK_CTR_OFF
     mov     rsi, [rel g_zero_stage]
     mov     rdx, 16384                          ; zeroes ACT_SK_CTR_OFF (4 KiB) + ACT_Q23_GDN_SYNC_OFF (10 KiB) in 1 DMA!
     call    gpu_dma_copy
+    cmp     dword [rel g_tp1_mode], 0
+    je      .zp_no_tp1s
+    mov     rdi, [rel g_tp1_scratch_va]
+    add     rdi, TP1_GDN_SYNC1_OFF
+    mov     rsi, [rel g_zero_stage]
+    mov     rdx, 16384                          ; zero half-1 monotonic GDN decode sync flags ONCE!
+    call    gpu_dma_copy
+.zp_no_tp1s:
     cmp     dword [rel df2_enabled], 0
     je      .zp_nodf2
     mov     rdi, [r12 + G_PEER_VA]
@@ -3648,10 +3796,17 @@ q38_engine_init:
     call    gpu_dma_copy
 .zp_nodf2:
     inc     r13d
-    cmp     r13d, 2
+    cmp     r13d, [rel g_n_ranks]
     jl      .zpeer_lp
 
-    ; 5. Compile the FULL 64-layer Volta DEPENDENT_QMD graph on GPU 0 and GPU 1!
+    ; 5. Compile the FULL 64-layer Volta DEPENDENT_QMD graph (TP=1 local or TP=2 dual-V100)!
+    cmp     dword [rel g_tp1_mode], 0
+    je      .graph_tp2_start
+    call    q38_tp1_build_graphs
+    test    rax, rax
+    js      .init_fail
+    jmp     .graphs_built
+.graph_tp2_start:
     xor     r13d, r13d                          ; rank = 0, 1
 .graph_lp:
     mov     rax, r13
@@ -6772,6 +6927,7 @@ q38_engine_init:
     inc     r13d
     cmp     r13d, 2
     jl      .graph_lp
+.graphs_built:
     mov     dword [rel g_last_patched_B], 0
     mov     dword [rel g_last_b8_patched_B], 0
     mov     dword [rel g_last_spec_patched_B], 0
@@ -6780,9 +6936,12 @@ q38_engine_init:
     call    q38_dlsa_build_rebuild_graph
     test    rax, rax
     js      .init_fail
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .skip_vis_tp1
     call    q38_vision_init
     test    rax, rax
     js      .init_fail
+.skip_vis_tp1:
     call    q38_loop_init
     test    rax, rax
     js      .init_fail
@@ -6799,8 +6958,19 @@ q38_engine_init:
     mov     [rel g_prof_orig_29], eax
 %endif
 
+    cmp     dword [rel g_tp1_mode], 0
+    je      .init_msg_tp2
+    lea     rdi, [rel msg_eng_tp1_ok1]
+    call    sys_write_str
+    mov     edi, [rel g_gpu_index]
+    call    sys_print_u64
+    lea     rdi, [rel msg_eng_tp1_ok2]
+    call    sys_write_str
+    jmp     .init_msg_qmds
+.init_msg_tp2:
     lea     rdi, [rel msg_eng_ok]
     call    sys_write_str
+.init_msg_qmds:
     mov     rax, [rel g_dev + G_B8_FIRST_QMD]
     sub     rax, [rel g_dev + G_FIRST_QMD]
     shr     rax, 10
@@ -6992,6 +7162,52 @@ q38_forward_batch:
     mov     eax, -1
     jmp     .fb_ret
 .fb_no_loop:
+    ; Single-card TP=1: cap prefill chunk at TP1_MAX_PP_CHUNK (256) so 14 MiB local scratch holds exact partials
+    cmp     dword [rel g_tp1_mode], 0
+    je      .fb_no_tp1_chunk
+    cmp     r15d, TP1_MAX_PP_CHUNK
+    jle     .fb_no_tp1_chunk
+    mov     r13d, [rel g_sampling_active]
+    xor     ebx, ebx
+    xor     r12d, r12d
+.fb_tp1_lp:
+    mov     eax, r15d
+    sub     eax, ebx
+    jle     .fb_tp1_dn
+    cmp     eax, TP1_MAX_PP_CHUNK
+    jle     .fb_tp1_sz
+    mov     eax, TP1_MAX_PP_CHUNK
+.fb_tp1_sz:
+    xor     edx, edx
+    mov     dword [rel g_pf_skip_tail], 1
+    lea     ecx, [ebx + eax]
+    cmp     ecx, r15d
+    jl      .fb_tp1_sm
+    mov     edx, r13d
+    mov     ecx, [rsp + 0]
+    mov     [rel g_pf_skip_tail], ecx
+.fb_tp1_sm:
+    mov     [rel g_sampling_active], edx
+    mov     [rsp + 4], eax
+    lea     rdi, [r14 + rbx*4]
+    mov     esi, eax
+    lea     edx, [ebp + ebx]
+    call    q38_forward_batch
+    mov     r12d, eax
+    mov     ecx, [rsp + 4]
+    test    r12d, r12d
+    js      .fb_tp1_err
+    add     ebx, ecx
+    jmp     .fb_tp1_lp
+.fb_tp1_dn:
+    mov     [rel g_sampling_active], r13d
+    mov     eax, r12d
+    jmp     .fb_ret
+.fb_tp1_err:
+    mov     [rel g_sampling_active], r13d
+    mov     eax, -1
+    jmp     .fb_ret
+.fb_no_tp1_chunk:
     ; Under --kv-fp4-nope: prefill graph reads/writes g_kv_fp4_va natively via
     ; k_attn_gate_256_fa2_fp4_nope_32_sm70 across 0..g_max_seq (up to 512K, exact --kv-v-center & DFlash2 taps).
     ; Chunk into <=512 only if a direct caller passes B > 512.
@@ -7156,6 +7372,15 @@ q38_forward_batch:
     je      .pf_st_set
     cmp     dword [rel g_sampling_active], 0
     jne     .pf_st_set
+    cmp     dword [rel g_tp1_mode], 0
+    je      .pf_st_chk_tp2
+    cmp     dword [rel g_pf_l63_snap_ok], 1
+    jne     .pf_st_set
+    cmp     qword [rel g_l63_ar2_qmd], 0
+    je      .pf_st_set
+    mov     eax, 1
+    jmp     .pf_st_set
+.pf_st_chk_tp2:
     cmp     dword [rel g_pf_l63_snap_ok], 2
     jne     .pf_st_set
     cmp     qword [rel g_l63_ar2_qmd], 0
@@ -7329,8 +7554,10 @@ q38_forward_batch:
     dec     ecx
     jmp     .pt_lp
 .pt_sp:
-    ; Q18: Switch SP-TP mode (B >= 257) vs non-SP (B <= 256) when B changed!
+    ; Q18: Switch SP-TP mode (B >= 257) vs non-SP (B <= 256) when B changed! (Skipped in TP=1)
 %ifndef DUMP_DF2_TAPS
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .pt_done
     xor     edi, edi
     cmp     r15d, 257
     setge   dil
@@ -7343,7 +7570,7 @@ q38_forward_batch:
     call    q38_pf_patch_sem_qmd
 
     inc     r13d
-    cmp     r13d, 2
+    cmp     r13d, [rel g_n_ranks]
     jl      .patch_rank
     mov     eax, [rsp + 4]
     mov     [rel g_pf_tail_skipped], eax
@@ -7448,6 +7675,8 @@ q38_forward_batch:
     mov     esi, 8
     call    gpu_submit_compute
 
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .pf_skip_sub1
     mov     edi, 1
     call    gpu_set_active
     mov     rdi, [rel g_dev + G_STRIDE + G_CTRL_VA]
@@ -7457,6 +7686,7 @@ q38_forward_batch:
 .pf_sub1_norm:
     mov     esi, 8
     call    gpu_submit_compute
+.pf_skip_sub1:
 
 %ifndef DUMP_DF2_TAPS
     ; Q18: Ring BOTH GPUs' Dedicated Async CE doorbells when B >= 257!
@@ -7488,6 +7718,8 @@ q38_forward_batch:
     mov     eax, -1
     jmp     .fb_ret
 .w0_ok:
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .w1_ok
     mov     rdi, [rel g_dev + G_STRIDE + G_CTRL_VA]
     add     rdi, CTRL_SEM_OFF
     mov     rsi, [rel g_dev + G_STRIDE + G_SEM_SEQ]
@@ -7559,15 +7791,21 @@ q38_forward_batch:
     call    q38_sample_target_row
     jmp     .fb_ret
 .pf_greedy_cmp:
-    ; Compare GPU 0 vs GPU 1 {f32 max_val, u32 global_tok_id} (unified GGUF + Diamond!)
+    ; Compare half-0 vs half-1 {f32 max_val, u32 global_tok_id} (TP=1 local or TP=2 dual-GPU)
     mov     rax, [rel g_dev + G_CTRL_VA]
     mov     rcx, [rel g_dev + G_STRIDE + G_CTRL_VA]
-    movss   xmm0, [rax + CTRL_OUT_OFF]
-    movss   xmm1, [rcx + CTRL_OUT_OFF]
-    mov     edx, [rax + CTRL_OUT_OFF + 4]
+    add     rax, CTRL_OUT_OFF
+    add     rcx, CTRL_OUT_OFF
+    cmp     dword [rel g_tp1_mode], 0
+    je      .pf_gc_rcx_ok
+    lea     rcx, [rax + (CTRL_OUT_TP1_OFF - CTRL_OUT_OFF)]
+.pf_gc_rcx_ok:
+    movss   xmm0, [rax]
+    movss   xmm1, [rcx]
+    mov     edx, [rax + 4]
     ucomiss xmm1, xmm0
     jbe     .use_g0
-    mov     edx, [rcx + CTRL_OUT_OFF + 4]
+    mov     edx, [rcx + 4]
 .use_g0:
     mov     eax, edx
     jmp     .fb_ret
@@ -7729,7 +7967,7 @@ q38_forward_batch:
     lfence
 
     inc     r13d
-    cmp     r13d, 2
+    cmp     r13d, [rel g_n_ranks]
     jl      .b8_patch_rank
     mov     [rel g_last_b8_patched_B], r15d
     mov     dword [rel g_dec_inv_all], 0
@@ -7749,6 +7987,8 @@ q38_forward_batch:
     mov     esi, 8
     call    gpu_submit_compute
 
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .b8_skip_sub1
     mov     edi, 1
     call    gpu_set_active
     mov     rdi, [rel g_dev + G_STRIDE + G_CTRL_VA]
@@ -7760,6 +8000,7 @@ q38_forward_batch:
     add     rdi, rax
     mov     esi, 8
     call    gpu_submit_compute
+.b8_skip_sub1:
 
     mov     rdi, [rel g_dev + G_CTRL_VA]
     add     rdi, CTRL_SEM_OFF
@@ -7772,6 +8013,8 @@ q38_forward_batch:
     mov     eax, -1
     jmp     .fb_ret
 .b8_w0_ok:
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .b8_w1_ok
     mov     rdi, [rel g_dev + G_STRIDE + G_CTRL_VA]
     add     rdi, CTRL_SEM_OFF
     mov     rsi, [rel g_dev + G_STRIDE + G_SEM_SEQ]
@@ -7803,6 +8046,10 @@ q38_forward_batch:
     mov     r9, [rel g_dev + G_STRIDE + G_CTRL_VA]
     add     r8, CTRL_OUT_OFF
     add     r9, CTRL_OUT_OFF
+    cmp     dword [rel g_tp1_mode], 0
+    je      .b8_gc_r9_ok
+    lea     r9, [r8 + (CTRL_OUT_TP1_OFF - CTRL_OUT_OFF)]
+.b8_gc_r9_ok:
     movss   xmm0, [r8 + rax]
     movss   xmm1, [r9 + rax]
     mov     edx, [r8 + rax + 4]
@@ -8104,12 +8351,22 @@ q38_dump_gdn_state:
     xor     r12d, r12d
 .ds_rlp:
     mov     edi, r12d
+    cmp     dword [rel g_tp1_mode], 0
+    je      .ds_sa_ok
+    xor     edi, edi
+.ds_sa_ok:
     call    gpu_set_active
     mov     rax, r12
     imul    rax, G_STRIDE
     lea     r13, [rel g_dev]
     add     r13, rax
     mov     rsi, [r13 + G_ST_VA]
+    cmp     dword [rel g_tp1_mode], 0
+    je      .ds_st_ok
+    test    r12d, r12d
+    jz      .ds_st_ok
+    mov     rsi, [rel g_tp1_st_va]
+.ds_st_ok:
     cmp     dword [rel g_conv_parity], 0
     je      .ds_c0
     add     rsi, ST_CONV1_OFF
@@ -8125,6 +8382,12 @@ q38_dump_gdn_state:
     test    rax, rax
     js      .ds_err_cl
     mov     rbx, [r13 + G_ST_VA]
+    cmp     dword [rel g_tp1_mode], 0
+    je      .ds_ssm_ok
+    test    r12d, r12d
+    jz      .ds_ssm_ok
+    mov     rbx, [rel g_tp1_st_va]
+.ds_ssm_ok:
     add     rbx, ST_SSM_OFF
     mov     r15, (48 * ST_SSM_LAYER)
 .ds_slp:
@@ -8317,6 +8580,10 @@ q38_kv_v_center_init:
     cmp     dword [rel g_gpu_poisoned], 0
     jne     .kvci_dma_err
     mov     edi, ebx
+    cmp     dword [rel g_tp1_mode], 0
+    je      .kvci_sa_ok
+    xor     edi, edi                            ; TP=1: both 32 KiB halves live on physical GPU 0
+.kvci_sa_ok:
     call    gpu_set_active
     mov     rdi, 0x8000                         ; 32 KiB = 16 * 2 * 256 * 4 B
     xor     esi, esi
@@ -8453,6 +8720,8 @@ q38_build_t20_graph:
     mov     [rdx + 0x160], r9                   ; out_val_va [B, 20] f32
     lea     r9, [r8 + CTRL_T20_ID_OFF]
     mov     [rdx + 0x168], r9                   ; out_id_va  [B, 20] u32
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .bt20_tp1
     mov     r8, [r12 + G_PEER_VA]               ; GPU 0 local HBM2 (both rank 0 & rank 1 landed here!)
     lea     r9, [r8 + PEER_PART0_OFF]
     mov     [rdx + 0x170], r9                   ; val_a_va (GPU 0)
@@ -8462,6 +8731,18 @@ q38_build_t20_graph:
     mov     [rdx + 0x180], r9                   ; val_b_va (GPU 1)
     add     r9, 0x40000
     mov     [rdx + 0x188], r9                   ; id_b_va  (GPU 1)
+    jmp     .bt20_vas_ok
+.bt20_tp1:
+    mov     r8, [rel g_tp1_scratch_va]          ; TP=1 local scratch on GPU 0 (G_PEER_VA == 0!)
+    lea     r9, [r8 + TP1_PART0_OFF]
+    mov     [rdx + 0x170], r9                   ; val_a_va (half 0)
+    add     r9, 0x40000
+    mov     [rdx + 0x178], r9                   ; id_a_va  (half 0)
+    lea     r9, [r8 + TP1_PART1_OFF]
+    mov     [rdx + 0x180], r9                   ; val_b_va (half 1)
+    add     r9, 0x40000
+    mov     [rdx + 0x188], r9                   ; id_b_va  (half 1)
+.bt20_vas_ok:
     mov     dword [rdx + 0x190], (Q19_LM_VER_GRID * 16)
     mov     dword [rdx + 0x194], (Q19_LM_VER_GRID * 16)
     mov     dword [rdx + 0x198], 20
@@ -8567,10 +8848,19 @@ q38_sync_lmh_t20_mode:
     xor     r9, r9                              ; id_va  = 0
     test    r13d, r13d
     jz      .slt_vas_ok
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .slt_tp1
     lea     r8, [r12 + PEER_PART0_OFF]
     test    ecx, ecx
     jz      .slt_r0
     lea     r8, [r12 + PEER_PART1_OFF]          ; GPU 1 pushes its Top-16 directly to GPU 0!
+    jmp     .slt_r0
+.slt_tp1:
+    mov     rax, [rel g_tp1_scratch_va]
+    lea     r8, [rax + TP1_PART0_OFF]
+    test    ecx, ecx
+    jz      .slt_r0
+    lea     r8, [rax + TP1_PART1_OFF]
 .slt_r0:
     lea     r9, [r8 + 0x40000]
 .slt_vas_ok:
@@ -9458,3 +9748,4 @@ section .text
 %define SERVING_SAFETY_EXPORT
 %include "serving_safety.inc"
 %include "serve_scale_runtime.inc"
+%include "tp1_engine.inc"

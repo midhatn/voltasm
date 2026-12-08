@@ -21,11 +21,11 @@
   },
   "kernels": {
     "object": "build/kernels_all_q38.o",
-    "kernel_modules": 38,
-    "kernel_count": 201,
-    "instruction_slots": 109520,
-    "rodata_bytes": 1752320,
-    "rodata_sha256": "1b2c1364709f8e4527683157a5e591ec28c580de888972aaa944c2e8c8622e46",
+    "kernel_modules": 39,
+    "kernel_count": 204,
+    "instruction_slots": 110176,
+    "rodata_bytes": 1762816,
+    "rodata_sha256": "977916ef2de64a6345cb2c127a6d234d05a0bdd13c2adf9df9fa6df3197460dd",
     "per_module_counts": {
       "kernels_attn_multislot_sm70.asm": 3,
       "kernels_b1_fused_sm70.asm": 2,
@@ -63,6 +63,7 @@
       "kernels_nvlink_q38_sm70.asm": 1,
       "kernels_qwen38_sm70.asm": 8,
       "kernels_spec_decode_ext_sm70.asm": 4,
+      "kernels_tp1_sm70.asm": 3,
       "kernels_v100_ext_sm70.asm": 7,
       "kernels_vision_sm70.asm": 9
     }

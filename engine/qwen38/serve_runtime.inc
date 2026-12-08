@@ -2893,9 +2893,14 @@ serve_handle_one_request:
     mov     eax, r12d
     sub     eax, ebx
     jle     .sho_pp_done
-    cmp     eax, 512
+    mov     edx, 512
+    cmp     dword [rel g_tp1_mode], 0
+    je      .sho_pp_lim
+    mov     edx, 256
+.sho_pp_lim:
+    cmp     eax, edx
     jbe     .sho_pp_c1
-    mov     eax, 512
+    mov     eax, edx
 .sho_pp_c1:
     ; Stop cleanly at semantic <|im_end|> checkpoint boundary if ahead!
     mov     ecx, [rsp + 48]

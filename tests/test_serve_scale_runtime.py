@@ -2020,6 +2020,7 @@ g_gpu_poisoned: resd 1
 g_pc_evict_only: resd 1
 g_pc_min_tokens: resd 1
 g_vis_rope_delta: resd 1
+g_tp1_mode: resd 1
 
 section .text
 ; Minimal stubs for unused engine externs referenced by serve_runtime.inc

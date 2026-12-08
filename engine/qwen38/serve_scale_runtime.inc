@@ -292,7 +292,7 @@ q38_check_host_ram_and_auto_embed:
     ; Exact dry-run weight + embedding size from loaded checkpoint (zero VRAM alloc)
     cmp     qword [rel g_vfp6_dir], 0
     je      .cae_est_gguf
-    mov     edi, 2
+    mov     edi, [rel g_n_ranks]
     lea     rsi, [rsp + 64]
     call    st_vfp6_estimate_vram_tp2
     jmp     .cae_got_w
@@ -377,6 +377,24 @@ q38_check_host_ram_and_auto_embed:
     mov     r14d, 1
 .cae_bm_ge1:
 
+    ; kv_pool_bytes: TP=1 allocates 2 head-halves on GPU 0 and skips FP16 G_KV_VA when Q8/FP4 active!
+    cmp     dword [rel g_tp1_mode], 0
+    je      .cae_kv_tp2
+    cmp     dword [rel g_kv_q8], 0
+    je      .cae_tp1_fp4
+    mov     rax, [rel g_kv_q8_layer_bytes]
+    shl     rax, 5                          ; 2 halves * 16 FA layers
+    jmp     .cae_kv_done
+.cae_tp1_fp4:
+    cmp     dword [rel g_kv_fp4_nope], 0
+    je      .cae_tp1_fp16
+    mov     rax, [rel g_kv_fp4_layer_bytes]
+    shl     rax, 5                          ; 2 halves * 16 FA layers
+    jmp     .cae_kv_done
+.cae_tp1_fp16:
+    mov     rax, (2 * KV_TOTAL_BYTES)
+    jmp     .cae_kv_done
+.cae_kv_tp2:
     ; kv_pool_bytes = KV_TOTAL_BYTES + active Q8/FP4 slab + (batch_eff - 1) * kv_slab
     mov     rax, KV_TOTAL_BYTES
     mov     rcx, KV_TOTAL_BYTES
@@ -404,6 +422,18 @@ q38_check_host_ram_and_auto_embed:
     mov     [rsp + AEP_KV_POOL_MIB], rax
 
     ; scratch_bytes = fixed runtime slabs + G_WF16_VA + RoPE + NVRM rings/lmem + DF2 + batch ST/QMD
+    cmp     dword [rel g_tp1_mode], 0
+    je      .cae_sc_tp2
+    mov     rax, (PROG_ARENA_BYTES + QMD_ARENA_BYTES + ACT_TOTAL_BYTES + (2 * ST_TOTAL_BYTES) + TP1_SCRATCH_BYTES + (19 << 20))
+    add     rax, [rel g_rope_invf_off]
+    add     rax, 0x1000
+    mov     rdx, (1 << 20)
+    mov     rsi, (176 << 20)
+    cmp     dword [rel g_tp1_needs_wf16_dq], 0
+    cmovnz  rdx, rsi
+    add     rax, rdx
+    jmp     .cae_sc_done
+.cae_sc_tp2:
     mov     rax, (PROG_ARENA_BYTES + QMD_ARENA_BYTES + ACT_TOTAL_BYTES + ST_TOTAL_BYTES + PEER_TOTAL_BYTES + (19 << 20))
     add     rax, [rel g_rope_invf_off]
     add     rax, 0x1000
@@ -451,14 +481,17 @@ q38_check_host_ram_and_auto_embed:
     shr     rax, 20
     mov     [rsp + AEP_SCRATCH_MIB], rax
 
-    ; vram_total_mib = min(gpu0_fb, gpu1_fb) >> 20
+    ; vram_total_mib = gpu0_fb (TP=1) or min(gpu0_fb, gpu1_fb) (TP=2) >> 20
     xor     edi, edi
     call    gpu_get_fb_size
     mov     r15, rax
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .cae_fb_ok
     mov     edi, 1
     call    gpu_get_fb_size
     cmp     rax, r15
     cmovb   r15, rax
+.cae_fb_ok:
     shr     r15, 20
     mov     [rsp + AEP_VRAM_TOTAL_MIB], r15
     mov     qword [rsp + AEP_VRAM_MARGIN_MIB], SS_DEF_VRAM_MARGIN_MIB

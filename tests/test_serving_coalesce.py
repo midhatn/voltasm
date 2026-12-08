@@ -1918,6 +1918,7 @@ g_vis_mem_lens: resq 64
 g_vis_img_paths: resq 64
 g_vis_n_images: resd 1
 g_vis_rope_delta: resd 1
+g_tp1_mode: resd 1
 g_loop_active: resd 1
 g_loop_req_t_override: resd 1
 g_loop_cd_mode: resd 1
@@ -2079,6 +2080,7 @@ g_vis_mem_lens:         resq 64
 g_vis_img_paths:        resq 64
 g_vis_n_images:         resd 1
 g_vis_rope_delta:       resd 1
+g_tp1_mode:             resd 1
 g_loop_active:          resd 1
 g_loop_req_t_override:  resd 1
 g_loop_cd_mode:         resd 1

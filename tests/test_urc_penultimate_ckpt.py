@@ -142,6 +142,7 @@ srv_coal_active:     resd 1
 srv_coal_last_poll:  resd 1
 g_sampling_active:   resd 1
 g_pf_skip_tail:      resd 1
+g_tp1_mode:          resd 1
 m_coal_target:       resd 1
 m_next_slot:         resd 1
 m_log_cnt:           resd 1
