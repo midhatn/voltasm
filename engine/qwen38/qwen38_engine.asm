@@ -22,7 +22,7 @@ default rel
 %include "async_ce_nvrm.inc"
 
 extern gpu_init, gpu_init_peer, gpu_set_active, gpu_get_fb_size, gpu_alloc, gpu_free
-extern gpu_submit_compute, gpu_wait_u64, gpu_fill_qmd_base, gpu_dma_copy, g_gpu_poisoned, g_nvl_abort_ptrs
+extern gpu_submit_compute, gpu_wait_u64, gpu_fill_qmd_base, gpu_dma_copy, g_gpu_poisoned, g_nvl_abort_ptrs, g_peer_enabled
 extern sys_write_str, sys_print_u64, sys_print_hex64, sys_clock_ns, sys_mmap_anon, sys_openat_wr, sys_write_all, sys_close
 extern log_f64, exp_f64
 extern df2_enabled, df2_mask_tok, df2_mode, df2_fp8_scale_is_f16, df2_upload_weights
@@ -3148,7 +3148,8 @@ q38_engine_init:
     mov     qword [rel g_tp1_kv_q8_va], 0
     mov     dword [rel g_tp1_needs_wf16_dq], 1
 
-    ; 1. Init GPU 0 (or --gpu N in --single-card mode); skip GPU 1 & NVLink peer in TP=1!
+    ; 1. Init GPU 0 (or --gpu N in --single-card mode); skip GPU 1 & NVLink peer in plain TP=1!
+    ;    When --single-card --nvlink-vault is active, initialize peer GPU (gpu_index ^ 1) + Async CEs.
     xor     edi, edi
     cmp     dword [rel g_tp1_mode], 0
     je      .init_g0
@@ -3158,8 +3159,15 @@ q38_engine_init:
     test    rax, rax
     js      .init_fail
     cmp     dword [rel g_tp1_mode], 0
-    jne     .skip_peer_init
+    je      .init_peer_tp2
+    cmp     dword [rel g_nvl_vault_slots], 0
+    je      .skip_peer_init
+    mov     edi, [rel g_gpu_index]
+    xor     edi, 1
+    jmp     .do_peer_init
+.init_peer_tp2:
     mov     edi, 1
+.do_peer_init:
     call    gpu_init_peer
     test    rax, rax
     jns     .peer_init_ok
@@ -3508,7 +3516,7 @@ q38_engine_init:
 
     ; Recurrent states slab (80 MiB VRAM; TP=1 allocates second 80 MiB slab for head-half 1 on GPU 0)
     mov     rdi, ST_TOTAL_BYTES
-    xor     esi, esi
+    call    mg_state_alloc_flags
     call    gpu_alloc
     test    rax, rax
     jz      .init_fail
@@ -3516,7 +3524,7 @@ q38_engine_init:
     cmp     dword [rel g_tp1_mode], 0
     je      .no_tp1_st_alloc
     mov     rdi, ST_TOTAL_BYTES
-    xor     esi, esi
+    call    mg_state_alloc_flags
     call    gpu_alloc
     test    rax, rax
     jz      .init_fail
@@ -3532,7 +3540,7 @@ q38_engine_init:
     jnz     .skip_kv_f16
 .alloc_kv_f16:
     mov     rdi, KV_TOTAL_BYTES
-    xor     esi, esi
+    call    mg_state_alloc_flags
     call    gpu_alloc
     test    rax, rax
     jz      .init_fail
@@ -3540,7 +3548,7 @@ q38_engine_init:
     cmp     dword [rel g_tp1_mode], 0
     je      .skip_kv_f16
     mov     rdi, KV_TOTAL_BYTES
-    xor     esi, esi
+    call    mg_state_alloc_flags
     call    gpu_alloc
     test    rax, rax
     jz      .init_fail
@@ -3553,7 +3561,7 @@ q38_engine_init:
     je      .no_kv_q8_alloc
     mov     rdi, [rel g_kv_q8_layer_bytes]
     shl     rdi, 4                              ; * 16 full-attn layers
-    xor     esi, esi
+    call    mg_state_alloc_flags
     call    gpu_alloc
     test    rax, rax
     jz      .init_fail
@@ -3562,7 +3570,7 @@ q38_engine_init:
     je      .no_kv_q8_alloc
     mov     rdi, [rel g_kv_q8_layer_bytes]
     shl     rdi, 4
-    xor     esi, esi
+    call    mg_state_alloc_flags
     call    gpu_alloc
     test    rax, rax
     jz      .init_fail
@@ -3572,7 +3580,7 @@ q38_engine_init:
     je      .no_kv_fp4_alloc
     mov     rdi, [rel g_kv_fp4_layer_bytes]
     shl     rdi, 4                              ; * 16 full-attn layers
-    xor     esi, esi
+    call    mg_state_alloc_flags
     call    gpu_alloc
     test    rax, rax
     jz      .init_fail
@@ -3582,7 +3590,7 @@ q38_engine_init:
     je      .no_kv_fp4_alloc
     mov     rdi, [rel g_kv_fp4_layer_bytes]
     shl     rdi, 4
-    xor     esi, esi
+    call    mg_state_alloc_flags
     call    gpu_alloc
     test    rax, rax
     jz      .init_fail
@@ -6942,6 +6950,9 @@ q38_engine_init:
     test    rax, rax
     js      .init_fail
 .skip_vis_tp1:
+    call    mg_vault_init
+    test    rax, rax
+    js      .init_fail
     call    q38_loop_init
     test    rax, rax
     js      .init_fail
@@ -9749,3 +9760,4 @@ section .text
 %include "serving_safety.inc"
 %include "serve_scale_runtime.inc"
 %include "tp1_engine.inc"
+%include "spec_sass_mindgit.inc"
