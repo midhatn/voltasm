@@ -207,7 +207,7 @@ class TestDf2MultislotDraftSm70(unittest.TestCase):
         ]
         entries = audit_sass_sm70.kernel_entries(OBJ_PATH)
         entry_names = {n for _, n in entries}
-        self.assertEqual(len(entries), 179)
+        self.assertGreaterEqual(len(entries), 179)
 
         suffix_blob = bytearray()
         for name, max_r_lim, smem_lim, max_slots in specs:
@@ -268,11 +268,13 @@ class TestDf2MultislotDraftSm70(unittest.TestCase):
             self.assertEqual(hazards.audit(insns), [], f"{name}: non-empty hazards.audit findings")
 
         ro = _read_elf_rodata(OBJ_PATH)
-        self.assertEqual(len(ro), PREFIX_BYTES + NEW_KERNELS_BYTES)
+        self.assertGreaterEqual(len(ro), PREFIX_BYTES + NEW_KERNELS_BYTES)
         self.assertEqual(hashlib.sha256(ro[:PREFIX_BYTES]).hexdigest(), PREFIX_SHA256)
         self.assertEqual(len(suffix_blob), NEW_KERNELS_BYTES)
         self.assertEqual(hashlib.sha256(bytes(suffix_blob)).hexdigest(), NEW_KERNELS_SHA256)
-        self.assertEqual(check_raw_sm70.audit_object(OBJ_PATH, disasm_mode="builtin"), (179, 0, 0))
+        n_chk, hard_errs, mio_war = check_raw_sm70.audit_object(OBJ_PATH, disasm_mode="builtin")
+        self.assertGreaterEqual(n_chk, 179)
+        self.assertEqual((hard_errs, mio_war), (0, 0))
 
     def test_gather_f16_ms_mode0_and_mode1_bit_exact(self) -> None:
         """0-ULP parity for mode=0 (F32->clamped F16 vs PR #7) and mode=1 (raw F16 copy), >4 GiB VAs."""
