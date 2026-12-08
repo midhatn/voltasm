@@ -3163,7 +3163,16 @@ q38_engine_init:
     cmp     dword [rel g_tp1_mode], 0
     je      .init_peer_tp2
     cmp     dword [rel g_nvl_vault_slots], 0
+    jne     .init_tp1_peer
+    cmp     dword [rel g_ssj_enabled], 0
+    jne     .init_tp1_peer
+    cmp     dword [rel g_spec_sass_enabled], 0
+    jne     .init_tp1_peer
+    cmp     qword [rel g_spec_sass_tune_path], 0
+    jne     .init_tp1_peer
+    cmp     dword [rel g_spec_sass_bench], 0
     je      .skip_peer_init
+.init_tp1_peer:
     mov     edi, [rel g_gpu_index]
     xor     edi, 1
     jmp     .do_peer_init
@@ -6958,6 +6967,12 @@ q38_engine_init:
     call    ssw_init
     test    rax, rax
     js      .init_fail
+    call    ssj_init
+    test    rax, rax
+    js      .init_fail
+    call    sse_init
+    test    rax, rax
+    js      .init_fail
     call    q38_loop_init
     test    rax, rax
     js      .init_fail
@@ -9769,3 +9784,5 @@ section .text
 %include "spec_sass_swap.inc"
 %include "spec_sass_legal.inc"
 %include "spec_sass_mutate.inc"
+%include "spec_sass_judge.inc"
+%include "spec_sass_evolve.inc"

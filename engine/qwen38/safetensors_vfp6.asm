@@ -76,6 +76,7 @@ default rel
 %define ST_GPU_ALLOC_CPU    2
 %define ST_GPU_ALLOC_LOW_VA 8
 %define ST_GPU_ALLOC_CACHED 32
+%define ST_GPU_ALLOC_PEER   64
 
 ; --- DIAMOND Quant Type IDs (matching kernels_diamond_vfp6_sm70.asm) ---
 %define QT_F32              0
@@ -214,6 +215,9 @@ extern gpu_wait_u64:weak
 extern g_gpu:weak
 extern g_gpu1:weak
 extern g_gpu_poisoned:weak
+extern g_peer_enabled:weak
+extern g_ssj_enabled:weak
+extern g_spec_sass_enabled:weak
 
 ; Public API
 global st_vfp6_load_dir
@@ -5568,6 +5572,25 @@ _st_upload_common:
     lea     r8, [rel st_slab_sz]
     mov     rdi, [r8 + rbp*8]
     xor     esi, esi
+    lea     rax, [rel g_peer_enabled]
+    test    rax, rax
+    jz      .up_sb_go
+    cmp     dword [rax], 0
+    je      .up_sb_go
+    lea     rax, [rel g_ssj_enabled]
+    test    rax, rax
+    jz      .up_sb_chk_ss
+    cmp     dword [rax], 0
+    jne     .up_sb_peer
+.up_sb_chk_ss:
+    lea     rax, [rel g_spec_sass_enabled]
+    test    rax, rax
+    jz      .up_sb_go
+    cmp     dword [rax], 0
+    je      .up_sb_go
+.up_sb_peer:
+    mov     esi, ST_GPU_ALLOC_PEER
+.up_sb_go:
     call    gpu_alloc
     test    rax, rax
     jz      .up_err

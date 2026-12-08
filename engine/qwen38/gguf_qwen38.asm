@@ -28,6 +28,7 @@ extern gg_tokenizer_init
 extern gpu_set_active, gpu_alloc, gpu_dma_copy
 extern q38_get_act_va, q38_predeq_tensor, q38_repack_tensor, q38_repack_lmhead_planar
 extern g_decode_raw, g_decode_compact, g_embed_host
+extern g_peer_enabled:weak, g_ssj_enabled:weak, g_spec_sass_enabled:weak
 
 ; Exports required by ../dense/tokenizer_gguf.asm and qwen38_engine.asm
 global g_ctx
@@ -99,6 +100,7 @@ global q38_gpu_layers, q38_gpu_embd, q38_gpu_out_norm, q38_gpu_lmhead
 %define GPU_ALLOC_CPU       2
 %define GPU_ALLOC_LOW_VA    8
 %define GPU_ALLOC_CACHED    32
+%define GPU_ALLOC_PEER      64
 
 %define STAGE_BYTES         (16 << 20)
 %define SLAB_MAX_BYTES      0xE0000000      ; Q11: 3.5 GiB max per slab (exact tail rounded to 2 MiB!)
@@ -1932,6 +1934,25 @@ q38_upload_weights:
     jge     .slab_done
     mov     rdi, [g_slab_sz + rbx*8]
     xor     esi, esi
+    lea     rax, [rel g_peer_enabled]
+    test    rax, rax
+    jz      .slab_alloc_go
+    cmp     dword [rax], 0
+    je      .slab_alloc_go
+    lea     rax, [rel g_ssj_enabled]
+    test    rax, rax
+    jz      .slab_chk_ss
+    cmp     dword [rax], 0
+    jne     .slab_peer
+.slab_chk_ss:
+    lea     rax, [rel g_spec_sass_enabled]
+    test    rax, rax
+    jz      .slab_alloc_go
+    cmp     dword [rax], 0
+    je      .slab_alloc_go
+.slab_peer:
+    mov     esi, GPU_ALLOC_PEER
+.slab_alloc_go:
     call    gpu_alloc
     test    rax, rax
     jz      .u_fail
