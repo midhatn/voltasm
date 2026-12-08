@@ -32,6 +32,7 @@ extern g_kv_q8, g_kv_fp16_force, g_max_seq, g_rope_fp64, g_kv_fp16_valid_end
 extern g_kv_fp16q, g_kv_fp4_nope, g_kv_k8v4, g_bench_pr7, q38_run_bench_pr7
 extern g_no_b1_qmd_trim
 extern g_tp1_mode, g_n_ranks, g_gpu_index
+extern g_nvl_vault_slots, g_nvl_vault_full, g_bench_nvl_vault, q38_run_bench_nvlink_vault
 extern g_kv_v_center_path, g_no_kv_v_center, g_kv_v_center_hash
 extern g_dlsa_enabled, g_dlsa_router_path, g_dlsa_min_seq
 extern g_dlsa_key_int8, g_dlsa_sal_scale_bits, g_dlsa_hash
@@ -74,7 +75,7 @@ extern q38_dump_gdn_state
 %endif
 
 section .rodata
-m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [--single-card] [--gpu N] [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--serve-slots 1..4] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-k8v4|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--attn-dlsa [path.safetensors]] [--attn-dlsa-min-seq N] [--attn-dlsa-key-fmt fp16|int8] [--dlsa-sal-scale F] [--no-b1-qmd-trim] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|1bit|1bit-512|1bit-1k|off] [--sam] [--spec auto|sam] [--ev-tau|--no-ev-tau] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
+m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [--single-card] [--gpu N] [--nvlink-vault [1..64]] [--nvlink-vault-full] [--bench-nvlink-vault] [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--serve-slots 1..4] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-k8v4|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--attn-dlsa [path.safetensors]] [--attn-dlsa-min-seq N] [--attn-dlsa-key-fmt fp16|int8] [--dlsa-sal-scale F] [--no-b1-qmd-trim] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|1bit|1bit-512|1bit-1k|off] [--sam] [--spec auto|sam] [--ev-tau|--no-ev-tau] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
 m_fl_help:  db "--help", 0
 m_fl_h:     db "-h", 0
 m_def_p:    db "The capital of France is", 0
@@ -190,6 +191,13 @@ m_fl_bv100: db "--bench-v100", 0
 m_fl_bpr7:  db "--bench-pr7", 0
 m_fl_scard: db "--single-card", 0
 m_fl_gpu:   db "--gpu", 0
+m_fl_nvlv:  db "--nvlink-vault", 0
+m_fl_nvlvf: db "--nvlink-vault-full", 0
+m_fl_bnvlv: db "--bench-nvlink-vault", 0
+m_err_nvlv_val:  db "[ERR] --nvlink-vault: expected slot count in 1..64", 10, 0
+m_err_nvlv_tp1:  db "[ERR] --nvlink-vault requires --single-card (TP=1 serving GPU + NVLink peer vault GPU)", 10, 0
+m_err_nvlvf_req: db "[ERR] --nvlink-vault-full requires --nvlink-vault", 10, 0
+m_err_bnvlv_req: db "[ERR] --bench-nvlink-vault requires --single-card --nvlink-vault", 10, 0
 m_err_gpu_val:   db "[ERR] --gpu: expected integer device index in 0..15", 10, 0
 m_err_gpu_need:  db "[ERR] --gpu requires --single-card", 10, 0
 m_err_tp1_df2:   db "[ERR] --single-card: --dflash2 is not supported yet in TP=1 mode", 10, 0
@@ -354,6 +362,9 @@ _start:
     mov     dword [rel g_n_ranks], 2
     mov     dword [rel g_gpu_index], 0
     mov     dword [rel cfg_gpu_explicit], 0
+    mov     dword [rel g_nvl_vault_slots], 0
+    mov     dword [rel g_nvl_vault_full], 0
+    mov     dword [rel g_bench_nvl_vault], 0
     mov     qword [rel g_kv_v_center_path], 0
     mov     qword [rel g_kv_v_center_hash], 0
     mov     dword [rel g_dlsa_enabled], 0
@@ -1658,7 +1669,7 @@ _start:
     lea     rsi, [rel m_fl_gpu]
     call    str_eq
     test    rax, rax
-    jz      .chk_dump_fl
+    jz      .chk_nvlv_fl
     inc     rbx
     cmp     rbx, r12
     jge     .bad_gpu_arg
@@ -1675,6 +1686,50 @@ _start:
     lea     rdi, [rel m_err_gpu_val]
     call    sys_write_str
     jmp     .die
+.chk_nvlv_fl:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_nvlv]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_nvlvf_fl
+    mov     dword [rel g_nvl_vault_slots], 8
+    lea     rax, [rbx + 1]
+    cmp     rax, r12
+    jge     .arg_next
+    mov     rdi, [r13 + rax*8]
+    movzx   ecx, byte [rdi]
+    cmp     cl, '-'
+    je      .arg_next
+    call    main_parse_u64_strict
+    test    edx, edx
+    jz      .bad_nvlv_arg
+    cmp     rax, 1
+    jb      .bad_nvlv_arg
+    cmp     rax, 64
+    ja      .bad_nvlv_arg
+    mov     [rel g_nvl_vault_slots], eax
+    inc     rbx
+    jmp     .arg_next
+.bad_nvlv_arg:
+    lea     rdi, [rel m_err_nvlv_val]
+    call    sys_write_str
+    jmp     .die
+.chk_nvlvf_fl:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_nvlvf]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_bnvlv_fl
+    mov     dword [rel g_nvl_vault_full], 1
+    jmp     .arg_next
+.chk_bnvlv_fl:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_bnvlv]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_dump_fl
+    mov     dword [rel g_bench_nvl_vault], 1
+    jmp     .arg_next
 .chk_dump_fl:
 %ifdef DUMP_DF2_TAPS
     mov     rdi, r14
@@ -1721,6 +1776,34 @@ _start:
     call    sys_write_str
     jmp     .die
 .gpu_req_ok:
+    ; Early fail-closed validation for --nvlink-vault / --nvlink-vault-full / --bench-nvlink-vault
+    cmp     dword [rel g_nvl_vault_full], 0
+    je      .nvlvf_ok
+    cmp     dword [rel g_nvl_vault_slots], 0
+    jne     .nvlvf_ok
+    lea     rdi, [rel m_err_nvlvf_req]
+    call    sys_write_str
+    jmp     .die
+.nvlvf_ok:
+    cmp     dword [rel g_bench_nvl_vault], 0
+    je      .bnvlv_ok
+    cmp     dword [rel g_tp1_mode], 0
+    je      .bnvlv_bad
+    cmp     dword [rel g_nvl_vault_slots], 0
+    jne     .bnvlv_ok
+.bnvlv_bad:
+    lea     rdi, [rel m_err_bnvlv_req]
+    call    sys_write_str
+    jmp     .die
+.bnvlv_ok:
+    cmp     dword [rel g_nvl_vault_slots], 0
+    je      .nvlv_tp1_ok
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .nvlv_tp1_ok
+    lea     rdi, [rel m_err_nvlv_tp1]
+    call    sys_write_str
+    jmp     .die
+.nvlv_tp1_ok:
     cmp     dword [rel g_tp1_mode], 0
     je      .tp1_cfg_ok
     cmp     qword [rel cfg_df2_path], 0
@@ -2198,8 +2281,18 @@ _start:
     jmp     .exit_ok
 .chk_bench_pr7_mode:
     cmp     dword [rel g_bench_pr7], 0
-    je      .no_pr4_modes
+    je      .chk_bench_nvlv_mode
     call    q38_run_bench_pr7
+    push    rax
+    call    q38_pr4_shutdown
+    pop     rax
+    test    eax, eax
+    js      .die
+    jmp     .exit_ok
+.chk_bench_nvlv_mode:
+    cmp     dword [rel g_bench_nvl_vault], 0
+    je      .no_pr4_modes
+    call    q38_run_bench_nvlink_vault
     push    rax
     call    q38_pr4_shutdown
     pop     rax
