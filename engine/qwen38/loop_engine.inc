@@ -2846,11 +2846,18 @@ lp_emit_one_layer:
 
     ; 1. Base QKV + Gate projections
     mov     rax, [rsp + 8]
-    cmp     dword [rax + SL_GDN_QKV*GSLOT_SIZE  + GSLOT_QTYPE], QT_VFP6_RD32
+    mov     ecx, [rax + SL_GDN_QKV*GSLOT_SIZE  + GSLOT_QTYPE]
+    cmp     ecx, [rax + SL_GDN_GATE*GSLOT_SIZE + GSLOT_QTYPE]
     jne     .el_gdn_qkv_unfused
-    cmp     dword [rax + SL_GDN_GATE*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
+    cmp     ecx, QT_VFP6_RD32
+    je      .el_gdn_qkv_vfp6
+    cmp     ecx, QT_I3G128_RD32
     jne     .el_gdn_qkv_unfused
+    EMIT_Q  k_gemv_bn8_i3g128_bm32_multi_sm70, 256, 1, 256, 64, 0x2400
+    jmp     .el_gdn_qkv_cbuf
+.el_gdn_qkv_vfp6:
     EMIT_Q  k_gemv_bn8_vfp6_bm32_multi_sm70, 256, 1, 256, 64, 0x2400
+.el_gdn_qkv_cbuf:
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_BUFA_OFF]
     mov     [rdx + 0x160], r8
@@ -3205,13 +3212,20 @@ lp_emit_one_layer:
 .el_fa:
     ; 1. Base Q, K, V projections
     mov     rax, [rsp + 8]
-    cmp     dword [rax + SL_ATT_Q*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
+    mov     ecx, [rax + SL_ATT_Q*GSLOT_SIZE + GSLOT_QTYPE]
+    cmp     ecx, [rax + SL_ATT_K*GSLOT_SIZE + GSLOT_QTYPE]
     jne     .el_att_unfused
-    cmp     dword [rax + SL_ATT_K*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
+    cmp     ecx, [rax + SL_ATT_V*GSLOT_SIZE + GSLOT_QTYPE]
     jne     .el_att_unfused
-    cmp     dword [rax + SL_ATT_V*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
+    cmp     ecx, QT_VFP6_RD32
+    je      .el_att_qkv_vfp6
+    cmp     ecx, QT_I3G128_RD32
     jne     .el_att_unfused
+    EMIT_Q  k_gemv_bn8_i3g128_bm32_multi_sm70, 224, 1, 256, 64, 0x2400
+    jmp     .el_att_qkv_cbuf
+.el_att_qkv_vfp6:
     EMIT_Q  k_gemv_bn8_vfp6_bm32_multi_sm70, 224, 1, 256, 64, 0x2400
+.el_att_qkv_cbuf:
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_BUFA_OFF]
     mov     [rdx + 0x160], r8
@@ -3625,13 +3639,20 @@ lp_emit_one_layer:
     cmp     dword [rsp + 36], 0
     jne     .el_mlp_unfused
 
-    ; Non-LoRA layer: use fused Diamond VFP6 SwiGLU if available, else unfused
+    ; Non-LoRA layer: use fused Diamond VFP6 / I3G128 SwiGLU if available, else unfused
     mov     rdi, [rsp + 8]
-    cmp     dword [rdi + SL_FFN_GATE*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
+    mov     ecx, [rdi + SL_FFN_GATE*GSLOT_SIZE + GSLOT_QTYPE]
+    cmp     ecx, [rdi + SL_FFN_UP*GSLOT_SIZE   + GSLOT_QTYPE]
     jne     .el_mlp_unfused
-    cmp     dword [rdi + SL_FFN_UP*GSLOT_SIZE   + GSLOT_QTYPE], QT_VFP6_RD32
+    cmp     ecx, QT_VFP6_RD32
+    je      .el_mlp_vfp6
+    cmp     ecx, QT_I3G128_RD32
     jne     .el_mlp_unfused
+    EMIT_Q  k_gemv_bn8_ffn_swiglu_i3g128_sm70, (FFN_LOCAL / 16), 1, 256, 64, 0x2400
+    jmp     .el_mlp_cbuf
+.el_mlp_vfp6:
     EMIT_Q  k_gemv_bn8_ffn_swiglu_vfp6_sm70, (FFN_LOCAL / 16), 1, 256, 64, 0x2400
+.el_mlp_cbuf:
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_BUFA_OFF]
     mov     [rdx + 0x160], r8                   ; out_f16_va = ACT_BUFA_OFF (disjoint from ACT_XF16_OFF!)

@@ -61,6 +61,7 @@ sass_kernels_start:
 %include "kernels_diamond_v3_sm70.asm"
 %include "kernels_lmhead_1bit_sm70.asm"
 %include "kernels_diamond_v3_fast_sm70.asm"
+%include "kernels_diamond_v3_decode_sm70.asm"
 
 S_PAD_256
 sass_kernels_end:
