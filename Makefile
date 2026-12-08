@@ -46,7 +46,8 @@ KERNEL_SRCS := \
 	engine/kernels/kernels_dlsa_sm70.asm \
 	engine/kernels/kernels_df2_multislot_sm70.asm \
 	engine/kernels/kernels_kv_k8v4_sm70.asm \
-	engine/kernels/kernels_diamond_v3_sm70.asm
+	engine/kernels/kernels_diamond_v3_sm70.asm \
+	engine/kernels/kernels_lmhead_1bit_sm70.asm
 
 COMMON_OBJS := \
 	$(BUILD)/nvrm.o \
@@ -172,7 +173,8 @@ EMU_CI_TESTS := \
 	tests/test_gdn_fp32_decay.py \
 	tests/test_prefill_lmhead_skip.py \
 	tests/test_df2_multislot_draft_sm70.py \
-	tests/test_kv_k8v4_sm70.py
+	tests/test_kv_k8v4_sm70.py \
+	tests/test_lmhead_1bit_sm70.py
 
 # Auto-discover all non-emu-ci tests so CORE_TESTS + EMU_CI_TESTS partitions tests/test_*.py with 0 duplicates.
 CORE_TESTS := $(sort $(filter-out $(EMU_CI_TESTS),$(wildcard tests/test_*.py)))

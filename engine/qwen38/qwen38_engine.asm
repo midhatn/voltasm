@@ -154,6 +154,10 @@ extern k_vit_bias_res_add_sm70, k_vit_merger_gelu_erf_sm70, k_mrope_3d_interleav
 extern k_gemv_bn16_hmma_vfp6_sm70, k_gemv_bn16_hmma_i8g64_sm70
 extern k_gemv_bn16_hmma_vfp6_pipe_sm70, k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70
 extern k_gemv_bn32_hmma_vfp6_sm70, k_gemv_bn32_hmma_i8g64_sm70
+extern k_lmh_1bit_build_mu_sm70, k_lmh_1bit_build_index_sm70
+extern k_lmh_1bit_quant_q_sm70, k_lmh_1bit_scan_q2_sm70
+extern k_lmh_1bit_part_topk_sm70, k_lmh_1bit_bsearch_sel_sm70
+extern k_lmh_1bit_rerank_i8g64_sm70, k_lmh_1bit_top16_sm70
 
 global q38_engine_init
 global q38_engine_reset
@@ -3576,6 +3580,11 @@ q38_engine_init:
 
     ; Optional DFlash2 Pre-RoPE int8 Far-KV archive allocation (0 B when off; fail-closed on OOM)
     call    q38_df2_far_init
+    test    rax, rax
+    js      .init_fail
+
+    ; Optional --frspec 1bit / 1bit-1k on-GPU 1-bit lm_head shortlist index (0 B when off)
+    call    q38_df2_lmh_1bit_init
     test    rax, rax
     js      .init_fail
 

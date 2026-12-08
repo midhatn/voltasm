@@ -271,6 +271,14 @@ jspec_check_vram_admission:
     add     r11, 256
     add     rax, r11
 
+%ifndef JSPEC_PURE_ONLY
+    ; Optional --frspec 1bit / 1bit-1k persistent index (+78 MiB/GPU 2 MiB-aligned)
+    cmp     dword [rel g_lmh_1bit_kg], 0
+    je      .jva_no_1bit
+    add     rax, LMH1B_ALLOC_BYTES
+.jva_no_1bit:
+%endif
+
     ; Output ceil(total / 1 MiB) if caller provided pointer
     test    r9, r9
     jz      .jva_no_out
@@ -3307,6 +3315,9 @@ jspec_df2_ms_build_graph:
     add     rsp, 16
 
 .jmb_lmh:
+    ; Optional multilingual 1-bit shortlist (--frspec 1bit / 1bit-1k; 6 QMDs, <= 95/96 arena cap!)
+    cmp     dword [rel g_lmh_1bit_active], 0
+    jne     .jmb_lmh_1bit
     ; 2C.3 lm_head (INT8 g=64 BN=16 HMMA.884 -> G_WF16_VA [n_mask, m_base] f32)
     mov     r14d, [rsp + 12]                ; m_base
     mov     eax, r14d
@@ -3403,7 +3414,146 @@ jspec_df2_ms_build_graph:
     mov     [rdx + 0x1a4], eax              ; vocab_off
     mov     [rdx + 0x1a8], r14d             ; base_stride = m_base
     mov     dword [rdx + 0x1ac], 512        ; supp_stride = 512
+    jmp     .jmb_bar1
 
+.jmb_lmh_1bit:
+    ; 2C.3-1bit: 6-QMD batched multi-slot 1-bit shortlist chain (n_mask <= 16, 1 QMD scan via grid.y!)
+    mov     r14d, [rel g_lmh_1bit_kg]       ; 256 or 512
+    mov     eax, [rsp + 8]                  ; n_mask (1..16)
+    DF2MS_Q k_lmh_1bit_quant_q_sm70, eax, 1, 256, 48, 0x5100
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_QBIN_OFF
+    mov     [rdx + 0x160], r8
+    mov     r8, [r12 + G_ACT_VA]
+    add     r8, DF2MS_MASK_XF16_OFF
+    mov     [rdx + 0x168], r8
+    mov     dword [rdx + 0x170], DIM
+    mov     eax, [rsp + 8]
+    mov     [rdx + 0x174], eax
+    mov     dword [rdx + 0x178], 0
+
+    ; scan_q2: grid_x = 485, grid_y = ceil(n_mask / 7) in {1, 2, 3} -> ALWAYS 1 QMD!
+    mov     eax, [rsp + 8]
+    mov     ecx, 1
+    cmp     eax, 7
+    jbe     .jmb_1b_gy_ok
+    mov     ecx, 2
+    cmp     eax, 14
+    jbe     .jmb_1b_gy_ok
+    mov     ecx, 3
+.jmb_1b_gy_ok:
+    mov     edx, LMH1B_SCAN_GRID_X
+    mov     r8d, 256
+    mov     r9d, 64
+    push    qword 0x2400
+    lea     rsi, [rel k_lmh_1bit_scan_q2_sm70]
+    call    jspec_df2_ms_emit_qmd
+    add     rsp, 8
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_ORD15_OFF
+    mov     [rdx + 0x160], r8
+    lea     r9, [rel g_lmh_1bit_va]
+    mov     r8, [r9 + r13*8]
+    mov     [rdx + 0x168], r8
+    add     r8, LMH1B_RN_OFF
+    mov     [rdx + 0x170], r8
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_QBIN_OFF
+    mov     [rdx + 0x178], r8
+    mov     dword [rdx + 0x180], LMH1B_M_TILES
+    mov     dword [rdx + 0x184], LMH1B_K_CHUNKS
+    mov     eax, [rsp + 8]
+    mov     [rdx + 0x188], eax
+
+    ; part_topk: grid = (80, n_mask)
+    mov     eax, [rsp + 8]
+    DF2MS_Q k_lmh_1bit_part_topk_sm70, LMH1B_PART_GRID_X, eax, 256, 48, 0
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_PCAND_OFF
+    mov     [rdx + 0x160], r8
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_ORD15_OFF
+    mov     [rdx + 0x168], r8
+    mov     dword [rdx + 0x170], VOCAB_HALF
+    mov     dword [rdx + 0x174], LMH1B_PART_GRID_X
+    mov     eax, [rsp + 8]
+    mov     [rdx + 0x178], eax
+
+    ; bsearch_sel: grid = (n_mask, 1)
+    mov     eax, [rsp + 8]
+    DF2MS_Q k_lmh_1bit_bsearch_sel_sm70, eax, 1, 256, 48, 0x100
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_IDX_OFF
+    mov     [rdx + 0x160], r8
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_PCAND_OFF
+    mov     [rdx + 0x168], r8
+    mov     dword [rdx + 0x170], LMH1B_PART_NCAND
+    mov     [rdx + 0x174], r14d
+    mov     eax, [rsp + 8]
+    mov     [rdx + 0x178], eax
+
+    ; rerank_i8g64: grid = (ceil(kg/4), n_mask), blk = 32, regs = 64, smem = 0
+    mov     edx, r14d
+    add     edx, 3
+    shr     edx, 2
+    mov     ecx, [rsp + 8]
+    mov     r8d, 32
+    mov     r9d, 64
+    push    qword 0
+    lea     rsi, [rel k_lmh_1bit_rerank_i8g64_sm70]
+    call    jspec_df2_ms_emit_qmd
+    add     rsp, 8
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_LOGITS_OFF
+    mov     [rdx + 0x160], r8
+    mov     rcx, r13
+    shl     rcx, 4
+    lea     r9, [rel q38_gpu_lmhead]
+    mov     r8, [r9 + rcx + GSLOT_VA]
+    mov     [rdx + 0x168], r8
+    mov     r8, [r12 + G_ACT_VA]
+    add     r8, DF2MS_MASK_XF16_OFF
+    mov     [rdx + 0x170], r8
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_IDX_OFF
+    mov     [rdx + 0x178], r8
+    mov     dword [rdx + 0x180], DIM
+    mov     [rdx + 0x184], r14d
+    mov     eax, [rsp + 8]
+    mov     [rdx + 0x188], eax
+    mov     dword [rdx + 0x18c], VOCAB_HALF
+
+    ; top16: grid = (n_mask, 1) -> PEER_DF2_Q19_T16_{VAL,ID}_OFF (canonical IDs!)
+    mov     eax, [rsp + 8]
+    DF2MS_Q k_lmh_1bit_top16_sm70, eax, 1, 256, 48, 0x400
+    mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
+    mov     r8, [r12 + G_PEER_VA]
+    add     r8, PEER_DF2_Q19_T16_VAL_OFF
+    mov     [rdx + 0x160], r8
+    mov     r8, [r12 + G_PEER_VA]
+    add     r8, PEER_DF2_Q19_T16_ID_OFF
+    mov     [rdx + 0x168], r8
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_LOGITS_OFF
+    mov     [rdx + 0x170], r8
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_IDX_OFF
+    mov     [rdx + 0x178], r8
+    mov     rcx, r13
+    shl     rcx, 4
+    lea     r8, [rel st_gpu_perm_lut]
+    mov     r8, [r8 + rcx + GSLOT_VA]
+    mov     [rdx + 0x180], r8
+    mov     [rdx + 0x188], r14d
+    mov     eax, [rsp + 8]
+    mov     [rdx + 0x18c], eax
+    mov     eax, r13d
+    imul    eax, VOCAB_HALF
+    mov     [rdx + 0x190], eax
+    mov     dword [rdx + 0x194], VOCAB_HALF
+
+.jmb_bar1:
     ; 2C.6 NVLink barrier #1 (reuses monotonic PEER_DF2_SEL_SYNC_OFF / STEP_OFF)
     DF2MS_Q k_nvlink_barrier_only, 1, 1, 32, 32, 0x400
     mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
@@ -3622,14 +3772,18 @@ jspec_try_batched_draft:
     mov     eax, VOCAB_HALF
     xor     r8d, r8d
     cmp     qword [rel st_gpu_perm_lut + GSLOT_VA], 0
-    je      .jtb_m_ok
+    je      .jtb_chk_1bit
     mov     r8d, 1
     mov     r9d, [rel g_frspec_m]
     cmp     r9d, 0
-    jle     .jtb_m_ok
+    jle     .jtb_chk_1bit
     cmp     r9d, VOCAB_HALF
-    jae     .jtb_m_ok
+    jae     .jtb_chk_1bit
     mov     eax, r9d
+.jtb_chk_1bit:
+    cmp     dword [rel g_lmh_1bit_active], 0
+    je      .jtb_m_ok
+    mov     eax, [rel g_lmh_1bit_kg]
 .jtb_m_ok:
     test    eax, 31
     jnz     .jtb_fb
@@ -3734,6 +3888,10 @@ jspec_try_batched_draft:
     mov     ecx, [rsp + 52]
     shl     ecx, 5
     or      eax, ecx
+    cmp     dword [rel g_lmh_1bit_active], 0
+    je      .jtb_ck_no1b
+    or      eax, (1 << 6)
+.jtb_ck_no1b:
     mov     ecx, [rsp + 32]
     shl     ecx, 8
     or      eax, ecx

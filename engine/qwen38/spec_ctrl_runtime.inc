@@ -40,7 +40,7 @@
 extern st_frspec_pre_sharded
 global g_vfp6_dir, g_tok_gguf_path, g_prompt_ids_str
 global g_kv_q8, g_kv_fp16_force, g_max_seq, g_rope_fp64
-global g_frspec_m, g_sam_enabled, g_sam_min_len, g_spec_auto
+global g_frspec_m, g_lmh_1bit_kg, g_sam_enabled, g_sam_min_len, g_spec_auto
 global g_embed_host, g_df2_fp8, g_gdn_rank1
 global g_rope_sin_off, g_rope_invf_off, g_kv_q8_layer_bytes, g_kv_fp16_valid_end
 global g_sam_steps, g_sam_acc_total, g_sam_draft_toks, g_plain_steps
@@ -91,6 +91,7 @@ g_kv_fp16_force:    resd 1              ; 1 = user explicitly passed --kv-fp16
 g_max_seq:          resd 1              ; default 4096, up to 262144 with --kv-q8
 g_rope_fp64:        resd 1              ; 1 = k_rope64_mod_fp64_sm70 Mode B
 g_frspec_m:         resd 1              ; 0=auto, 16384=32k, 32768=64k, -1=off
+g_lmh_1bit_kg:      resd 1              ; 0=off, 256=--frspec 1bit (512 tot), 512=--frspec 1bit-1k (1024 tot)
 g_sam_enabled:      resd 1              ; 1 = M8-SAM Phase-A enabled
 g_sam_min_len:      resd 1              ; default 10 (--sam-min-len N)
 g_spec_auto:        resd 1              ; 1 = Top7LmsCtrl NLMS + SAM + DFlash2(k=7)

@@ -430,11 +430,15 @@ q38_check_host_ram_and_auto_embed:
     cmp     ecx, 16384
     jne     .cae_chk_df2r32
     add     rax, (88 << 20)
-    jmp     .cae_sc_bat
+    jmp     .cae_chk_lmh1b
 .cae_chk_df2r32:
     cmp     ecx, 32768
-    jne     .cae_sc_bat
+    jne     .cae_chk_lmh1b
     add     rax, (174 << 20)
+.cae_chk_lmh1b:
+    cmp     dword [rel g_lmh_1bit_kg], 0
+    je      .cae_sc_bat
+    add     rax, LMH1B_ALLOC_BYTES
 .cae_sc_bat:
     mov     edx, r14d
     dec     edx
