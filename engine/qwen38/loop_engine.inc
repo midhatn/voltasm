@@ -225,6 +225,8 @@ msg_lp_man_err:  db "[loop] ERROR: failed to parse loop adapter manifest!", 10, 
 msg_lp_key_err:  db "[loop] ERROR: missing required adapter tensor key: ", 0
 msg_lp_vram_err: db "[loop] ERROR: failed to allocate Dual-V100 loop VRAM!", 10, 0
 msg_lp_qmd_err:  db "[loop] ERROR: looped QMD graph exceeded MAX_LOOP_QMDS!", 10, 0
+msg_lp_zero_warn:  db "[loop] WARNING: adapter weights are all-zero (untrained sidecar); skipping loop injection (0 extra VRAM)", 10, 0
+msg_lp_zero_bench: db "[loop] WARNING: adapter weights are all-zero (--bench-loop active; proceeding for timing only)", 10, 0
 msg_lp_ok_a:     db "[loop] Project Diamond-Loop ready: T=", 0
 msg_lp_ok_b:     db " (T_max=", 0
 msg_lp_ok_c:     db ", keys=", 0
@@ -5054,6 +5056,39 @@ q38_loop_init:
     call    lp_parse_manifest
     test    eax, eax
     js      .li_man_err
+
+    ; 3b. Untrained-sidecar zero-norm guard: skip injection (0 extra VRAM) if every
+    ;     parsed tensor has zero magnitude (+0.0 / -0.0).
+    mov     r12d, [rel g_loop_n_tensors]
+    lea     r13, [rel g_loop_tensors]
+    xor     ebx, ebx
+.li_zn_lp:
+    cmp     ebx, r12d
+    jge     .li_zn_allzero
+    mov     rdi, [r13 + LPT_DATA_PTR]
+    mov     rsi, [r13 + LPT_NBYTES]
+    mov     edx, [r13 + LPT_DTYPE]
+    call    loop_tensor_is_zero
+    test    eax, eax
+    jz      .li_zn_trained
+    add     r13, LPT_SIZE
+    inc     ebx
+    jmp     .li_zn_lp
+.li_zn_allzero:
+    cmp     dword [rel g_bench_loop], 0
+    jne     .li_zn_bench
+    lea     rdi, [rel msg_lp_zero_warn]
+    call    sys_write_str
+    lea     rdi, [rel g_loop_laf]
+    call    loop_adapter_close
+    mov     dword [rel g_loop_active], 0
+    mov     qword [rel g_loop_weight_bytes], 0
+    mov     qword [rel g_loop_state_bytes], 0
+    jmp     .li_noop
+.li_zn_bench:
+    lea     rdi, [rel msg_lp_zero_bench]
+    call    sys_write_str
+.li_zn_trained:
 
     ; 4. Clamp requested g_loop_t to [1..4]
     mov     eax, [rel g_loop_t]

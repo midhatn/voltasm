@@ -498,6 +498,7 @@ global loop_treewy_build_plan
 global loop_deepconf_init
 global loop_deepconf_update
 global loop_self_certainty_f32
+global loop_tensor_is_zero
 
 ; ============================================================================
 ; 1. AdaptiveDepthController Configuration, Reset & Think-Tag Streaming Parser
@@ -4377,6 +4378,84 @@ loop_self_certainty_f32:
 .sc_inv:
     mov     eax, LOOP_ERR_INVALID
     jmp     .sc_ret
+
+; int loop_tensor_is_zero(const void *ptr [rdi], u64 nbytes [rsi], u32 dtype [edx]) -> eax
+; Returns 1 if every element in [ptr, ptr+nbytes) has zero magnitude (treating both
+; +0.0 and -0.0 as zero for dtype 0=F32, 1=F16, 2=BF16; raw zero bytes otherwise),
+; or 0 on the first non-zero element. Returns 1 for NULL or nbytes == 0.
+loop_tensor_is_zero:
+    test    rdi, rdi
+    jz      .tz_yes
+    test    rsi, rsi
+    jz      .tz_yes
+    test    edx, edx
+    jz      .tz_f32
+    cmp     edx, 1
+    je      .tz_f16
+    cmp     edx, 2
+    je      .tz_f16
+.tz_raw8:
+    cmp     rsi, 8
+    jb      .tz_tail
+    cmp     qword [rdi], 0
+    jne     .tz_no
+    add     rdi, 8
+    sub     rsi, 8
+    jmp     .tz_raw8
+.tz_f32:
+    mov     r8, 0x7fffffff7fffffff
+.tz_f32_8:
+    cmp     rsi, 8
+    jb      .tz_f32_4
+    mov     rax, [rdi]
+    test    rax, r8
+    jnz     .tz_no
+    add     rdi, 8
+    sub     rsi, 8
+    jmp     .tz_f32_8
+.tz_f32_4:
+    cmp     rsi, 4
+    jb      .tz_tail
+    mov     eax, [rdi]
+    test    eax, 0x7fffffff
+    jnz     .tz_no
+    add     rdi, 4
+    sub     rsi, 4
+    jmp     .tz_tail
+.tz_f16:
+    mov     r8, 0x7fff7fff7fff7fff
+.tz_f16_8:
+    cmp     rsi, 8
+    jb      .tz_f16_2
+    mov     rax, [rdi]
+    test    rax, r8
+    jnz     .tz_no
+    add     rdi, 8
+    sub     rsi, 8
+    jmp     .tz_f16_8
+.tz_f16_2:
+    cmp     rsi, 2
+    jb      .tz_tail
+    movzx   eax, word [rdi]
+    test    eax, 0x7fff
+    jnz     .tz_no
+    add     rdi, 2
+    sub     rsi, 2
+    jmp     .tz_f16_2
+.tz_tail:
+    test    rsi, rsi
+    jz      .tz_yes
+    cmp     byte [rdi], 0
+    jne     .tz_no
+    inc     rdi
+    dec     rsi
+    jmp     .tz_tail
+.tz_yes:
+    mov     eax, 1
+    ret
+.tz_no:
+    xor     eax, eax
+    ret
 
 section .note.GNU-stack noalloc noexec nowrite progbits
 section .text

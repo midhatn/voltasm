@@ -309,6 +309,7 @@ global gpu_submit_copy, gpu_wait_u64, g_gpu, g_gpu1, g_gpu_poisoned
 %define SYS_write           1
 %define SYS_close           3
 %define SYS_mmap            9
+%define SYS_nanosleep       35
 %define SYS_getdents64      217
 %define SYS_exit_group      231
 %define SYS_openat          257
@@ -1158,7 +1159,26 @@ _start:
 .skip_up:
     mov     qword [rel rc_up], -99
 .chk_th:
+    ; Linux clears CLONE_CHILD_CLEARTID in mm_release() slightly before
+    ; exit_notify() decrements signal->nr_threads; poll /proc/self/status
+    ; in 1 ms steps (up to 200 ms) only if rax > 1.
+    mov     ebx, 200
+.chk_th_lp:
     call    read_threads
+    cmp     rax, 1
+    jle     .chk_th_done
+    dec     ebx
+    jz      .chk_th_done
+    sub     rsp, 16
+    mov     qword [rsp + 0], 0                  ; tv_sec = 0
+    mov     qword [rsp + 8], 1000000            ; tv_nsec = 1 ms
+    mov     rdi, rsp
+    xor     esi, esi
+    mov     eax, SYS_nanosleep
+    syscall
+    add     rsp, 16
+    jmp     .chk_th_lp
+.chk_th_done:
     mov     [rel threads_after], rax
 
     ; Callee-saved GPR canaries around st_vfp6_close
