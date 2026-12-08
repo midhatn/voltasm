@@ -2694,12 +2694,17 @@ vis_splice_chunk_both:
     mov     eax, [rel q38_gpu_embd + GSLOT_QTYPE]
     cmp     eax, QT_I8G64_RD32
     je      .vsb_ek_i8
+    cmp     eax, QT_I4G64_RD32
+    je      .vsb_ek_i4
     cmp     eax, QT_F16
     je      .vsb_ek_f16
     lea     rsi, [rel k_embed_q4_k_batch_q38]
     jmp     .vsb_ek_go
 .vsb_ek_i8:
     lea     rsi, [rel k_embed_i8g64_batch_q38]
+    jmp     .vsb_ek_go
+.vsb_ek_i4:
+    lea     rsi, [rel k_embed_i4g64_batch_q38]
     jmp     .vsb_ek_go
 .vsb_ek_f16:
     lea     rsi, [rel k_embed_f16_batch_q38]

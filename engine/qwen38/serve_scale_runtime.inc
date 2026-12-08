@@ -3304,6 +3304,8 @@ pbt_emit_bn_gemm:
     ja      .pbg_bn32
     cmp     ebx, QT_I8G64_RD32
     je      .pbg_16_i8
+    cmp     ebx, QT_I3G128_RD32
+    je      .pbg_16_i3
 %ifdef BN16_LEGACY
     ; Legacy un-pipelined BN=16 VFP6 (A/B compile-time fallback): regs=64, smem=0x4000
     mov     r14d, 64
@@ -3329,15 +3331,24 @@ pbt_emit_bn_gemm:
     mov     r14d, 64
     lea     rsi, [rel k_gemv_bn16_hmma_i8g64_sm70]
     jmp     .pbg_go
+.pbg_16_i3:
+    mov     r14d, 64
+    lea     rsi, [rel k_gemv_bn16_hmma_i3g128_sm70]
+    jmp     .pbg_go
 .pbg_bn32:
     ; BN=32: regs=80, smem=0x4000
     mov     r14d, 80
     cmp     ebx, QT_I8G64_RD32
     je      .pbg_32_i8
+    cmp     ebx, QT_I3G128_RD32
+    je      .pbg_32_i3
     lea     rsi, [rel k_gemv_bn32_hmma_vfp6_sm70]
     jmp     .pbg_go
 .pbg_32_i8:
     lea     rsi, [rel k_gemv_bn32_hmma_i8g64_sm70]
+    jmp     .pbg_go
+.pbg_32_i3:
+    lea     rsi, [rel k_gemv_bn32_hmma_i3g128_sm70]
 .pbg_go:
     mov     edx, [rsp + 24]
     shr     edx, 5                          ; grid_x = M / 32
@@ -3457,8 +3468,13 @@ pbt_build_graph:
     mov     eax, [rel q38_gpu_embd + GSLOT_QTYPE]
     lea     rsi, [rel k_embed_q4_k_batch_q38]
     cmp     eax, QT_I8G64_RD32
-    jne     .pbg_e_f16
+    jne     .pbg_e_i4
     lea     rsi, [rel k_embed_i8g64_batch_q38]
+    jmp     .pbg_e_go
+.pbg_e_i4:
+    cmp     eax, QT_I4G64_RD32
+    jne     .pbg_e_f16
+    lea     rsi, [rel k_embed_i4g64_batch_q38]
     jmp     .pbg_e_go
 .pbg_e_f16:
     cmp     eax, QT_F16

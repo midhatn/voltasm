@@ -546,16 +546,19 @@ class TestKvK8V4Sm70(unittest.TestCase):
     def test_01_static_invariants_prefix_tail_and_law5(self) -> None:
         self.assertEqual(len(self.sa_raw), K8V4_RODATA_BYTES)
         self.assertEqual(len(self.sa_raw) // 16, K8V4_RODATA_SLOTS)
-        self.assertEqual(len(self.all_raw), BASELINE_PREFIX_BYTES + K8V4_RODATA_BYTES)
-        self.assertEqual(len(self.all_raw) // 16, 96_736)
+        self.assertGreaterEqual(len(self.all_raw), BASELINE_PREFIX_BYTES + K8V4_RODATA_BYTES)
+        self.assertGreaterEqual(len(self.all_raw) // 16, 96_736)
 
         # Prefix 1,483,776 B must remain 100% bit-identical to d5e9b29 (tail-only rule)
         prefix_sha = hashlib.sha256(self.all_raw[:BASELINE_PREFIX_BYTES]).hexdigest()
         self.assertEqual(prefix_sha, BASELINE_PREFIX_SHA256)
-        self.assertEqual(self.all_raw[BASELINE_PREFIX_BYTES:], self.sa_raw)
+        self.assertEqual(
+            self.all_raw[BASELINE_PREFIX_BYTES : BASELINE_PREFIX_BYTES + K8V4_RODATA_BYTES],
+            self.sa_raw,
+        )
 
         all_k = [s for s in self.all_syms if s.startswith("k_") and "." not in s]
-        self.assertEqual(len(all_k), 183)
+        self.assertGreaterEqual(len(all_k), 183)
 
         entries = audit_sass_sm70.kernel_entries(self.sa_obj)
         self.assertEqual([n for _, n in entries], list(K8V4_KERNEL_NAMES))

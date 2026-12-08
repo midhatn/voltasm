@@ -83,6 +83,8 @@ default rel
 %define QT_VFP6_RD32        120         ; 6,400 B per [32 x 256] tile (6.250 bpw)
 %define QT_I8G64_RD32       121         ; 8,448 B per [32 x 256] tile (8.250 bpw)
 %define QT_U32_LUT          122         ; perm_to_vocab u32[vocab_size]
+%define QT_I3G128_RD32      124         ; 3,200 B per [32 x 256] tile (3.125 bpw, g=128)
+%define QT_I4G64_RD32       125         ; 4,352 B per [32 x 256] tile (4.250 bpw, g=64)
 
 ; --- Safetensors dtype enum ---
 %define ST_DT_UNKNOWN       0
@@ -225,7 +227,7 @@ global st_gpu_layers, st_gpu_embd, st_gpu_out_norm, st_gpu_lmhead, st_gpu_perm_l
 global st_tensors
 global st_perm_host_ptr
 global st_frspec_pre_sharded
-global g_vfp6_i8g64_v2, g_vfp6_i8g64_offset_bin, g_vfp6_meta_err
+global g_vfp6_i8g64_v2, g_vfp6_i8g64_offset_bin, g_vfp6_meta_err, g_vfp6_v3
 global st_parse_kv_v_center_file
 global st_parse_dlsa_router_file
 global dlsa_compute_vram_layout
@@ -241,6 +243,7 @@ s_metadata:     db "__metadata__", 0
 s_fmt_ver:      db "format_version", 0
 s_vfp6_v1:      db "diamond-vfp6-v1", 0
 s_vfp6_v2:      db "diamond-vfp6-v2", 0
+s_vfp6_v3:      db "diamond-vfp6-v3", 0
 s_sc_shift:     db "i8g64_scale_shift", 0
 s_off_bin:      db "i8g64_v2_offset_binary", 0
 s_k_dtype:      db "dtype", 0
@@ -324,6 +327,8 @@ s_suf_qweight:  db ".qweight", 0
 s_suf_scales:   db ".scales", 0
 s_suf_vfp6:     db ".vfp6", 0
 s_suf_i8g64:    db ".i8g64", 0
+s_suf_i3g128:   db ".i3g128", 0
+s_suf_i4g64:    db ".i4g64", 0
 
 ; Prefixes
 s_pfx_blk:      db "blk.", 0
@@ -444,10 +449,11 @@ st_gpu_lmhead:      resb (2 * GSLOT_SIZE)
 st_gpu_perm_lut:    resb (2 * GSLOT_SIZE)
 st_gpu_layers:      resb (2 * 64 * GLAYER_STRIDE)
 st_perm_host_ptr:   resq 1
-g_vfp6_i8g64_v2:        resd 1          ; 0 = diamond-vfp6-v1, 1 = diamond-vfp6-v2 (0x4800/-9.0h)
+g_vfp6_i8g64_v2:        resd 1          ; 0 = diamond-vfp6-v1, 1 = diamond-vfp6-v2/v3 (0x4800/-9.0h)
 g_vfp6_i8g64_offset_bin: resd 1         ; 1 = i8g64 weights already offset-binary uint8(q+128)
 g_vfp6_meta_err:        resd 1          ; 0 = ok, 1 = bad format_version, 2 = bad scale_shift, 3 = bad offset_binary
-st_meta_fmt_seen:       resd 1          ; 0 = unset, 1 = v1, 2 = v2
+g_vfp6_v3:              resd 1          ; 1 = diamond-vfp6-v3 mixed INT3 g=128 + V100-FP6 hybrid
+st_meta_fmt_seen:       resd 1          ; 0 = unset, 1 = v1, 2 = v2, 3 = v3
 st_meta_shift_seen:     resd 1          ; 0 = unset, 1 = 1.0, 2 = 128.0
 st_meta_offbin_seen:    resd 1          ; 0 = unset, 1 = "0", 2 = "1"
 alignb 8
@@ -1061,9 +1067,27 @@ _st_classify_record:
     lea     rsi, [rel s_suf_i8g64]
     call    _st_ends_with
     test    eax, eax
-    jz      .cl_nosuf
+    jz      .cl_i3g128
     mov     dword [rbx + TREC_ROLE], ST_ROLE_FULL
     mov     dword [rbx + TREC_QTYPE], QT_I8G64_RD32
+    jmp     .cl_strip
+.cl_i3g128:
+    lea     rdi, [rbx + TREC_NAME]
+    lea     rsi, [rel s_suf_i3g128]
+    call    _st_ends_with
+    test    eax, eax
+    jz      .cl_i4g64
+    mov     dword [rbx + TREC_ROLE], ST_ROLE_FULL
+    mov     dword [rbx + TREC_QTYPE], QT_I3G128_RD32
+    jmp     .cl_strip
+.cl_i4g64:
+    lea     rdi, [rbx + TREC_NAME]
+    lea     rsi, [rel s_suf_i4g64]
+    call    _st_ends_with
+    test    eax, eax
+    jz      .cl_nosuf
+    mov     dword [rbx + TREC_ROLE], ST_ROLE_FULL
+    mov     dword [rbx + TREC_QTYPE], QT_I4G64_RD32
     jmp     .cl_strip
 
 .cl_nosuf:
@@ -1613,15 +1637,38 @@ _st_parse_shard:
     lea     rsi, [rel s_vfp6_v2]
     call    _st_streq
     test    eax, eax
+    jnz     .ps_meta_is_v2
+    lea     rdi, [rel st_tmp_key]
+    lea     rsi, [rel s_vfp6_v3]
+    call    _st_streq
+    test    eax, eax
     jz      .ps_meta_fmt_err
-    cmp     dword [rel st_meta_fmt_seen], 1
-    je      .ps_meta_fmt_err
+    mov     eax, [rel st_meta_fmt_seen]
+    test    eax, eax
+    jz      .ps_meta_v3_set
+    cmp     eax, 3
+    jne     .ps_meta_fmt_err
+.ps_meta_v3_set:
+    mov     dword [rel st_meta_fmt_seen], 3
+    mov     dword [rel g_vfp6_v3], 1
+    jmp     .ps_meta_sep
+.ps_meta_is_v2:
+    mov     eax, [rel st_meta_fmt_seen]
+    test    eax, eax
+    jz      .ps_meta_v2_set
+    cmp     eax, 2
+    jne     .ps_meta_fmt_err
+.ps_meta_v2_set:
     mov     dword [rel st_meta_fmt_seen], 2
     mov     dword [rel g_vfp6_i8g64_v2], 1
     jmp     .ps_meta_sep
 .ps_meta_is_v1:
-    cmp     dword [rel st_meta_fmt_seen], 2
-    je      .ps_meta_fmt_err
+    mov     eax, [rel st_meta_fmt_seen]
+    test    eax, eax
+    jz      .ps_meta_v1_set
+    cmp     eax, 1
+    jne     .ps_meta_fmt_err
+.ps_meta_v1_set:
     mov     dword [rel st_meta_fmt_seen], 1
     mov     dword [rel g_vfp6_i8g64_v2], 0
     jmp     .ps_meta_sep
@@ -1926,6 +1973,7 @@ st_vfp6_load_dir:
     mov     dword [rel g_vfp6_i8g64_v2], 0
     mov     dword [rel g_vfp6_i8g64_offset_bin], 0
     mov     dword [rel g_vfp6_meta_err], 0
+    mov     dword [rel g_vfp6_v3], 0
     mov     dword [rel st_meta_fmt_seen], 0
     mov     dword [rel st_meta_shift_seen], 0
     mov     dword [rel st_meta_offbin_seen], 0
@@ -2095,6 +2143,8 @@ st_vfp6_load_dir:
 .ld_ok:
 .ld_post_parse:
     ; Cross-key & cross-shard diamond-vfp6 metadata consistency validation (fail-closed)
+    cmp     dword [rel st_meta_fmt_seen], 3
+    je      .ld_chk_v3_meta
     cmp     dword [rel g_vfp6_i8g64_v2], 0
     jne     .ld_chk_v2_meta
     cmp     dword [rel st_meta_shift_seen], 2
@@ -2110,6 +2160,18 @@ st_vfp6_load_dir:
     cmp     dword [rel st_meta_shift_seen], 1
     jne     .ld_meta_ok
     mov     dword [rel g_vfp6_meta_err], 2
+    jmp     .ld_fail_close
+.ld_chk_v3_meta:
+    ; diamond-vfp6-v3 supports spliced i8g64 from either v2 (scale_shift=128.0) or v1 (1.0/omitted)
+    cmp     dword [rel st_meta_shift_seen], 2
+    jne     .ld_chk_v3_v1i8
+    mov     dword [rel g_vfp6_i8g64_v2], 1
+    jmp     .ld_meta_ok
+.ld_chk_v3_v1i8:
+    mov     dword [rel g_vfp6_i8g64_v2], 0
+    cmp     dword [rel st_meta_offbin_seen], 2
+    jne     .ld_meta_ok
+    mov     dword [rel g_vfp6_meta_err], 3
     jmp     .ld_fail_close
 .ld_meta_ok:
     ; Check <dir>/quantize_config.json for "interleaved_even_odd" FR-Spec pre-sharding!
@@ -2231,6 +2293,7 @@ st_vfp6_load_dir:
 .ld_fail:
     mov     dword [rel g_vfp6_i8g64_v2], 0
     mov     dword [rel g_vfp6_i8g64_offset_bin], 0
+    mov     dword [rel g_vfp6_v3], 0
     mov     rax, -1
 .ld_ret:
     add     rsp, 32
@@ -2620,6 +2683,10 @@ _st_slot_info:
     je      .si_full_vfp6_sb
     cmp     ecx, QT_I8G64_RD32
     je      .si_full_i8_sb
+    cmp     ecx, QT_I3G128_RD32
+    je      .si_full_i3_sb
+    cmp     ecx, QT_I4G64_RD32
+    je      .si_full_i4_sb
     cmp     ecx, QT_F16
     je      .si_full_f16_sb
     mov     r9, rax
@@ -2642,6 +2709,24 @@ _st_slot_info:
     push    rax
     xor     edx, edx
     mov     r10d, 8448
+    div     r10
+    shl     rax, 5                      ; tiles * 32
+    mov     r9, rax
+    pop     rax
+    jmp     .si_apply_tp
+.si_full_i3_sb:
+    push    rax
+    xor     edx, edx
+    mov     r10d, 3200
+    div     r10
+    shl     rax, 5                      ; tiles * 32
+    mov     r9, rax
+    pop     rax
+    jmp     .si_apply_tp
+.si_full_i4_sb:
+    push    rax
+    xor     edx, edx
+    mov     r10d, 4352
     div     r10
     shl     rax, 5                      ; tiles * 32
     mov     r9, rax
@@ -4105,21 +4190,43 @@ _st_upload_one_slot:
     lea     rdx, [rel st_tensors]
     add     rdx, rax                    ; rdx = TREC*
 
-    ; If pre-packed .vfp6 or .i8g64 with 2D+ shape [M_tiles, n_sb, ...], route through unified batched tile planner!
+    ; If pre-packed .vfp6/.i8g64/.i3g128/.i4g64 with 2D+ shape [M_tiles, n_sb, ...], route through tile planner!
     mov     eax, [rsp + 48]
     cmp     eax, QT_VFP6_RD32
     je      .uo_prepacked_chk
     cmp     eax, QT_I8G64_RD32
     je      .uo_prepacked_chk
+    cmp     eax, QT_I3G128_RD32
+    je      .uo_prepacked_chk
+    cmp     eax, QT_I4G64_RD32
+    je      .uo_prepacked_chk
     jmp     .uo_raw_std
 
 .uo_prepacked_chk:
+    mov     eax, [rsp + 48]
+    cmp     eax, QT_I3G128_RD32
+    je      .uo_pp_v3_i3
+    cmp     eax, QT_I4G64_RD32
+    je      .uo_pp_v3_i4
     cmp     dword [rdx + TREC_NDIM], 2
     jb      .uo_raw_std
     mov     r10d, 6400
-    cmp     dword [rsp + 48], QT_VFP6_RD32
+    cmp     eax, QT_VFP6_RD32
     je      .uo_pp_szok
     mov     r10d, 8448
+    jmp     .uo_pp_szok
+.uo_pp_v3_i3:
+    mov     r10d, 3200
+    jmp     .uo_pp_v3_chk
+.uo_pp_v3_i4:
+    mov     r10d, 4352
+.uo_pp_v3_chk:
+    cmp     dword [rdx + TREC_DTYPE], ST_DT_U8
+    jne     .uo_err
+    cmp     dword [rdx + TREC_NDIM], 3
+    jne     .uo_err
+    cmp     [rdx + TREC_SHAPE + 8], r10d
+    jne     .uo_err
 .uo_pp_szok:
     mov     [rsp + 140], r10d           ; tile_bytes
     mov     rax, [rdx + TREC_DATA]

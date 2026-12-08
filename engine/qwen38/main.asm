@@ -20,7 +20,7 @@ extern q38_gguf_load, q38_engine_init, q38_engine_reset, q38_forward_batch, g_pf
 extern df2_gguf_load, q38_df2_ingest_tap_slice, q38_df2_begin_decode
 extern q38_df2_step, q38_df2_commit_meta, q38_df2_flush
 extern g_df2_steps, g_df2_acc_total, g_df2_draft_ns, g_df2_verify_ns
-extern st_vfp6_load_dir, g_vfp6_i8g64_v2, g_vfp6_meta_err
+extern st_vfp6_load_dir, g_vfp6_i8g64_v2, g_vfp6_meta_err, g_vfp6_v3
 extern g_vfp6_dir, g_tok_gguf_path, g_prompt_ids_str
 %define SCFG_TEMPERATURE        0
 %define SCFG_TOP_P              4
@@ -1842,6 +1842,12 @@ _start:
     call    sys_write_str
     jmp     .die
 .vfp6_loaded:
+    cmp     dword [rel g_vfp6_v3], 0
+    je      .vfp6_chk_v2_msg
+    lea     rdi, [rel m_info_vfp6_v3]
+    call    sys_write_str
+    jmp     .vfp6_ver_ok
+.vfp6_chk_v2_msg:
     cmp     dword [rel g_vfp6_i8g64_v2], 0
     je      .vfp6_ver_ok
     lea     rdi, [rel m_info_vfp6_v2]
@@ -3498,7 +3504,8 @@ parse_f32_arg:
 section .rodata
 m_err_fp4_loop: db "[ERR] --kv-fp4-nope is not supported with --loop-adapter (use default Q8_0_64 or --kv-fp16).", 10, 0
 m_info_vfp6_v2:  db "[INFO] Diamond format: v2 (i8g64 0x4800/-9.0h, scale_shift=128)", 10, 0
-m_err_vfp6_meta: db "[ERR] Unsupported or inconsistent diamond-vfp6 __metadata__ (supported: v1 scale_shift=1.0, v2 scale_shift=128.0).", 10, 0
+m_info_vfp6_v3:  db "[INFO] Diamond format: v3 (hybrid INT3 g=128 + V100-FP6 / INT4 g=64 embed)", 10, 0
+m_err_vfp6_meta: db "[ERR] Unsupported or inconsistent diamond-vfp6 __metadata__ (supported: v1 scale_shift=1.0, v2 scale_shift=128.0, v3 hybrid).", 10, 0
 align 8
 pf_d_10:    dq 10.0
 pf_d_01:    dq 0.1

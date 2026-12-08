@@ -638,8 +638,13 @@ build_df2_graphs:
     mov     eax, [rel q38_gpu_embd + GSLOT_QTYPE]
     lea     rsi, [rel k_embed_q4_k_batch_q38]
     cmp     eax, QT_I8G64_RD32
-    jne     .df2_e5_chk_f16
+    jne     .df2_e5_chk_i4
     lea     rsi, [rel k_embed_i8g64_batch_q38]
+    jmp     .df2_e5_go
+.df2_e5_chk_i4:
+    cmp     eax, QT_I4G64_RD32
+    jne     .df2_e5_chk_f16
+    lea     rsi, [rel k_embed_i4g64_batch_q38]
     jmp     .df2_e5_go
 .df2_e5_chk_f16:
     cmp     eax, QT_F16
