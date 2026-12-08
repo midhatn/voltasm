@@ -33,6 +33,7 @@ extern g_kv_fp16q, g_kv_fp4_nope, g_kv_k8v4, g_bench_pr7, q38_run_bench_pr7
 extern g_no_b1_qmd_trim
 extern g_tp1_mode, g_n_ranks, g_gpu_index
 extern g_nvl_vault_slots, g_nvl_vault_full, g_bench_nvl_vault, q38_run_bench_nvlink_vault
+extern g_spec_swap_enabled, g_bench_spec_swap, q38_run_bench_spec_swap
 extern g_kv_v_center_path, g_no_kv_v_center, g_kv_v_center_hash
 extern g_dlsa_enabled, g_dlsa_router_path, g_dlsa_min_seq
 extern g_dlsa_key_int8, g_dlsa_sal_scale_bits, g_dlsa_hash
@@ -75,7 +76,7 @@ extern q38_dump_gdn_state
 %endif
 
 section .rodata
-m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [--single-card] [--gpu N] [--nvlink-vault [1..64]] [--nvlink-vault-full] [--bench-nvlink-vault] [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--serve-slots 1..4] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-k8v4|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--attn-dlsa [path.safetensors]] [--attn-dlsa-min-seq N] [--attn-dlsa-key-fmt fp16|int8] [--dlsa-sal-scale F] [--no-b1-qmd-trim] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|1bit|1bit-512|1bit-1k|off] [--sam] [--spec auto|sam] [--ev-tau|--no-ev-tau] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
+m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [--single-card] [--gpu N] [--nvlink-vault [1..64]] [--nvlink-vault-full] [--bench-nvlink-vault] [--spec-swap] [--bench-spec-swap] [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--serve-slots 1..4] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-k8v4|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--attn-dlsa [path.safetensors]] [--attn-dlsa-min-seq N] [--attn-dlsa-key-fmt fp16|int8] [--dlsa-sal-scale F] [--no-b1-qmd-trim] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|1bit|1bit-512|1bit-1k|off] [--sam] [--spec auto|sam] [--ev-tau|--no-ev-tau] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
 m_fl_help:  db "--help", 0
 m_fl_h:     db "-h", 0
 m_def_p:    db "The capital of France is", 0
@@ -194,6 +195,8 @@ m_fl_gpu:   db "--gpu", 0
 m_fl_nvlv:  db "--nvlink-vault", 0
 m_fl_nvlvf: db "--nvlink-vault-full", 0
 m_fl_bnvlv: db "--bench-nvlink-vault", 0
+m_fl_sswap: db "--spec-swap", 0
+m_fl_bssw:  db "--bench-spec-swap", 0
 m_err_nvlv_val:  db "[ERR] --nvlink-vault: expected slot count in 1..64", 10, 0
 m_err_nvlv_tp1:  db "[ERR] --nvlink-vault requires --single-card (TP=1 serving GPU + NVLink peer vault GPU)", 10, 0
 m_err_nvlvf_req: db "[ERR] --nvlink-vault-full requires --nvlink-vault", 10, 0
@@ -365,6 +368,8 @@ _start:
     mov     dword [rel g_nvl_vault_slots], 0
     mov     dword [rel g_nvl_vault_full], 0
     mov     dword [rel g_bench_nvl_vault], 0
+    mov     dword [rel g_spec_swap_enabled], 0
+    mov     dword [rel g_bench_spec_swap], 0
     mov     qword [rel g_kv_v_center_path], 0
     mov     qword [rel g_kv_v_center_hash], 0
     mov     dword [rel g_dlsa_enabled], 0
@@ -1727,8 +1732,25 @@ _start:
     lea     rsi, [rel m_fl_bnvlv]
     call    str_eq
     test    rax, rax
-    jz      .chk_dump_fl
+    jz      .chk_sswap_fl
     mov     dword [rel g_bench_nvl_vault], 1
+    jmp     .arg_next
+.chk_sswap_fl:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_sswap]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_bssw_fl
+    mov     dword [rel g_spec_swap_enabled], 1
+    jmp     .arg_next
+.chk_bssw_fl:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_bssw]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_dump_fl
+    mov     dword [rel g_spec_swap_enabled], 1
+    mov     dword [rel g_bench_spec_swap], 1
     jmp     .arg_next
 .chk_dump_fl:
 %ifdef DUMP_DF2_TAPS
@@ -2291,8 +2313,18 @@ _start:
     jmp     .exit_ok
 .chk_bench_nvlv_mode:
     cmp     dword [rel g_bench_nvl_vault], 0
-    je      .no_pr4_modes
+    je      .chk_bench_ssw_mode
     call    q38_run_bench_nvlink_vault
+    push    rax
+    call    q38_pr4_shutdown
+    pop     rax
+    test    eax, eax
+    js      .die
+    jmp     .exit_ok
+.chk_bench_ssw_mode:
+    cmp     dword [rel g_bench_spec_swap], 0
+    je      .no_pr4_modes
+    call    q38_run_bench_spec_swap
     push    rax
     call    q38_pr4_shutdown
     pop     rax
