@@ -218,7 +218,9 @@ extern g_gpu_poisoned:weak
 ; Public API
 global st_vfp6_load_dir
 global st_vfp6_upload_tp2
+global st_vfp6_upload_tp1_split
 global st_vfp6_estimate_vram_tp2
+global st_vfp6_needs_wf16_dq
 global st_vfp6_close
 global st_vfp6_find_tensor
 global st_vfp6_tensor_count
@@ -474,6 +476,7 @@ st_stage_mask:      resd 1              ; st_stage_nslots - 1
 st_stage_cur:       resd 1              ; active slot index (0..nslots-1)
 st_async_enabled:   resd 1              ; 1 if async NVC3B5 submit/wait active
 st_bcast_active:    resd 1              ; 1 during SH_FULL single-pack dual-rank upload
+st_tp1_split:       resd 1              ; 1 during single-card TP=1 dual-half upload onto GPU 0
 st_dma_err:         resd 1              ; sticky 1 on timeout / poison / DMA error
 st_has_avx2:        resd 1              ; runtime CPUID AVX2+OSXSAVE flag
 st_cur_parse_shard: resd 1              ; shard index populated by _st_parse_shard
@@ -3186,6 +3189,10 @@ _st_stage_submit_one_rank:
     test    rcx, rcx
     jz      .sso_ok
     mov     ebx, edi                    ; rank
+    cmp     dword [rel st_tp1_split], 0
+    je      .sso_phys_ok
+    xor     ebx, ebx                    ; single-card TP=1: all DMAs target physical GPU 0
+.sso_phys_ok:
     mov     r12, rsi                    ; dst_va
     mov     r13, rdx                    ; src_va
     mov     r14, rcx                    ; nbytes
@@ -5184,12 +5191,214 @@ st_vfp6_estimate_vram_tp2:
     pop     rbx
     ret
 
+; Internal: eax = 1 iff (lay [edi], slot [esi]) is replicated SH_FULL without rank-dependent TFLAG_NEG_EXP
+; Preserves rdi, rsi, rbx, rbp, r12..r15.
+_st_is_shared_full:
+    call    _st_slot_shard_mode
+    cmp     eax, SH_FULL
+    jne     .isf_no
+    mov     eax, edi
+    shl     eax, 4
+    add     eax, esi
+    imul    eax, eax, 5
+    lea     rcx, [rel st_slot_map]
+    mov     eax, [rcx + rax*4 + ST_ROLE_FULL * 4]
+    test    eax, eax
+    js      .isf_yes
+    shl     rax, 8
+    lea     rcx, [rel st_tensors]
+    test    dword [rcx + rax + TREC_FLAGS], TFLAG_NEG_EXP
+    jnz     .isf_no
+.isf_yes:
+    mov     eax, 1
+    ret
+.isf_no:
+    xor     eax, eax
+    ret
+
+; Internal: eax = 1 if qtype [edi] is supported natively without G_WF16_VA DQ in emit_dq_and_gemm
+_st_qt_fused_single:
+    cmp     edi, QT_VFP6_RD32
+    je      .qfs_yes
+    cmp     edi, QT_I3G128_RD32
+    je      .qfs_yes
+    cmp     edi, QT_I8G64_RD32
+    je      .qfs_yes
+    cmp     edi, QT_F16
+    je      .qfs_yes
+    xor     eax, eax
+    ret
+.qfs_yes:
+    mov     eax, 1
+    ret
+
+; Internal: eax = 1 if homogeneous pair (q0 [edi], q1 [esi]) needs ZERO G_WF16_VA prefill DQ
+_st_qt_fused_pair:
+    cmp     edi, esi
+    jne     .qfp_no
+    cmp     edi, QT_VFP6_RD32
+    je      .qfp_yes
+    cmp     edi, QT_I3G128_RD32
+    je      .qfp_yes
+    cmp     edi, QT_F16
+    je      .qfp_yes
+.qfp_no:
+    xor     eax, eax
+    ret
+.qfp_yes:
+    mov     eax, 1
+    ret
+
+; ============================================================================
+; PUBLIC: uint32 st_vfp6_needs_wf16_dq(void)
+;   Returns 0 iff every parsed layer's prefill projections hit native fused
+;   HMMA.884 kernels (allowing G_WF16_VA to shrink from 176 MiB to 1 MiB in TP=1).
+;   Returns 1 conservatively if any layer needs fallback FP16 dequant scratch.
+; ============================================================================
+st_vfp6_needs_wf16_dq:
+    push    rbx
+    push    rbp
+    push    r12
+    xor     r12d, r12d                  ; lay = 0..63
+.nwd_lay:
+    cmp     r12d, 64
+    jae     .nwd_zero
+    mov     edi, r12d
+    mov     esi, SL_FFN_GATE
+    mov     edx, 2
+    call    _st_slot_info
+    test    rax, rax
+    jz      .nwd_one
+    mov     ebx, ecx
+    mov     edi, r12d
+    mov     esi, SL_FFN_UP
+    mov     edx, 2
+    call    _st_slot_info
+    test    rax, rax
+    jz      .nwd_one
+    mov     edi, ebx
+    mov     esi, ecx
+    call    _st_qt_fused_pair
+    test    eax, eax
+    jz      .nwd_one
+    mov     edi, r12d
+    mov     esi, SL_FFN_DOWN
+    mov     edx, 2
+    call    _st_slot_info
+    test    rax, rax
+    jz      .nwd_one
+    mov     edi, ecx
+    call    _st_qt_fused_single
+    test    eax, eax
+    jz      .nwd_one
+
+    mov     eax, r12d
+    and     eax, 3
+    cmp     eax, 3
+    je      .nwd_att
+    mov     edi, r12d
+    mov     esi, SL_GDN_QKV
+    mov     edx, 2
+    call    _st_slot_info
+    test    rax, rax
+    jz      .nwd_one
+    mov     ebx, ecx
+    mov     edi, r12d
+    mov     esi, SL_GDN_GATE
+    mov     edx, 2
+    call    _st_slot_info
+    test    rax, rax
+    jz      .nwd_one
+    mov     edi, ebx
+    mov     esi, ecx
+    call    _st_qt_fused_pair
+    test    eax, eax
+    jz      .nwd_one
+    mov     edi, r12d
+    mov     esi, SL_GDN_OUT
+    mov     edx, 2
+    call    _st_slot_info
+    test    rax, rax
+    jz      .nwd_one
+    mov     edi, ecx
+    call    _st_qt_fused_single
+    test    eax, eax
+    jz      .nwd_one
+    jmp     .nwd_nxt
+.nwd_att:
+    mov     edi, r12d
+    mov     esi, SL_ATT_Q
+    mov     edx, 2
+    call    _st_slot_info
+    test    rax, rax
+    jz      .nwd_one
+    mov     ebx, ecx
+    mov     edi, r12d
+    mov     esi, SL_ATT_K
+    mov     edx, 2
+    call    _st_slot_info
+    test    rax, rax
+    jz      .nwd_one
+    mov     ebp, ecx
+    mov     edi, r12d
+    mov     esi, SL_ATT_V
+    mov     edx, 2
+    call    _st_slot_info
+    test    rax, rax
+    jz      .nwd_one
+    cmp     ebx, ebp
+    jne     .nwd_one
+    mov     edi, ebx
+    mov     esi, ecx
+    call    _st_qt_fused_pair
+    test    eax, eax
+    jz      .nwd_one
+    mov     edi, r12d
+    mov     esi, SL_ATT_O
+    mov     edx, 2
+    call    _st_slot_info
+    test    rax, rax
+    jz      .nwd_one
+    mov     edi, ecx
+    call    _st_qt_fused_single
+    test    eax, eax
+    jz      .nwd_one
+.nwd_nxt:
+    inc     r12d
+    jmp     .nwd_lay
+.nwd_zero:
+    xor     eax, eax
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+.nwd_one:
+    mov     eax, 1
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ============================================================================
+; PUBLIC: int64 st_vfp6_upload_tp1_split(void)
+;   Uploads both logical TP=2 weight halves (st_gpu_*[0] and st_gpu_*[1])
+;   exclusively onto physical GPU 0 (never touches GPU 1 / g_gpu1), sharing
+;   replicated SH_FULL tensors once (+0 B weight duplication vs full model).
+;   Preserves independent GDN ALPHA+BETA contiguity per half. Returns 0 or -1.
+; ============================================================================
+st_vfp6_upload_tp1_split:
+    mov     dword [rel st_tp1_split], 1
+    mov     edi, 2
+    jmp     _st_upload_common
+
 ; ============================================================================
 ;   Pre-sizes exact HBM2 slabs, allocates per-GPU VRAM, interleaves & uploads
 ;   all parsed V100-FP6 / INT8-g64 / FP16 / FP32 / perm_to_vocab tensors.
 ;   Returns 0 on success, -1 on error.
 ; ============================================================================
 st_vfp6_upload_tp2:
+    mov     dword [rel st_tp1_split], 0
+_st_upload_common:
     push    rbx
     push    rbp
     push    r12
@@ -5232,19 +5441,31 @@ st_vfp6_upload_tp2:
     ; Probe CPU AVX2 support and optional weak async NVC3B5 Copy Engine hooks
     call    _st_detect_avx2
     mov     edi, r12d
+    cmp     dword [rel st_tp1_split], 0
+    je      .up_da_go
+    mov     edi, 1
+.up_da_go:
     call    _st_detect_async_dma
 
     ; Allocate shared multi-slot ping-pong H2D staging ring (up to 4 x 16 MiB, fallback 1 x 4 MiB)
     mov     edi, r12d
+    cmp     dword [rel st_tp1_split], 0
+    je      .up_sr_go
+    mov     edi, 1
+.up_sr_go:
     call    _st_alloc_stage_ring
     test    rax, rax
     js      .up_err
 
     ; Pass 0: Exact dry-run pre-sum across layers (0..63) and globals (64)
+    ; In st_tp1_split mode, pre-sum logical half 0 (all slots) then half 1 (sharded slots only)
+    ; so GDN ALPHA+BETA contiguity is preserved independently for both halves on GPU 0.
+    xor     ebx, ebx                    ; tp1_pass = 0 (always), 1 (only if st_tp1_split != 0)
+.up_ps_pass:
     xor     r13d, r13d
 .up_ps_lay:
     cmp     r13d, 65
-    jae     .up_ps_fin
+    jae     .up_ps_pass_nxt
     xor     r14d, r14d
     mov     r15d, 16
     cmp     r13d, 64
@@ -5253,6 +5474,14 @@ st_vfp6_upload_tp2:
 .up_ps_sl:
     cmp     r14d, r15d
     jae     .up_ps_lnxt
+    test    ebx, ebx
+    jz      .up_ps_chk_eh
+    mov     edi, r13d
+    mov     esi, r14d
+    call    _st_is_shared_full
+    test    eax, eax
+    jnz     .up_ps_snxt
+.up_ps_chk_eh:
     cmp     dword [rel g_embed_host], 0
     je      .up_ps_no_eh
     cmp     r13d, 64
@@ -5293,6 +5522,12 @@ st_vfp6_upload_tp2:
 .up_ps_lnxt:
     inc     r13d
     jmp     .up_ps_lay
+.up_ps_pass_nxt:
+    cmp     dword [rel st_tp1_split], 0
+    je      .up_ps_fin
+    inc     ebx
+    cmp     ebx, 2
+    jb      .up_ps_pass
 
 .up_ps_fin:
     mov     rax, [rel st_sim_cur]
@@ -5311,11 +5546,17 @@ st_vfp6_upload_tp2:
     inc     rax
     mov     [rel st_slab_cnt], rax
 
-    ; Pass 1a: Allocate exact HBM2 slabs on ALL ranks first (identical sizes & per-rank order!)
+    ; Pass 1a: Allocate exact HBM2 slabs on ALL physical ranks first (GPU 0 only in st_tp1_split!)
 .up_alloc_ranks:
+    mov     eax, r12d
+    cmp     dword [rel st_tp1_split], 0
+    je      .up_ar_cnt
+    mov     eax, 1
+.up_ar_cnt:
+    mov     [rsp + 24], eax
     xor     ebx, ebx
 .up_rk_lp:
-    cmp     ebx, r12d
+    cmp     ebx, [rsp + 24]
     jae     .up_assign_slots
     mov     edi, ebx
     call    gpu_set_active
@@ -5345,6 +5586,8 @@ st_vfp6_upload_tp2:
     ; so GSLOT_VA / GSLOT_QTYPE / GSLOT_SB & GDN ALPHA+BETA contiguity are 100% identical!
     ; Also build st_order_tab for ascending (shard_idx, file_off) sequential NVMe access.
 .up_assign_slots:
+    cmp     dword [rel st_tp1_split], 0
+    jne     .up_as_tp1_start
     xor     r13d, r13d                  ; lay = 0..64
 .up_as_lay:
     cmp     r13d, 65
@@ -5526,6 +5769,240 @@ st_vfp6_upload_tp2:
     inc     r13d
     jmp     .up_as_lay
 
+    ; Single-card TP=1 Pass 1b: assign all logical half-0 GSLOTs sequentially from GPU 0 slabs
+    ; (preserving half-0 GDN ALPHA+BETA contiguity), then assign logical half-1 GSLOTs sharing
+    ; SH_FULL entries (0 B duplication) and bump-allocating sharded halves from GPU 0 slabs.
+.up_as_tp1_start:
+    xor     r13d, r13d
+.up_t1_r0_lay:
+    cmp     r13d, 65
+    jae     .up_t1_r1_init
+    xor     r14d, r14d
+    mov     r15d, 16
+    cmp     r13d, 64
+    jne     .up_t1_r0_sl
+    mov     r15d, 4
+.up_t1_r0_sl:
+    cmp     r14d, r15d
+    jae     .up_t1_r0_lnxt
+    mov     edi, r13d
+    mov     esi, r14d
+    mov     edx, 2
+    call    _st_slot_info
+    test    rax, rax
+    jz      .up_t1_r0_snxt
+    mov     [rsp + 0], rax
+    mov     [rsp + 8], ecx
+    mov     [rsp + 12], r8d
+    mov     [rsp + 16], r9d
+    add     [rel st_total_up_bytes], rax
+    cmp     r13d, 64
+    jae     .up_t1_r0_noab
+    mov     eax, r13d
+    and     eax, 3
+    cmp     eax, 3
+    je      .up_t1_r0_noab
+    cmp     r14d, SL_GDN_ALPHA
+    jne     .up_t1_r0_noab
+    xor     edi, edi
+    mov     rsi, 491520
+    call    _st_slab_ensure_room
+.up_t1_r0_noab:
+    cmp     dword [rel g_embed_host], 0
+    je      .up_t1_r0_vram
+    cmp     r13d, 64
+    jne     .up_t1_r0_vram
+    cmp     r14d, GL_EMBD
+    jne     .up_t1_r0_vram
+    xor     edi, edi
+    call    gpu_set_active
+    mov     qword [rsp + 32], 1
+    mov     eax, 238
+    mov     edi, 2
+    lea     rsi, [rsp + 32]
+    mov     edx, 64
+    syscall
+    mov     rdi, [rsp + 0]
+    mov     rsi, (ST_GPU_ALLOC_SYSMEM | ST_GPU_ALLOC_CPU | ST_GPU_ALLOC_CACHED)
+    call    gpu_alloc
+    mov     rbp, rax
+    mov     eax, 238
+    xor     edi, edi
+    xor     esi, esi
+    xor     edx, edx
+    syscall
+    mov     [rel st_embd_host_va], rbp
+    mov     rax, rbp
+    jmp     .up_t1_r0_set
+.up_t1_r0_vram:
+    xor     edi, edi
+    mov     rsi, [rsp + 0]
+    call    _st_slab_alloc
+.up_t1_r0_set:
+    test    rax, rax
+    jz      .up_err
+    mov     rbp, rax
+    xor     edi, edi
+    mov     esi, r13d
+    mov     edx, r14d
+    call    _st_gslot_ptr
+    mov     [rax + GSLOT_VA], rbp
+    mov     ecx, [rsp + 8]
+    mov     [rax + GSLOT_QTYPE], ecx
+    mov     ecx, [rsp + 16]
+    mov     [rax + GSLOT_SB], ecx
+    mov     eax, r13d
+    shl     eax, 4
+    add     eax, r14d
+    imul    eax, eax, 5
+    lea     rcx, [rel st_slot_map]
+    lea     rcx, [rcx + rax*4]
+    mov     edx, [rsp + 12]
+    cmp     edx, 1
+    je      .up_t1_ro_vfp6
+    cmp     edx, 2
+    je      .up_t1_ro_i8
+    mov     eax, [rcx + ST_ROLE_FULL * 4]
+    shl     rax, 8
+    lea     rsi, [rel st_tensors]
+    add     rsi, rax
+    mov     r9, [rsi + TREC_NBYTES]
+    jmp     .up_t1_ro_got
+.up_t1_ro_vfp6:
+    mov     eax, [rcx + ST_ROLE_VFP6_LO4 * 4]
+    shl     rax, 8
+    lea     rsi, [rel st_tensors]
+    add     rsi, rax
+    mov     r9, [rsi + TREC_NBYTES]
+    mov     eax, [rcx + ST_ROLE_VFP6_HI2 * 4]
+    shl     rax, 8
+    lea     rdi, [rel st_tensors]
+    add     r9, [rdi + rax + TREC_NBYTES]
+    mov     eax, [rcx + ST_ROLE_SCALES * 4]
+    shl     rax, 8
+    add     r9, [rdi + rax + TREC_NBYTES]
+    jmp     .up_t1_ro_got
+.up_t1_ro_i8:
+    mov     eax, [rcx + ST_ROLE_I8_Q8 * 4]
+    shl     rax, 8
+    lea     rsi, [rel st_tensors]
+    add     rsi, rax
+    mov     r9, [rsi + TREC_NBYTES]
+    mov     eax, [rcx + ST_ROLE_SCALES * 4]
+    shl     rax, 8
+    lea     rdi, [rel st_tensors]
+    add     r9, [rdi + rax + TREC_NBYTES]
+.up_t1_ro_got:
+    mov     r8d, [rsi + TREC_SHARD_IDX]
+    mov     r10, [rsi + TREC_DATA]
+    cmp     r8d, [rel st_shard_cnt]
+    jae     .up_t1_ro_offok
+    lea     rdi, [rel st_shard_base]
+    mov     rdx, [rdi + r8*8]
+    cmp     r10, rdx
+    jb      .up_t1_ro_offok
+    sub     r10, rdx
+.up_t1_ro_offok:
+    mov     eax, [rel st_order_cnt]
+    cmp     eax, ST_MAX_ORDER_SLOTS
+    jae     .up_err
+    lea     edx, [eax + 1]
+    mov     [rel st_order_cnt], edx
+    shl     rax, 5
+    lea     rdi, [rel st_order_tab]
+    add     rdi, rax
+    mov     [rdi + 0], r8d
+    mov     [rdi + 4], r13w
+    mov     [rdi + 6], r14w
+    mov     [rdi + 8], r10
+    mov     [rdi + 16], r9
+    mov     qword [rdi + 24], 0
+.up_t1_r0_snxt:
+    inc     r14d
+    jmp     .up_t1_r0_sl
+.up_t1_r0_lnxt:
+    inc     r13d
+    jmp     .up_t1_r0_lay
+
+.up_t1_r1_init:
+    xor     r13d, r13d
+.up_t1_r1_lay:
+    cmp     r13d, 65
+    jae     .up_sort_order
+    xor     r14d, r14d
+    mov     r15d, 16
+    cmp     r13d, 64
+    jne     .up_t1_r1_sl
+    mov     r15d, 4
+.up_t1_r1_sl:
+    cmp     r14d, r15d
+    jae     .up_t1_r1_lnxt
+    mov     edi, r13d
+    mov     esi, r14d
+    mov     edx, 2
+    call    _st_slot_info
+    test    rax, rax
+    jz      .up_t1_r1_snxt
+    mov     [rsp + 0], rax
+    mov     [rsp + 8], ecx
+    mov     [rsp + 16], r9d
+    mov     edi, r13d
+    mov     esi, r14d
+    call    _st_is_shared_full
+    test    eax, eax
+    jz      .up_t1_r1_shard
+    ; Alias logical half 1 directly to logical half 0's GSLOT (0 B duplicated!)
+    xor     edi, edi
+    mov     esi, r13d
+    mov     edx, r14d
+    call    _st_gslot_ptr
+    mov     rbx, rax
+    mov     edi, 1
+    mov     esi, r13d
+    mov     edx, r14d
+    call    _st_gslot_ptr
+    mov     rcx, [rbx + 0]
+    mov     [rax + 0], rcx
+    mov     rcx, [rbx + 8]
+    mov     [rax + 8], rcx
+    jmp     .up_t1_r1_snxt
+.up_t1_r1_shard:
+    mov     rax, [rsp + 0]
+    add     [rel st_total_up_bytes], rax
+    cmp     r13d, 64
+    jae     .up_t1_r1_noab
+    mov     eax, r13d
+    and     eax, 3
+    cmp     eax, 3
+    je      .up_t1_r1_noab
+    cmp     r14d, SL_GDN_ALPHA
+    jne     .up_t1_r1_noab
+    xor     edi, edi
+    mov     rsi, 491520
+    call    _st_slab_ensure_room
+.up_t1_r1_noab:
+    xor     edi, edi
+    mov     rsi, [rsp + 0]
+    call    _st_slab_alloc
+    test    rax, rax
+    jz      .up_err
+    mov     rbp, rax
+    mov     edi, 1
+    mov     esi, r13d
+    mov     edx, r14d
+    call    _st_gslot_ptr
+    mov     [rax + GSLOT_VA], rbp
+    mov     ecx, [rsp + 8]
+    mov     [rax + GSLOT_QTYPE], ecx
+    mov     ecx, [rsp + 16]
+    mov     [rax + GSLOT_SB], ecx
+.up_t1_r1_snxt:
+    inc     r14d
+    jmp     .up_t1_r1_sl
+.up_t1_r1_lnxt:
+    inc     r13d
+    jmp     .up_t1_r1_lay
+
     ; Stable insertion sort of st_order_tab by ascending (shard_idx, file_off)
 .up_sort_order:
     mov     r15d, [rel st_order_cnt]
@@ -5641,6 +6118,18 @@ st_vfp6_upload_tp2:
     test    dword [rcx + rax + TREC_FLAGS], TFLAG_NEG_EXP
     jnz     .up_ord_ranks
 .up_do_bcast:
+    cmp     dword [rel st_tp1_split], 0
+    je      .up_do_bcast_tp2
+    ; Single-card TP=1: SH_FULL slot[1] aliases slot[0] on GPU 0 -> upload once!
+    xor     edi, edi
+    mov     esi, r13d
+    mov     edx, r14d
+    mov     ecx, r12d
+    call    _st_upload_one_slot
+    test    rax, rax
+    js      .up_err
+    jmp     .up_ord_nxt
+.up_do_bcast_tp2:
     xor     edi, edi
     mov     esi, r13d
     mov     edx, r14d
@@ -5692,6 +6181,10 @@ st_vfp6_upload_tp2:
     cmp     dword [rel st_dma_err], 0
     jne     .up_err_drained
     lea     edi, [r12d - 1]
+    cmp     dword [rel st_tp1_split], 0
+    je      .up_ok_sa
+    xor     edi, edi
+.up_ok_sa:
     call    gpu_set_active
     ; Validate all mandatory global & 64-layer weight slots are present (never launch GPU kernels on va=0!)
     xor     ebx, ebx
@@ -5764,10 +6257,15 @@ st_vfp6_upload_tp2:
     call    _st_stage_drain_all
 .up_err_drained:
     lea     edi, [r12d - 1]
+    cmp     dword [rel st_tp1_split], 0
+    je      .up_er_sa
+    xor     edi, edi
+.up_er_sa:
     call    gpu_set_active
 .up_err_early:
     mov     rax, -1
 .up_ret:
+    mov     dword [rel st_tp1_split], 0
     add     rsp, 40
     pop     r15
     pop     r14
