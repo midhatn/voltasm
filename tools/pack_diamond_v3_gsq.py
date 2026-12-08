@@ -181,6 +181,9 @@ _LAYER_STEM_TO_SLOT: Dict[str, str] = {
     "ffn_down.weight": "ffn_down",
     "mlp.down_proj.weight": "ffn_down",
     "mlp.down_proj": "ffn_down",
+    # Fused GDN QKVZ in Diamond v1/v2 donors (replaced by separate INT3 attn_qkv + attn_gate)
+    "linear_attn.in_proj_qkvz.weight": "_fused_qkvz",
+    "linear_attn.in_proj_qkvz": "_fused_qkvz",
 }
 
 _GLOBAL_EMBD_BASES: Set[str] = {
@@ -627,14 +630,16 @@ def _pack_i3g128_rd32_numpy(np: Any, raw_q_bytes: memoryview, sc_u16: Any, m: in
 
     out = np.empty((n_mt, n_sb, I3G128_TILE_BYTES), dtype=np.uint8)
     sub_view = out[:, :, :3072].reshape(n_mt, n_sb, 8, 384)
-    lo2_pair = np.stack((lo2_lo, lo2_hi), axis=-1).astype("<u4", copy=False)
+    lo2_pair = np.ascontiguousarray(np.stack((lo2_lo, lo2_hi), axis=-1), dtype="<u4")
     sub_view[:, :, :, :256] = lo2_pair.view(np.uint8).reshape(n_mt, n_sb, 8, 256)
-    sub_view[:, :, :, 256:384] = hi1.astype("<u4", copy=False).view(np.uint8).reshape(
-        n_mt, n_sb, 8, 128
-    )
+    hi1_c = np.ascontiguousarray(hi1, dtype="<u4")
+    sub_view[:, :, :, 256:384] = hi1_c.view(np.uint8).reshape(n_mt, n_sb, 8, 128)
 
-    st = sc_u16.reshape(n_mt, 32, n_sb, 2)[:, wrow, :, :].transpose(0, 2, 3, 1)
-    out[:, :, 3072:3200] = st.astype("<u2", copy=False).view(np.uint8).reshape(n_mt, n_sb, 128)
+    st = np.ascontiguousarray(
+        sc_u16.reshape(n_mt, 32, n_sb, 2)[:, wrow, :, :].transpose(0, 2, 3, 1),
+        dtype="<u2",
+    )
+    out[:, :, 3072:3200] = st.view(np.uint8).reshape(n_mt, n_sb, 128)
     return out.tobytes()
 
 
@@ -653,9 +658,14 @@ def _pack_i4g64_rd32_numpy(np: Any, raw_q_bytes: memoryview, sc_u16: Any, m: int
     q4 = np.bitwise_or.reduce((ev << sh) | (od << (sh + 16)), axis=-1)
 
     out = np.empty((n_mt, n_sb, I4G64_TILE_BYTES), dtype=np.uint8)
-    out[:, :, :4096] = q4.astype("<u4", copy=False).view(np.uint8).reshape(n_mt, n_sb, 4096)
-    st = sc_u16.reshape(n_mt, 32, n_sb, 4)[:, wrow, :, :].transpose(0, 2, 3, 1)
-    out[:, :, 4096:4352] = st.astype("<u2", copy=False).view(np.uint8).reshape(n_mt, n_sb, 256)
+    out[:, :, :4096] = np.ascontiguousarray(q4, dtype="<u4").view(np.uint8).reshape(
+        n_mt, n_sb, 4096
+    )
+    st = np.ascontiguousarray(
+        sc_u16.reshape(n_mt, 32, n_sb, 4)[:, wrow, :, :].transpose(0, 2, 3, 1),
+        dtype="<u2",
+    )
+    out[:, :, 4096:4352] = st.view(np.uint8).reshape(n_mt, n_sb, 256)
     return out.tobytes()
 
 
@@ -1356,9 +1366,13 @@ def pack_hybrid_checkpoint(
     # Group donor tensors by canonical (layer, slot_tag) vs misc
     donor_slots: Dict[Tuple[int, str], List[TensorLoc]] = {}
     donor_misc: List[TensorLoc] = []
+    donor_fused_qkvz_skipped = 0
     for k in sorted(donor_idx.keys()):
         loc = donor_idx[k]
         lay, tag, _ = classify_canonical_slot(k)
+        if tag == "_fused_qkvz":
+            donor_fused_qkvz_skipped += 1
+            continue
         if lay is not None and tag is not None:
             donor_slots.setdefault((lay, tag), []).append(loc)
         else:
@@ -1583,6 +1597,7 @@ def pack_hybrid_checkpoint(
             "gsq_weight_shape": gsq_shape_keys,
             "donor_mtp": donor_skipped["mtp"],
             "donor_visual": donor_skipped["visual"],
+            "donor_fused_qkvz": donor_fused_qkvz_skipped,
         },
         "scale_audit_i3g128": {
             "total_scales": audit_i3.total_scales,

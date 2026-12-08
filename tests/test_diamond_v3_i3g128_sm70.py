@@ -1128,6 +1128,10 @@ class TestDiamondV3LoaderPackerAndWiring(unittest.TestCase):
                 ("output.weight.i8g64", "U8", [1, 1, 8448], i8_dummy),
                 ("output_norm.weight", "F32", [4], b"\x00" * 16),
                 ("blk.0.ffn_gate.weight.vfp6", "U8", [1, 1, 6400], b"\xEE" * 6400),  # replaced by i3g128!
+                # Fused GDN in_proj_qkvz present in real Diamond v1/v2 donors must NOT leak as misc!
+                ("model.language_model.layers.0.linear_attn.in_proj_qkvz.lo4", "U32", [4], b"\x00" * 16),
+                ("model.language_model.layers.0.linear_attn.in_proj_qkvz.hi2", "U32", [4], b"\x00" * 16),
+                ("model.language_model.layers.0.linear_attn.in_proj_qkvz.scales", "F16", [4], b"\x00" * 8),
             ],
             metadata={
                 "format_version": "diamond-vfp6-v2",
@@ -1148,6 +1152,7 @@ class TestDiamondV3LoaderPackerAndWiring(unittest.TestCase):
         self.assertEqual(rep["skipped"]["gsq_mtp"], 1)
         self.assertEqual(rep["skipped"]["gsq_visual"], 1)
         self.assertEqual(rep["skipped"]["gsq_weight_shape"], 1)
+        self.assertEqual(rep["skipped"]["donor_fused_qkvz"], 3)
         self.assertEqual(rep["scale_audit_i3g128"]["below_fp16_min_normal"], 1)
         self.assertIn("config.json", rep["copied_sidecars"])
         notice = (out_dir / "ATTRIBUTION_NOTICE.txt").read_text(encoding="utf-8")
@@ -1161,6 +1166,7 @@ class TestDiamondV3LoaderPackerAndWiring(unittest.TestCase):
         self.assertIn("blk.0.ffn_gate.weight.i3g128", out_idx)
         self.assertIn("blk.3.ffn_down.weight.i3g128", out_idx)
         self.assertNotIn("blk.0.ffn_gate.weight.vfp6", out_idx)
+        self.assertNotIn("model.language_model.layers.0.linear_attn.in_proj_qkvz.lo4", out_idx)
         self.assertIn("blk.3.attn_k.weight.vfp6", out_idx)
         self.assertIn("blk.0.ssm_out.weight.vfp6", out_idx)
         self.assertIn("blk.48.ffn_down.weight.vfp6", out_idx)
