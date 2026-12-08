@@ -661,6 +661,7 @@ q38_pr4_shutdown:
     call    q38_pfx_async_fence
     call    q38_jspec_shutdown
     call    q38_loop_shutdown
+    call    sse_stop
     cmp     dword [rel g_hgca_pool_inited], 0
     je      .pr4s_no_hgca
     call    q38_hgca_destroy_pool

@@ -34,6 +34,11 @@ extern g_no_b1_qmd_trim
 extern g_tp1_mode, g_n_ranks, g_gpu_index
 extern g_nvl_vault_slots, g_nvl_vault_full, g_bench_nvl_vault, q38_run_bench_nvlink_vault
 extern g_spec_swap_enabled, g_bench_spec_swap, q38_run_bench_spec_swap
+extern g_spec_sass_enabled, g_spec_sass_bench, g_spec_sass_tune_path, g_spec_sass_fault_step
+extern g_spec_sass_min_gain_bps, g_spec_sass_duty_pct, g_spec_sass_strict_sse
+extern g_ssj_enabled, g_ssj_rate, g_sse_last_vault_slot
+extern sse_start, sse_stop, sse_tune_offline, sse_live_step_hook, sse_live_probe_after_step
+extern sse_run_bench_spec_sass, mg_vault_get_slot
 extern g_kv_v_center_path, g_no_kv_v_center, g_kv_v_center_hash
 extern g_dlsa_enabled, g_dlsa_router_path, g_dlsa_min_seq
 extern g_dlsa_key_int8, g_dlsa_sal_scale_bits, g_dlsa_hash
@@ -76,7 +81,7 @@ extern q38_dump_gdn_state
 %endif
 
 section .rodata
-m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [--single-card] [--gpu N] [--nvlink-vault [1..64]] [--nvlink-vault-full] [--bench-nvlink-vault] [--spec-swap] [--bench-spec-swap] [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--serve-slots 1..4] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-k8v4|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--attn-dlsa [path.safetensors]] [--attn-dlsa-min-seq N] [--attn-dlsa-key-fmt fp16|int8] [--dlsa-sal-scale F] [--no-b1-qmd-trim] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|1bit|1bit-512|1bit-1k|off] [--sam] [--spec auto|sam] [--ev-tau|--no-ev-tau] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
+m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [--single-card] [--gpu N] [--nvlink-vault [1..64]] [--nvlink-vault-full] [--bench-nvlink-vault] [--spec-swap] [--bench-spec-swap] [--spec-sass] [--spec-sass-tune out.spatch] [--spec-sass-fault-step N] [--spec-sass-judge-rate K] [--spec-sass-min-gain BPS] [--spec-sass-duty PCT] [--spec-sass-strict-sse] [--bench-spec-sass] [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--serve-slots 1..4] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-k8v4|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--attn-dlsa [path.safetensors]] [--attn-dlsa-min-seq N] [--attn-dlsa-key-fmt fp16|int8] [--dlsa-sal-scale F] [--no-b1-qmd-trim] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|1bit|1bit-512|1bit-1k|off] [--sam] [--spec auto|sam] [--ev-tau|--no-ev-tau] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
 m_fl_help:  db "--help", 0
 m_fl_h:     db "-h", 0
 m_def_p:    db "The capital of France is", 0
@@ -196,7 +201,18 @@ m_fl_nvlv:  db "--nvlink-vault", 0
 m_fl_nvlvf: db "--nvlink-vault-full", 0
 m_fl_bnvlv: db "--bench-nvlink-vault", 0
 m_fl_sswap: db "--spec-swap", 0
-m_fl_bssw:  db "--bench-spec-swap", 0
+m_fl_bssw:      db "--bench-spec-swap", 0
+m_fl_ssass:     db "--spec-sass", 0
+m_fl_sstune:    db "--spec-sass-tune", 0
+m_fl_ssflt:     db "--spec-sass-fault-step", 0
+m_fl_ssjrate:   db "--spec-sass-judge-rate", 0
+m_fl_ssgain:    db "--spec-sass-min-gain", 0
+m_fl_ssduty:    db "--spec-sass-duty", 0
+m_fl_ssstrict:  db "--spec-sass-strict-sse", 0
+m_fl_bssass:    db "--bench-spec-sass", 0
+m_err_ss_tp1:   db "[ERR] --spec-sass / --spec-sass-tune / --bench-spec-sass require --single-card (TP=1 + NVLink peer GPU 1)", 10, 0
+m_err_ss_duty:  db "[ERR] --spec-sass-duty: expected integer percentage in 10..100", 10, 0
+m_err_ss_jrate: db "[ERR] --spec-sass-judge-rate: expected integer K >= 1", 10, 0
 m_err_nvlv_val:  db "[ERR] --nvlink-vault: expected slot count in 1..64", 10, 0
 m_err_nvlv_tp1:  db "[ERR] --nvlink-vault requires --single-card (TP=1 serving GPU + NVLink peer vault GPU)", 10, 0
 m_err_nvlvf_req: db "[ERR] --nvlink-vault-full requires --nvlink-vault", 10, 0
@@ -1748,9 +1764,117 @@ _start:
     lea     rsi, [rel m_fl_bssw]
     call    str_eq
     test    rax, rax
-    jz      .chk_dump_fl
+    jz      .chk_ssass_fl
     mov     dword [rel g_spec_swap_enabled], 1
     mov     dword [rel g_bench_spec_swap], 1
+    jmp     .arg_next
+.chk_ssass_fl:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_ssass]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_sstune_fl
+    mov     dword [rel g_spec_sass_enabled], 1
+    mov     dword [rel g_spec_swap_enabled], 1
+    mov     dword [rel g_ssj_enabled], 1
+    jmp     .arg_next
+.chk_sstune_fl:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_sstune]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_ssflt_fl
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rax, [r13 + rbx*8]
+    mov     [rel g_spec_sass_tune_path], rax
+    mov     dword [rel g_spec_swap_enabled], 1
+    mov     dword [rel g_ssj_enabled], 1
+    jmp     .arg_next
+.chk_ssflt_fl:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_ssflt]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_ssjrate_fl
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_u64
+    mov     [rel g_spec_sass_fault_step], eax
+    jmp     .arg_next
+.chk_ssjrate_fl:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_ssjrate]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_ssgain_fl
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_u64
+    test    rax, rax
+    jz      .bad_ss_jrate
+    mov     [rel g_ssj_rate], eax
+    jmp     .arg_next
+.bad_ss_jrate:
+    lea     rdi, [rel m_err_ss_jrate]
+    call    sys_write_str
+    jmp     .die
+.chk_ssgain_fl:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_ssgain]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_ssduty_fl
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_u64
+    mov     [rel g_spec_sass_min_gain_bps], eax
+    jmp     .arg_next
+.chk_ssduty_fl:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_ssduty]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_ssstrict_fl
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_u64
+    cmp     rax, 10
+    jb      .bad_ss_duty
+    cmp     rax, 100
+    ja      .bad_ss_duty
+    mov     [rel g_spec_sass_duty_pct], eax
+    jmp     .arg_next
+.bad_ss_duty:
+    lea     rdi, [rel m_err_ss_duty]
+    call    sys_write_str
+    jmp     .die
+.chk_ssstrict_fl:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_ssstrict]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_bssass_fl
+    mov     dword [rel g_spec_sass_strict_sse], 1
+    jmp     .arg_next
+.chk_bssass_fl:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_bssass]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_dump_fl
+    mov     dword [rel g_spec_sass_bench], 1
+    mov     dword [rel g_spec_swap_enabled], 1
+    mov     dword [rel g_ssj_enabled], 1
     jmp     .arg_next
 .chk_dump_fl:
 %ifdef DUMP_DF2_TAPS
@@ -1826,6 +1950,29 @@ _start:
     call    sys_write_str
     jmp     .die
 .nvlv_tp1_ok:
+    cmp     dword [rel g_spec_sass_enabled], 0
+    jne     .chk_ss_tp1
+    cmp     dword [rel g_spec_sass_bench], 0
+    jne     .chk_ss_tp1
+    cmp     qword [rel g_spec_sass_tune_path], 0
+    je      .ssass_cfg_ok
+.chk_ss_tp1:
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .ss_auto_vault
+    lea     rdi, [rel m_err_ss_tp1]
+    call    sys_write_str
+    jmp     .die
+.ss_auto_vault:
+    ; Default to 8 Mind-Git rollback slots for live --spec-sass / --bench-spec-sass
+    cmp     dword [rel g_spec_sass_enabled], 0
+    jne     .ss_av_chk
+    cmp     dword [rel g_spec_sass_bench], 0
+    je      .ssass_cfg_ok
+.ss_av_chk:
+    cmp     dword [rel g_nvl_vault_slots], 0
+    jne     .ssass_cfg_ok
+    mov     dword [rel g_nvl_vault_slots], 8
+.ssass_cfg_ok:
     cmp     dword [rel g_tp1_mode], 0
     je      .tp1_cfg_ok
     cmp     qword [rel cfg_df2_path], 0
@@ -2323,8 +2470,30 @@ _start:
     jmp     .exit_ok
 .chk_bench_ssw_mode:
     cmp     dword [rel g_bench_spec_swap], 0
-    je      .no_pr4_modes
+    je      .chk_bench_ssass_mode
     call    q38_run_bench_spec_swap
+    push    rax
+    call    q38_pr4_shutdown
+    pop     rax
+    test    eax, eax
+    js      .die
+    jmp     .exit_ok
+.chk_bench_ssass_mode:
+    cmp     dword [rel g_spec_sass_bench], 0
+    je      .chk_ss_tune_mode
+    call    sse_run_bench_spec_sass
+    push    rax
+    call    q38_pr4_shutdown
+    pop     rax
+    test    eax, eax
+    js      .die
+    jmp     .exit_ok
+.chk_ss_tune_mode:
+    mov     rdi, [rel g_spec_sass_tune_path]
+    test    rdi, rdi
+    jz      .no_pr4_modes
+    xor     esi, esi                        ; 0 -> default 64 iters/kernel
+    call    sse_tune_offline
     push    rax
     call    q38_pr4_shutdown
     pop     rax
@@ -2705,6 +2874,15 @@ _start:
     push    rax                                 ; [rsp] = t0_tg
     mov     r15, [rel cfg_n_gen]
 
+    ; Start background SPEC-SASS GPU 1 SYS_clone worker AFTER prefill so real prompt activations exist
+    cmp     dword [rel g_spec_sass_enabled], 0
+    je      .ss_no_bg_start
+    xor     edi, edi
+    call    sse_start
+    test    rax, rax
+    js      .die
+.ss_no_bg_start:
+
     cmp     qword [rel cfg_df2_path], 0
     je      .gen_lp
 
@@ -2930,6 +3108,25 @@ _start:
     jge     .gen_lp_end
     mov     edi, r14d
     call    q38_loop_on_token
+    ; Speculative SASS step boundary: poll judge, optional M5 drill, pop/swap champion
+    cmp     dword [rel g_spec_sass_enabled], 0
+    je      .ss_no_hook
+    mov     edi, ebp                        ; step
+    mov     esi, ebx                        ; pos
+    mov     edx, r14d                       ; next_tok to save in Mind-Git vault
+    call    sse_live_step_hook
+    test    eax, eax
+    js      .die
+    cmp     eax, 2                          ; 2 = fault caught -> Mind-Git vault restored!
+    jne     .ss_no_hook
+    mov     edi, [rel g_sse_last_vault_slot]
+    call    mg_vault_get_slot
+    test    rax, rax
+    jz      .ss_no_hook
+    mov     ebx, [rax + 4]                  ; MGS_POS: rewind pos
+    mov     ebp, [rax + 8]                  ; MGS_STEP: rewind step
+    mov     r14d, [rax + 16]                ; MGS_NEXT_TOK: rewind input token
+.ss_no_hook:
     ; Forward next 1 token at pos = rbx
     mov     [rel one_tok], r14d
     lea     rdi, [rel one_tok]
@@ -2939,6 +3136,11 @@ _start:
     test    eax, eax
     js      .die
     mov     r14d, eax
+    cmp     dword [rel g_spec_sass_enabled], 0
+    je      .ss_no_probe
+    mov     edi, ebp                        ; step
+    call    sse_live_probe_after_step
+.ss_no_probe:
 %ifdef DUMP_DF2_TAPS
     mov     rdi, [rel cfg_dump_fd]
     test    rdi, rdi
@@ -3280,6 +3482,7 @@ _start:
     lea     rdi, [rel m_usage]
     call    sys_write_str
 .die:
+    call    sse_stop
     mov     edi, 1
     call    sys_exit_group
 

@@ -455,4 +455,33 @@ Run upstream GGUF directly with Register-Direct Planar (`--decode-compact`, savi
 (cd ./Qwen3.8-27B-V100-FP6-Diamond && sha256sum -c SHA256SUMS)
 ```
 
+---
+
+### 10. NVLink Speculative SASS & Rollback Vault (`--single-card` TP=1 + Peer GPU)
+
+Keep serving on GPU 0 (`--single-card` TP=1) while the idle NVLink peer GPU 1 hosts both the zero-SM-tax **Mind-Git rollback vault** (`--nvlink-vault`) and the pure-NASM **shadow judge + `SYS_clone` SM70 SASS evolver** (`--spec-sass`). Immutable GPU 0 weight slabs are mapped into GPU 1's UVA page table via `GPU_ALLOC_PEER` (`0 MiB` duplicate weights on GPU 1; plain `--single-card` without `--nvlink-vault` / `--spec-sass` keeps GPU 1 at `0 MiB`).
+
+- **Thermal guard:** Pauses background GPU 1 search in `250 ms` quanta when hwmon reports GPU 0 >= `58 C` or GPU 1 >= `68 C` (always monitor external `nvidia-smi` telemetry when hwmon is unavailable, and keep sustained GPU 0 temps well under safe blower limits). Use `--spec-sass-duty 10..100` (default `50%`) to bound peer duty cycle.
+- **Safety gates:** Every candidate passes the pure-NASM SM70 legality verifier (`ssv_verify_pair`), first-time M3/M4 `SYS_fork` isolation check, 6-round interleaved ABBA 4-word hardware-timestamp gate (`gain_bps >= --spec-sass-min-gain` AND `>= 3x` measured paired A/A noise floor), and strict `0`-ULP + IEEE-754 NaN bitwise comparison (`ssj_k_cmp_u32_sm70`). Before any live GPU 0 QMD hot-swap, a Mind-Git snapshot is saved; any asynchronous shadow mismatch bans the candidate SHA-256 (256-entry ring), reverts `dw48..dw49` to immutable `G_PROG_VA`, restores the vault slot over NVLink, and replays deterministically.
+
+```bash
+# Live speculative SASS evolution with automatic Mind-Git rollback snapshots (defaults to 8 slots)
+./voltasm -m ./Qwen3.8-27B-V100-FP6-Diamond --single-card --nvlink-vault 8 \
+  --spec-sass --spec-sass-min-gain 50 --spec-sass-duty 50 \
+  --spec-sass-judge-rate 1 --spec-sass-strict-sse \
+  -p "Explain Volta scoreboard barriers and L0 instruction cache tiling." -n 256
+
+# Deterministic M5 strip_lds_wait fault-injection rollback drill at decode step 4
+./voltasm -m ./Qwen3.8-27B-V100-FP6-Diamond --single-card --nvlink-vault 8 \
+  --spec-sass --spec-sass-fault-step 4 \
+  -p "The capital of France is" -n 32
+
+# Deterministic silicon self-test (Golden ref + clean shadow judge + M5 fault/rollback + ABBA bench)
+./voltasm -m ./Qwen3.8-27B-V100-FP6-Diamond --single-card --bench-spec-sass
+
+# Offline .spatch binary autotuner (writes 128 B "SPAT" v1 header + SM70 payload on verified win)
+./voltasm -m ./Qwen3.8-27B-V100-FP6-Diamond --single-card \
+  --spec-sass-tune ./best_sm70.spatch --spec-sass-min-gain 50 --spec-sass-duty 50
+```
+
 See [`BENCHMARKS.md`](BENCHMARKS.md) for full throughput & quality tables, [`TESTS.md`](TESTS.md) for CPU/oracle/silicon verification tiers, and [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) for hardware caveats and rejected negative results.
