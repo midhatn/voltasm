@@ -44,6 +44,8 @@ extern k_embed_i4g64_batch_q38
 extern k_gemm_vfp6_rd32_h884_sm70
 extern k_gemm_i8g64_rd32_h884_sm70
 extern k_gemm_vfp6_rd32_swiglu_h884_sm70
+extern k_gemm_i3g128_rd32_h884_sm70
+extern k_gemm_i3g128_rd32_swiglu_h884_sm70
 extern k_gemv_bn8_ffn_swiglu_vfp6_sm70
 extern k_gemv_bn8_hmma_vfp6_db_sm70
 extern k_gemv_bn8_hmma_i8g64_8w_sm70
@@ -1718,6 +1720,8 @@ emit_dq_and_gemm:
     je      .chk_rd32_skip
     cmp     eax, QT_I8G64_RD32
     je      .chk_rd32_skip
+    cmp     eax, QT_I3G128_RD32
+    je      .chk_rd32_skip
     cmp     eax, QT_Q5K_SOA16
     jb      .do_dequant
     cmp     eax, QT_Q5K_Q6FMT_SOA16
@@ -1758,9 +1762,14 @@ emit_dq_and_gemm:
     mov     eax, [rsp + 36]
     cmp     eax, QT_VFP6_RD32
     je      .emit_h884_vfp6
+    cmp     eax, QT_I3G128_RD32
+    je      .emit_h884_i3g128
     cmp     eax, QT_I8G64_RD32
     jne     .use_gemm_128_std
     lea     rsi, [rel k_gemm_i8g64_rd32_h884_sm70]
+    jmp     .emit_h884_common
+.emit_h884_i3g128:
+    lea     rsi, [rel k_gemm_i3g128_rd32_h884_sm70]
     jmp     .emit_h884_common
 .emit_h884_vfp6:
     lea     rsi, [rel k_gemm_vfp6_rd32_h884_sm70]
@@ -3731,10 +3740,20 @@ q38_engine_init:
     mov     qword [rel g_prof_tmp_dq], 0
 %endif
     mov     rax, [rsp + 8]
-    cmp     dword [rax + SL_GDN_QKV*GSLOT_SIZE  + GSLOT_QTYPE], QT_VFP6_RD32
+    mov     ecx, [rax + SL_GDN_QKV*GSLOT_SIZE  + GSLOT_QTYPE]
+    cmp     ecx, [rax + SL_GDN_GATE*GSLOT_SIZE + GSLOT_QTYPE]
     jne     .gq_std_path
-    cmp     dword [rax + SL_GDN_GATE*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
+    cmp     ecx, QT_VFP6_RD32
+    je      .gq_rd32_vfp6
+    cmp     ecx, QT_I3G128_RD32
     jne     .gq_std_path
+    mov     rcx, [rax + SL_GDN_QKV*GSLOT_SIZE  + GSLOT_VA]
+    mov     [rsp + 16], rcx
+    mov     rcx, [rax + SL_GDN_GATE*GSLOT_SIZE + GSLOT_VA]
+    mov     [rsp + 24], rcx
+    EMIT_Q  k_gemm_i3g128_rd32_h884_sm70, 80, 1, 256, 192, 0xc400
+    jmp     .gq_fill_cbuf
+.gq_rd32_vfp6:
     mov     rcx, [rax + SL_GDN_QKV*GSLOT_SIZE  + GSLOT_VA]
     mov     [rsp + 16], rcx
     mov     rcx, [rax + SL_GDN_GATE*GSLOT_SIZE + GSLOT_VA]
@@ -4100,12 +4119,24 @@ q38_engine_init:
     mov     qword [rel g_prof_tmp_dq], 0
 %endif
     mov     rax, [rsp + 8]
-    cmp     dword [rax + SL_ATT_Q*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
+    mov     ecx, [rax + SL_ATT_Q*GSLOT_SIZE + GSLOT_QTYPE]
+    cmp     ecx, [rax + SL_ATT_K*GSLOT_SIZE + GSLOT_QTYPE]
     jne     .aq_std_path
-    cmp     dword [rax + SL_ATT_K*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
+    cmp     ecx, [rax + SL_ATT_V*GSLOT_SIZE + GSLOT_QTYPE]
     jne     .aq_std_path
-    cmp     dword [rax + SL_ATT_V*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
+    cmp     ecx, QT_VFP6_RD32
+    je      .aq_rd32_vfp6
+    cmp     ecx, QT_I3G128_RD32
     jne     .aq_std_path
+    mov     rcx, [rax + SL_ATT_Q*GSLOT_SIZE + GSLOT_VA]
+    mov     [rsp + 16], rcx
+    mov     rcx, [rax + SL_ATT_K*GSLOT_SIZE + GSLOT_VA]
+    mov     [rsp + 24], rcx
+    mov     rcx, [rax + SL_ATT_V*GSLOT_SIZE + GSLOT_VA]
+    mov     [rsp + 32], rcx
+    EMIT_Q  k_gemm_i3g128_rd32_h884_sm70, 80, 1, 256, 192, 0xc400
+    jmp     .aq_fill_cbuf
+.aq_rd32_vfp6:
     mov     rcx, [rax + SL_ATT_Q*GSLOT_SIZE + GSLOT_VA]
     mov     [rsp + 16], rcx
     mov     rcx, [rax + SL_ATT_K*GSLOT_SIZE + GSLOT_VA]
@@ -4565,12 +4596,16 @@ q38_engine_init:
     ; ===================== DENSE SWIGLU FFN (all 64 layers) =====================
     ; (post_attention_norm fused into AR #1 above!)
 
-    ; 2a. ffn_gate (8704 x 5120): native QT_VFP6_RD32 fused Dual-SwiGLU OR QT_F16 / SOA16 / fallback DQ
+    ; 2a. ffn_gate (8704 x 5120): native QT_VFP6_RD32 / QT_I3G128_RD32 fused Dual-SwiGLU OR QT_F16 / SOA16 / fallback DQ
     mov     rax, [rsp + 8]
-    cmp     dword [rax + SL_FFN_GATE*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
+    mov     ecx, [rax + SL_FFN_GATE*GSLOT_SIZE + GSLOT_QTYPE]
+    cmp     ecx, [rax + SL_FFN_UP*GSLOT_SIZE   + GSLOT_QTYPE]
     jne     .ffn_std_path
-    cmp     dword [rax + SL_FFN_UP*GSLOT_SIZE   + GSLOT_QTYPE], QT_VFP6_RD32
+    cmp     ecx, QT_VFP6_RD32
+    je      .ffn_rd32_ok
+    cmp     ecx, QT_I3G128_RD32
     jne     .ffn_std_path
+.ffn_rd32_ok:
     mov     rcx, [rax + SL_FFN_GATE*GSLOT_SIZE + GSLOT_VA]
     mov     [rsp + 16], rcx
     mov     rcx, [rax + SL_FFN_UP*GSLOT_SIZE   + GSLOT_VA]
@@ -4586,7 +4621,13 @@ q38_engine_init:
     call    mark_prof_dq
 .np11_vfp6:
 %endif
+    mov     rax, [rsp + 8]
+    cmp     dword [rax + SL_FFN_GATE*GSLOT_SIZE + GSLOT_QTYPE], QT_I3G128_RD32
+    je      .ffn_rd32_i3
     EMIT_Q  k_gemm_vfp6_rd32_swiglu_h884_sm70, 80, 1, 256, 192, 0xc400
+    jmp     .dual_fill_cbuf
+.ffn_rd32_i3:
+    EMIT_Q  k_gemm_i3g128_rd32_swiglu_h884_sm70, 80, 1, 256, 192, 0xc400
     jmp     .dual_fill_cbuf
 .ffn_std_path:
     mov     qword [rsp + 32], 0                 ; last_dq_qmd = 0 (for Q11 mark_prof_dq!)

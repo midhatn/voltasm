@@ -93,6 +93,8 @@ BASELINE_MAX_R = {
     "k_gemm_vfp6_rd32_h884_sm70": (183, 2),
     "k_gemm_i8g64_rd32_h884_sm70": (183, 2),
     "k_gemm_vfp6_rd32_swiglu_h884_sm70": (183, 2),
+    "k_gemm_i3g128_rd32_h884_sm70": (183, 2),
+    "k_gemm_i3g128_rd32_swiglu_h884_sm70": (183, 2),
 }
 
 
@@ -241,8 +243,8 @@ class TestNvlinkWatchdogStatic(unittest.TestCase):
                                 f"Unbounded STRONG.SYS loop in unexpected kernel {name}[{ti}..{i}]",
                             )
 
-        self.assertEqual(len(found_loops), 16)
-        self.assertEqual(sum(found_loops.values()), 24)
+        self.assertEqual(len(found_loops), 18)
+        self.assertEqual(sum(found_loops.values()), 28)
 
 
 class TestBarrierOnlyWatchdogEmu(unittest.TestCase):
@@ -1022,6 +1024,7 @@ class TestSpWaitAgMacroEmu(unittest.TestCase):
         for kname in (
             "k_gemm_vfp6_rd32_h884_sm70",
             "k_gemm_i8g64_rd32_h884_sm70",
+            "k_gemm_i3g128_rd32_h884_sm70",
             "k_gemm_mixed_soa16_256x128_8w_hsk_h884_sm70",
         ):
             _, kbytes = kmap[kname]
@@ -1031,6 +1034,7 @@ class TestSpWaitAgMacroEmu(unittest.TestCase):
             )
         for kname in (
             "k_gemm_vfp6_rd32_swiglu_h884_sm70",
+            "k_gemm_i3g128_rd32_swiglu_h884_sm70",
             "k_dual_gemm_f16_256x128_8w_hsk_h884_swiglu_sm70",
             "k_dual_gemm_q5k_soa16_256x128_8w_hsk_h884_swiglu_sm70",
             "k_dual_gemm_q6k_soa16_256x128_8w_hsk_h884_swiglu_sm70",

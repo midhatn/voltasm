@@ -736,8 +736,8 @@ class TestLmhead1BitSm70(unittest.TestCase):
         self.assertEqual(len(re.findall(r"\bcall\s+gpu_alloc\b", js)), 1)
         # Tail-append order strictly right after kernels_diamond_v3_sm70.asm
         inc_lines = [ln.strip() for ln in ka.splitlines() if ln.strip().startswith("%include ")]
-        self.assertEqual(inc_lines[-2], '%include "kernels_diamond_v3_sm70.asm"')
-        self.assertEqual(inc_lines[-1], '%include "kernels_lmhead_1bit_sm70.asm"')
+        v3_idx = inc_lines.index('%include "kernels_diamond_v3_sm70.asm"')
+        self.assertEqual(inc_lines[v3_idx + 1], '%include "kernels_lmhead_1bit_sm70.asm"')
 
 
 if __name__ == "__main__":
