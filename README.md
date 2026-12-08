@@ -307,11 +307,12 @@ voltasm/
 ├── toolchain/                 # Standalone Python 3 stdlib SM70/SM86 assembler, decoder, SM70 emulator, Ampere QMD v3.0 & 3 auditors
 ├── tests/                     # Toolchain, SM70 emulator, KV V-centering, Ampere QMD, sandbox, Diamond-Loop, server/URC/HGCA/batch/Vision & hygiene gates
 ├── examples/                  # Standalone .sass kernels + bare-metal Dual-V100 NVRM/NVLink smoke binaries
-└── docs/                      # Deep engineering references & CLI recipes (9 focused documents)
+└── docs/                      # Deep engineering references & CLI recipes (11 focused documents)
 ```
 
 ### Documentation Index
 
+- [`docs/DIAMOND_V1_TO_V3_MANUAL.md`](docs/DIAMOND_V1_TO_V3_MANUAL.md) — Complete, self-contained engineering manual covering Diamond quantization (`v1 → v2 → v3`) and native Volta `SM70` SASS co-design (bit layouts, zero-XU unpacking, `RD32` bijection, selective splicing, 3-stage kernel fusion, `TP=1` single-card mode, hazard laws, 5-layer verification & `NO-GO` archive)
 - [`docs/RECIPES.md`](docs/RECIPES.md) — Quick-pick decision table, recommended main `--serve` recipe, and verified CLI playbooks for coding agents, `256K–512K` context (`kv_v_center.safetensors`), ACE/GEPA reasoning, sampled generation, vision, `B=16` batching, GGUF, looping, and diagnostics
 - [`docs/ROADMAP_V2.md`](docs/ROADMAP_V2.md) — Future Hugging Face Diamond v2 / `Qwen4-27B` model checkpoint roadmap (`V100-FP6` v2 re-quant, opt-in D-LSA sparse-attention sidecar, optional open-gate loop adapter, optional in-attention KV/token compression upgrade)
 
