@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""CPU-only contract & CLI fail-closed tests for NVLink Mind-Git vault (PR B)."""
+"""CPU-only contract & CLI fail-closed tests for the NVLink Mind-Git rollback vault."""
 import os
 import pathlib
 import re
