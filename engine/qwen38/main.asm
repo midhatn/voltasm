@@ -37,7 +37,7 @@ extern g_dlsa_key_int8, g_dlsa_sal_scale_bits, g_dlsa_hash
 extern g_sampling_active, g_sampler_cfg, g_req_rng, g_presence_bitset
 extern g_cli_temp, g_cli_top_p, g_cli_top_k, g_cli_pres_pen, g_cli_seed, g_cli_has_seed
 extern g_df2_last_prob_n_comm, pr7_rng_seed, pr7_presence_reset, pr7_presence_mark
-extern g_frspec_m, g_sam_enabled, g_sam_min_len, g_spec_auto, g_df2_ret_cap
+extern g_frspec_m, g_lmh_1bit_kg, g_sam_enabled, g_sam_min_len, g_spec_auto, g_df2_ret_cap
 extern g_embed_host, g_embed_host_mode, g_host_reserve_mib, g_pc_evict_only, g_pc_min_tokens
 extern meminfo_read_avail_mib, mem_admit_host_mib
 extern g_sam_steps, g_sam_acc_total, g_sam_draft_toks, g_plain_steps
@@ -73,7 +73,7 @@ extern q38_dump_gdn_state
 %endif
 
 section .rodata
-m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--serve-slots 1..4] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-k8v4|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--attn-dlsa [path.safetensors]] [--attn-dlsa-min-seq N] [--attn-dlsa-key-fmt fp16|int8] [--dlsa-sal-scale F] [--no-b1-qmd-trim] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|off] [--sam] [--spec auto|sam] [--ev-tau|--no-ev-tau] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
+m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--serve-slots 1..4] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-k8v4|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--attn-dlsa [path.safetensors]] [--attn-dlsa-min-seq N] [--attn-dlsa-key-fmt fp16|int8] [--dlsa-sal-scale F] [--no-b1-qmd-trim] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|1bit|1bit-1k|off] [--sam] [--spec auto|sam] [--ev-tau|--no-ev-tau] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
 m_fl_help:  db "--help", 0
 m_fl_h:     db "-h", 0
 m_def_p:    db "The capital of France is", 0
@@ -212,6 +212,9 @@ m_vis_end:  db ")", 10, 0
 m_val_16k:  db "16k", 0
 m_val_32k:  db "32k", 0
 m_val_64k:  db "64k", 0
+m_val_1bit: db "1bit", 0
+m_val_1bit1k: db "1bit-1k", 0
+m_val_1bit512: db "1bit-512", 0
 m_val_off:  db "off", 0
 m_val_auto: db "auto", 0
 m_val_sam:  db "sam", 0
@@ -347,6 +350,7 @@ _start:
     mov     dword [rel g_max_seq], 4096
     mov     dword [rel g_rope_fp64], 0
     mov     dword [rel g_frspec_m], 0
+    mov     dword [rel g_lmh_1bit_kg], 0
     mov     dword [rel g_df2_ret_cap], 0
     mov     dword [rel g_sam_enabled], 0
     mov     dword [rel g_sam_min_len], 10
@@ -723,6 +727,7 @@ _start:
     test    rax, rax
     jz      .fr_64
     mov     dword [rel g_frspec_m], 16384
+    mov     dword [rel g_lmh_1bit_kg], 0
     jmp     .arg_next
 .fr_64:
     push    rdi
@@ -730,8 +735,36 @@ _start:
     call    str_eq
     pop     rdi
     test    rax, rax
-    jz      .fr_off
+    jz      .fr_1bit
     mov     dword [rel g_frspec_m], 32768
+    mov     dword [rel g_lmh_1bit_kg], 0
+    jmp     .arg_next
+.fr_1bit:
+    push    rdi
+    lea     rsi, [rel m_val_1bit]
+    call    str_eq
+    pop     rdi
+    test    rax, rax
+    jnz     .fr_1bit_set256
+    push    rdi
+    lea     rsi, [rel m_val_1bit512]
+    call    str_eq
+    pop     rdi
+    test    rax, rax
+    jz      .fr_1bit_1k
+.fr_1bit_set256:
+    mov     dword [rel g_frspec_m], -1
+    mov     dword [rel g_lmh_1bit_kg], 256
+    jmp     .arg_next
+.fr_1bit_1k:
+    push    rdi
+    lea     rsi, [rel m_val_1bit1k]
+    call    str_eq
+    pop     rdi
+    test    rax, rax
+    jz      .fr_off
+    mov     dword [rel g_frspec_m], -1
+    mov     dword [rel g_lmh_1bit_kg], 512
     jmp     .arg_next
 .fr_off:
     lea     rsi, [rel m_val_off]
@@ -739,6 +772,7 @@ _start:
     test    rax, rax
     jz      .usage
     mov     dword [rel g_frspec_m], -1
+    mov     dword [rel g_lmh_1bit_kg], 0
     jmp     .arg_next
 .chk_sam:
     mov     rdi, r14

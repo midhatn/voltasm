@@ -3,6 +3,26 @@
 ;                       Included by qwen38_engine.asm (Zero overhead when off!)
 ; ============================================================================
 
+%define LMH1B_M_TILES           3880            ; 124,160 / 32
+%define LMH1B_N_SB              20              ; 5,120 / 256
+%define LMH1B_K_CHUNKS          40              ; 5,120 / 128
+%define LMH1B_SCAN_GRID_X       485             ; ceil(3880 / 8)
+%define LMH1B_PART_GRID_X       80              ; 80 CTAs x 8w x 4 = 2,560 cands/tok
+%define LMH1B_PART_NCAND        2560
+%define LMH1B_WBIN_BYTES        79462400        ; 3880 * 40 * 512 (75.78 MiB)
+%define LMH1B_RN_OFF            79462400        ; 512B-aligned
+%define LMH1B_RN_BYTES          248320          ; 124,160 * 2 (0.237 MiB)
+%define LMH1B_RAW_BYTES         79710720        ; 76.02 MiB/GPU exact
+%define LMH1B_ALLOC_BYTES       0x04e00000      ; 78 MiB (2 MiB huge-page aligned)
+
+; Scratch offsets inside existing 176 MiB G_WF16_VA (+0 B extra scratch VRAM!)
+%define LMH1B_MU_OFF            0x000000        ; init only: [5120] f32 = 20 KiB
+%define LMH1B_QBIN_OFF          0x000000        ; [<=16, 40, 2, 4 u32] <= 20 KiB
+%define LMH1B_ORD15_OFF         0x010000        ; [<=16, 124160] u16   <= 3.79 MiB
+%define LMH1B_PCAND_OFF         0x410000        ; [<=16, 2560] u32     <= 160 KiB
+%define LMH1B_IDX_OFF           0x450000        ; [<=16, 1024] u32     <= 64 KiB
+%define LMH1B_LOGITS_OFF        0x470000        ; [<=16, 1024] f32     <= 64 KiB
+
 q38_get_stage_va:
     mov     rax, [rel g_zero_stage]
     ret
@@ -1568,6 +1588,9 @@ build_df2_graphs:
 
     jmp     .df2_lmh_post
 .df2_lmh_diamond:
+    ; Multilingual 1-bit lm_head shortlist (--frspec 1bit / 1bit-1k; 0 B overhead when off!)
+    cmp     dword [rel g_lmh_1bit_active], 0
+    jne     .df2_dia_1bit
     ; DIAMOND 32K+512 (or 64K+512 / full) FR-Spec INT8 g=64 Draft lm_head + Supplement + Bitonic Top-16!
     mov     r14d, VOCAB_HALF                    ; default M_base = full 124,160
     cmp     qword [rel st_gpu_perm_lut + GSLOT_VA], 0
@@ -1679,6 +1702,126 @@ build_df2_graphs:
     mov     [rdx + 0x1a4], r8d                  ; vocab_off
     mov     [rdx + 0x1a8], r14d                 ; base_stride = M_base
     mov     dword [rdx + 0x1ac], 512            ; supp_stride = 512
+%ifdef PROFILE_QMD
+    mov     edi, 11
+    call    mark_prof
+    mov     edi, 12
+    call    mark_prof
+%endif
+    jmp     .df2_lmh_post
+
+.df2_dia_1bit:
+    ; 6-QMD lossless DFlash2 draft 1-bit shortlist chain (B=7, full 248K coverage, +0 B extra scratch!)
+    mov     r14d, [rel g_lmh_1bit_kg]           ; 256 (1bit) or 512 (1bit-1k), strictly < VOCAB_HALF!
+    ; 1. k_lmh_1bit_quant_q_sm70: 20x256 FWHT + 2-bit uniform query bit-planes
+    EMIT_Q  k_lmh_1bit_quant_q_sm70, 7, 1, 256, 48, 0x5100
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_QBIN_OFF
+    mov     [rdx + 0x160], r8                   ; q_bin_va
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_XF16_OFF + 10240]    ; x_f16_va[1..7]
+    mov     [rdx + 0x168], r8
+    mov     dword [rdx + 0x170], 5120           ; K
+    mov     dword [rdx + 0x174], 7              ; B
+    mov     dword [rdx + 0x178], 0              ; thresh_c = default 1.32f
+
+    ; 2. k_lmh_1bit_scan_q2_sm70: merged weighted Harley-Seal CSA scan -> ord15[7, 124160]
+    EMIT_Q  k_lmh_1bit_scan_q2_sm70, LMH1B_SCAN_GRID_X, 1, 256, 64, 0x2400
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_ORD15_OFF
+    mov     [rdx + 0x160], r8                   ; ord15_va
+    lea     r9, [rel g_lmh_1bit_va]
+    mov     r8, [r9 + r13*8]
+    mov     [rdx + 0x168], r8                   ; w_bin_va
+    add     r8, LMH1B_RN_OFF
+    mov     [rdx + 0x170], r8                   ; rn_f16_va
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_QBIN_OFF
+    mov     [rdx + 0x178], r8                   ; q_bin_va
+    mov     dword [rdx + 0x180], LMH1B_M_TILES  ; 3880
+    mov     dword [rdx + 0x184], LMH1B_K_CHUNKS ; 40
+    mov     dword [rdx + 0x188], 7              ; B
+
+    ; 3. k_lmh_1bit_part_topk_sm70: exact per-warp Top-4 -> 2,560 cands/tok (0 atomics)
+    EMIT_Q  k_lmh_1bit_part_topk_sm70, LMH1B_PART_GRID_X, 7, 256, 48, 0
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_PCAND_OFF
+    mov     [rdx + 0x160], r8                   ; part_cands_va
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_ORD15_OFF
+    mov     [rdx + 0x168], r8                   ; ord15_va
+    mov     dword [rdx + 0x170], VOCAB_HALF     ; 124160
+    mov     dword [rdx + 0x174], LMH1B_PART_GRID_X ; 80
+    mov     dword [rdx + 0x178], 7              ; B
+
+    ; 4. k_lmh_1bit_bsearch_sel_sm70: 15-step binary search + 2-pass ballot compaction -> [7, kg]
+    EMIT_Q  k_lmh_1bit_bsearch_sel_sm70, 7, 1, 256, 48, 0x100
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_IDX_OFF
+    mov     [rdx + 0x160], r8                   ; out_idx_va
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_PCAND_OFF
+    mov     [rdx + 0x168], r8                   ; part_cands_va
+    mov     dword [rdx + 0x170], LMH1B_PART_NCAND ; 2560
+    mov     [rdx + 0x174], r14d                 ; kg
+    mov     dword [rdx + 0x178], 7              ; B
+
+    ; 5. k_lmh_1bit_rerank_i8g64_sm70: 4-row overlapped exact QT_I8G64_RD32 rerank -> [7, kg]
+    mov     edx, r14d
+    add     edx, 3
+    shr     edx, 2                              ; ceil(kg / 4) CTAs
+    mov     ecx, 7
+    mov     r8d, 32
+    mov     r9d, 64
+    push    qword 0
+    lea     rsi, [rel k_lmh_1bit_rerank_i8g64_sm70]
+    call    emit_qmd
+    add     rsp, 8
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_LOGITS_OFF
+    mov     [rdx + 0x160], r8                   ; out_logits_va
+    mov     r9, r13
+    shl     r9, 4
+    lea     r8, [rel q38_gpu_lmhead]
+    mov     r8, [r8 + r9 + GSLOT_VA]
+    mov     [rdx + 0x168], r8                   ; w_i8g64_va
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_XF16_OFF + 10240]    ; x_f16_va[1..7]
+    mov     [rdx + 0x170], r8
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_IDX_OFF
+    mov     [rdx + 0x178], r8                   ; shortlist_idx_va
+    mov     dword [rdx + 0x180], 5120           ; K
+    mov     [rdx + 0x184], r14d                 ; kg
+    mov     dword [rdx + 0x188], 7              ; B
+    mov     dword [rdx + 0x18c], VOCAB_HALF     ; 124160
+
+    ; 6. k_lmh_1bit_top16_sm70: deterministic bitonic Top-16 w/ LUT remap -> PEER_DF2_Q19_T16
+    EMIT_Q  k_lmh_1bit_top16_sm70, 7, 1, 256, 48, 0x400
+    mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
+    mov     r8, [r12 + G_PEER_VA]
+    add     r8, PEER_DF2_Q19_T16_VAL_OFF
+    mov     [rdx + 0x160], r8                   ; out_val_va
+    mov     r8, [r12 + G_PEER_VA]
+    add     r8, PEER_DF2_Q19_T16_ID_OFF
+    mov     [rdx + 0x168], r8                   ; out_id_va (canonical!)
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_LOGITS_OFF
+    mov     [rdx + 0x170], r8                   ; logits_va
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_IDX_OFF
+    mov     [rdx + 0x178], r8                   ; local_row_va
+    mov     rcx, r13
+    shl     rcx, 4
+    lea     r8, [rel st_gpu_perm_lut]
+    mov     r8, [r8 + rcx + GSLOT_VA]
+    mov     [rdx + 0x180], r8                   ; perm_lut_va (0 = identity + vocab_off)
+    mov     [rdx + 0x188], r14d                 ; kg
+    mov     dword [rdx + 0x18c], 7              ; B
+    mov     r8d, r13d
+    imul    r8d, VOCAB_HALF
+    mov     [rdx + 0x190], r8d                  ; vocab_off
+    mov     dword [rdx + 0x194], VOCAB_HALF     ; M_local
 %ifdef PROFILE_QMD
     mov     edi, 11
     call    mark_prof
@@ -3533,6 +3676,330 @@ df2_maybe_apply_ev_tau:
     mov     eax, ebp
 .ev_ret:
     add     rsp, 8
+    pop     rbp
+    pop     rbx
+    ret
+
+; ============================================================================
+; Multilingual 1-Bit lm_head Shortlist Index (--frspec 1bit / 1bit-1k)
+;   Zero overhead (+0 B VRAM, +0 QMDs) when OFF.
+;   On-GPU startup build directly from QT_I8G64_RD32 q38_gpu_lmhead.
+; ============================================================================
+section .bss
+alignb 8
+g_lmh_1bit_va:          resq 2                  ; persistent W_bin + rn_f16 slab/GPU (0 when off)
+g_lmh_1bit_alloc_bytes: resq 1
+g_lmh_1bit_hmem:        resd 2
+g_lmh_1bit_active:      resd 1                  ; 1 only when index built cleanly on both GPUs
+
+section .rodata
+m_l1b_nodf2:    db "[INFO] --frspec 1bit: DFlash2 disabled; skipping 1-bit lm_head index (+0 B VRAM)", 10, 0
+m_l1b_badqt:    db "[WARN] --frspec 1bit requires QT_I8G64_RD32 lm_head; falling back to --frspec off", 10, 0
+m_l1b_oom:      db "[ERR] --frspec 1bit: gpu_alloc failed for 76.0 MiB/GPU (78 MiB aligned) index", 10, 0
+m_l1b_gpuerr:   db "[ERR] --frspec 1bit: GPU index build failed", 10, 0
+m_l1b_ok1:      db "[INFO] FR-Spec 1-bit lm_head: kg=", 0
+m_l1b_ok2:      db "/GPU (", 0
+m_l1b_ok3:      db " total), +76.0 MiB/GPU (78 MiB alloc), built in ", 0
+m_l1b_dot:      db ".", 0
+m_l1b_ok4:      db " ms", 10, 0
+
+section .text
+; q38_df2_lmh_1bit_init() -> rax = 0 OK/disabled/fallback, -1 fail-closed OOM/GPU error
+q38_df2_lmh_1bit_init:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 40
+
+    mov     dword [rel g_lmh_1bit_active], 0
+    mov     qword [rel g_lmh_1bit_va], 0
+    mov     qword [rel g_lmh_1bit_va + 8], 0
+    mov     dword [rel g_lmh_1bit_hmem], 0
+    mov     dword [rel g_lmh_1bit_hmem + 4], 0
+    mov     qword [rel g_lmh_1bit_alloc_bytes], 0
+
+    mov     eax, [rel g_lmh_1bit_kg]
+    test    eax, eax
+    jz      .l1bi_ok
+    mov     [rsp + 8], eax
+
+    cmp     dword [rel df2_enabled], 0
+    jne     .l1bi_chk_qt
+    mov     dword [rel g_lmh_1bit_kg], 0
+    lea     rdi, [rel m_l1b_nodf2]
+    call    sys_write_str
+    jmp     .l1bi_ok
+
+.l1bi_chk_qt:
+    cmp     dword [rel q38_gpu_lmhead + GSLOT_QTYPE], QT_I8G64_RD32
+    je      .l1bi_alloc
+    mov     dword [rel g_lmh_1bit_kg], 0
+    lea     rdi, [rel m_l1b_badqt]
+    call    sys_write_str
+    jmp     .l1bi_ok
+
+.l1bi_alloc:
+    mov     qword [rel g_lmh_1bit_alloc_bytes], LMH1B_ALLOC_BYTES
+    call    sys_clock_ns
+    mov     [rsp + 0], rax
+
+    xor     r13d, r13d
+.l1bi_alloc_rk:
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .l1bi_oom
+    mov     edi, r13d
+    call    gpu_set_active
+    mov     rdi, LMH1B_RAW_BYTES
+    xor     esi, esi
+    call    gpu_alloc
+    test    rax, rax
+    jz      .l1bi_oom
+    lea     rcx, [rel g_lmh_1bit_va]
+    mov     [rcx + r13*8], rax
+    lea     rcx, [rel g_lmh_1bit_hmem]
+    mov     [rcx + r13*4], edx
+    inc     r13d
+    cmp     r13d, 2
+    jl      .l1bi_alloc_rk
+
+    ; Submit 2-QMD DEP0-chained build (build_mu -> build_index) on BOTH GPUs concurrently!
+    xor     r13d, r13d
+.l1bi_sub_rk:
+    mov     edi, r13d
+    call    gpu_set_active
+    mov     rax, r13
+    imul    rax, G_STRIDE
+    lea     r12, [rel g_dev]
+    add     r12, rax
+    mov     rbx, [r12 + G_QMD_VA]               ; QMD slot 0: build_mu
+
+    ; --- Slot 0: k_lmh_1bit_build_mu_sm70 ---
+    lea     rsi, [rel k_lmh_1bit_build_mu_sm70]
+    lea     rax, [rel sass_kernels_start]
+    sub     rsi, rax
+    add     rsi, [r12 + G_PROG_VA]
+    mov     rdi, rbx
+    mov     rdx, 4096
+    lea     rcx, [rbx + QSLOT_CBUF_OFF]
+    mov     r8d, 48
+    mov     r9d, 0x2000
+    call    gpu_fill_qmd_base
+
+    mov     eax, [rbx + 17*4]
+    and     eax, ~(0x7f << 18)
+    or      eax, (0x11 << 18)
+    mov     [rbx + 17*4], eax
+    mov     eax, [rbx + 20*4]
+    and     eax, ~(0x7f << 17)
+    or      eax, (0x11 << 17)
+    mov     [rbx + 20*4], eax
+    mov     dword [rbx + 12*4], LMH1B_N_SB      ; gx = 20
+    mov     dword [rbx + 13*4], 1
+    mov     dword [rbx + 14*4], 1
+    mov     dword [rbx + 18*4], ((256 << 16) | QMD_VERSION_V02_02)
+
+    lea     rdx, [rbx + QSLOT_CBUF_OFF]
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_MU_OFF
+    mov     [rdx + 0x160], r8                   ; mu_out_va
+    mov     rcx, r13
+    shl     rcx, 4
+    lea     r9, [rel q38_gpu_lmhead]
+    mov     r8, [r9 + rcx + GSLOT_VA]
+    mov     [rdx + 0x168], r8                   ; w_i8g64_va
+    mov     dword [rdx + 0x170], LMH1B_M_TILES  ; 3880
+    mov     dword [rdx + 0x174], LMH1B_N_SB     ; 20
+    mov     eax, [rel g_vfp6_i8g64_v2]
+    mov     [rdx + DIA_I8G64_V2_C0], eax
+
+    ; DEP0 link slot 0 -> slot 1
+    lea     r14, [rbx + QSLOT_STRIDE]           ; QMD slot 1: build_index
+    mov     rax, r14
+    shr     rax, 8
+    mov     [rbx + QMD_DEP0_PTR_OFF], eax
+    or      dword [rbx + QMD_DEP0_CTRL_OFF], QMD_DW4_DEP_LINK
+
+    ; --- Slot 1: k_lmh_1bit_build_index_sm70 ---
+    lea     rsi, [rel k_lmh_1bit_build_index_sm70]
+    lea     rax, [rel sass_kernels_start]
+    sub     rsi, rax
+    add     rsi, [r12 + G_PROG_VA]
+    mov     rdi, r14
+    mov     rdx, 4096
+    lea     rcx, [r14 + QSLOT_CBUF_OFF]
+    mov     r8d, 64
+    xor     r9d, r9d
+    call    gpu_fill_qmd_base
+
+    mov     eax, [r14 + 17*4]
+    and     eax, ~(0x7f << 18)
+    or      eax, (0x11 << 18)
+    mov     [r14 + 17*4], eax
+    mov     eax, [r14 + 20*4]
+    and     eax, ~(0x7f << 17)
+    or      eax, (0x11 << 17)
+    mov     [r14 + 20*4], eax
+    mov     dword [r14 + 11*4], QMD_DW11_SYSMEMBAR
+    mov     dword [r14 + 12*4], LMH1B_M_TILES   ; gx = 3880
+    mov     dword [r14 + 13*4], 1
+    mov     dword [r14 + 14*4], 1
+    mov     dword [r14 + 18*4], ((256 << 16) | QMD_VERSION_V02_02)
+
+    lea     rdx, [r14 + QSLOT_CBUF_OFF]
+    lea     r9, [rel g_lmh_1bit_va]
+    mov     r8, [r9 + r13*8]
+    mov     [rdx + 0x160], r8                   ; w_bin_va
+    add     r8, LMH1B_RN_OFF
+    mov     [rdx + 0x168], r8                   ; rn_f16_va
+    mov     rcx, r13
+    shl     rcx, 4
+    lea     r9, [rel q38_gpu_lmhead]
+    mov     r8, [r9 + rcx + GSLOT_VA]
+    mov     [rdx + 0x170], r8                   ; w_i8g64_va
+    mov     r8, [r12 + G_WF16_VA]
+    add     r8, LMH1B_MU_OFF
+    mov     [rdx + 0x178], r8                   ; mu_local_va
+    mov     dword [rdx + 0x180], LMH1B_M_TILES  ; 3880
+    mov     dword [rdx + 0x184], LMH1B_N_SB     ; 20
+    mov     eax, [rel g_vfp6_i8g64_v2]
+    mov     [rdx + DIA_I8G64_V2_C0], eax
+
+    ; Arm 1W release semaphore on slot 1
+    inc     qword [r12 + G_SEM_SEQ]
+    mov     rax, [r12 + G_SEM_SEQ]
+    mov     rcx, [r12 + G_CTRL_VA]
+    add     rcx, CTRL_SEM_OFF
+    or      dword [r14 + 4*4], QMD_DW4_REL0_EN
+    mov     [r14 + QMD_REL0_ADDR_LO_OFF], ecx
+    shr     rcx, 32
+    and     ecx, 0xff
+    or      ecx, QMD_REL0_STRUCT_1W
+    mov     [r14 + QMD_REL0_ADDR_HI_OFF], ecx
+    mov     [r14 + QMD_REL0_PAYLOAD_OFF], eax
+
+    ; Temporary 8-dword PB at G_CTRL_VA + 0 (before graph build)
+    mov     r8, [r12 + G_CTRL_VA]
+    mov     dword [r8 + 0*4], NVM_HDR(1, NVC3C0_INV_SHADER_CACHES_NO_WFI, 1)
+    mov     dword [r8 + 1*4], NVC3C0_INV_ALL_CACHES_VAL
+    mov     dword [r8 + 2*4], NVM_HDR(1, NVC3C0_INVALIDATE_SKED_CACHES, 1)
+    mov     dword [r8 + 3*4], 0
+    mov     dword [r8 + 4*4], NVM_HDR(1, NVC3C0_SEND_PCAS_A, 1)
+    mov     rax, rbx
+    shr     rax, 8
+    mov     [r8 + 5*4], eax
+    mov     dword [r8 + 6*4], NVM_HDR(1, NVC3C0_SEND_SIGNALING_PCAS_B, 1)
+    mov     dword [r8 + 7*4], NVC3C0_PCAS_INVALIDATE_SCHEDULE
+
+    mfence
+    mov     eax, [r14 + QMD_REL0_PAYLOAD_OFF]
+    lfence
+    sfence
+
+    mov     rdi, r8
+    mov     esi, 8
+    call    gpu_submit_compute
+    inc     r13d
+    cmp     r13d, 2
+    jl      .l1bi_sub_rk
+
+    ; Wait for both GPUs to finish building W_bin + rn_f16
+    xor     r13d, r13d
+.l1bi_wt_rk:
+    mov     edi, r13d
+    call    gpu_set_active
+    mov     rax, r13
+    imul    rax, G_STRIDE
+    lea     r12, [rel g_dev]
+    add     r12, rax
+    mov     rdi, [r12 + G_CTRL_VA]
+    add     rdi, CTRL_SEM_OFF
+    mov     rsi, [r12 + G_SEM_SEQ]
+    call    gpu_wait_u64
+    test    rax, rax
+    js      .l1bi_gpu_fail
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .l1bi_gpu_fail
+    inc     r13d
+    cmp     r13d, 2
+    jl      .l1bi_wt_rk
+
+    call    sys_clock_ns
+    sub     rax, [rsp + 0]                      ; elapsed ns
+    xor     edx, edx
+    mov     rcx, 100000                         ; tenths of a ms
+    div     rcx
+    xor     edx, edx
+    mov     rcx, 10
+    div     rcx                                 ; rax = whole ms, rdx = tenths
+    mov     r14, rax
+    mov     r15, rdx
+
+    mov     dword [rel g_lmh_1bit_active], 1
+
+    lea     rdi, [rel m_l1b_ok1]
+    call    sys_write_str
+    mov     edi, [rsp + 8]
+    call    sys_print_u64
+    lea     rdi, [rel m_l1b_ok2]
+    call    sys_write_str
+    mov     edi, [rsp + 8]
+    shl     edi, 1
+    call    sys_print_u64
+    lea     rdi, [rel m_l1b_ok3]
+    call    sys_write_str
+    mov     rdi, r14
+    call    sys_print_u64
+    lea     rdi, [rel m_l1b_dot]
+    call    sys_write_str
+    mov     rdi, r15
+    call    sys_print_u64
+    lea     rdi, [rel m_l1b_ok4]
+    call    sys_write_str
+
+.l1bi_ok:
+    xor     eax, eax
+    jmp     .l1bi_ret
+
+.l1bi_oom:
+    lea     r15, [rel m_l1b_oom]
+    jmp     .l1bi_rollback
+.l1bi_gpu_fail:
+    lea     r15, [rel m_l1b_gpuerr]
+.l1bi_rollback:
+    xor     ebx, ebx
+.l1bi_free_rk:
+    lea     rcx, [rel g_lmh_1bit_va]
+    mov     rax, [rcx + rbx*8]
+    test    rax, rax
+    jz      .l1bi_free_nxt
+    mov     edi, ebx
+    call    gpu_set_active
+    lea     rcx, [rel g_lmh_1bit_va]
+    mov     rdi, [rcx + rbx*8]
+    mov     qword [rcx + rbx*8], 0
+    mov     rsi, LMH1B_ALLOC_BYTES
+    lea     rcx, [rel g_lmh_1bit_hmem]
+    mov     edx, [rcx + rbx*4]
+    mov     dword [rcx + rbx*4], 0
+    call    gpu_free
+.l1bi_free_nxt:
+    inc     ebx
+    cmp     ebx, 2
+    jl      .l1bi_free_rk
+    mov     qword [rel g_lmh_1bit_alloc_bytes], 0
+    mov     dword [rel g_lmh_1bit_active], 0
+    mov     rdi, r15
+    call    sys_write_str
+    mov     rax, -1
+.l1bi_ret:
+    add     rsp, 40
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
     pop     rbp
     pop     rbx
     ret

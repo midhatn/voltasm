@@ -715,9 +715,9 @@ class DFlash2QmdPruneAndGridTests(unittest.TestCase):
         self.assertRegex(src, r"(?m)^%define\s+DF2_SELH_SK\s+10\b")
         sk_calls = re.findall(r"^\s*call\s+emit_df2_rd32_gemm_sk\b", src, re.M)
         self.assertEqual(len(sk_calls), 3, "expected attn_conv_proj, ffn_conv_proj, sel_hidden to use split-K")
-        # All 4 Phase 2C FP16 consumers read rows [1..7] at ACT_XF16_OFF + 10240 (256B-aligned)
+        # All 6 Phase 2C FP16 consumers (4 baseline + 1-bit quant_q & rerank_i8g64) read rows [1..7] at ACT_XF16_OFF + 10240 (256B-aligned)
         p2c_reads = re.findall(r"^\s*(?:lea|add)\b[^;\n]*ACT_XF16_OFF\s*\+\s*10240\b", src, re.M)
-        self.assertEqual(len(p2c_reads), 4)
+        self.assertEqual(len(p2c_reads), 6)
 
     @unittest.skipUnless(shutil.which("nasm"), "requires nasm")
     def test_ablation_splitk_defines_assemble_cleanly(self) -> None:
