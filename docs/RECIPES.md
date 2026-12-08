@@ -18,6 +18,7 @@ huggingface-cli download MidhatN/Qwen3.8-27B-V100-FP6-Diamond --local-dir ./Qwen
 |---|---|---|---:|---:|---:|---:|
 | **Best Overall (Main Recipe)** | `--serve` + `--dflash2` + `--prefix-cache 4096` + `--frspec 64k` | `V100-FP6-Diamond` | `12.7 GiB` (`12,741 MiB`) | `306–489 tok/s` | `43–52 ms` warm | `8K–256K` |
 | **Coding Agents & Tool Calling** | `--serve` + `--dflash2` + `--frspec 64k` + `--prefix-cache 4096` (+ `--pc-evict-only`) | `V100-FP6-Diamond` | `12.7 GiB` (`12,741 MiB`) | `257–489 tok/s` | `43–273 ms` (`3.70×` burst) | `8K–256K` |
+| **Long-Horizon Agents (`32K` Compact)** | Dual: `--max-seq 65536\|98304 --dflash2 --df2-retrieve 32k --prefix-cache 4096`<br>Single `16GB`: `--single-card --embed-host --kv-k8v4 --max-seq 32768` | `Diamond v2` (`2×16G`) / `Diamond v3` (`1×16G`) | `~13.5–14.1 GiB` (`TP=2`, est.) / `13.4 GiB` (`13,699 MiB`, `TP=1`) | `223–339` (`TP=2`) / `50.6 tok/s` (`TP=1`) | `<120 ms` warm | `32K` active (unbounded turns) |
 | **Long-Ctx Retrieval Spec (`>2K`)** | `--dflash2` + `--df2-retrieve 16k\|32k` (+ `--spec auto`, auto `--ev-tau`) | `V100-FP6-Diamond` | `~12.7 GiB` (`+88/+174 MiB`) | `223–339 tok/s` (`320.2` w/ SAM) | `+1.04–1.17%` pp | `8K–256K` |
 | **Ultra-Long Context (`256K`)** | `--max-seq 262144 --kv-q8 --rope-fp64 --dflash2 --frspec 32k --spec auto` (auto `--embed-host`) | `V100-FP6-Diamond` | `15.4 GiB` (`15,767 MiB`) | `~292 tok/s` | ctx-dependent | `256K` |
 | **Ultra-Long Context (`512K`)** | `--max-seq 524288 --kv-fp4-nope --rope-fp64 --embed-host` (auto-loads `kv_v_center.safetensors`) | `V100-FP6-Diamond` | `~15.5 GiB` (`-41.2%` KV) | `~75.9 tok/s` (`~263` w/ `DFlash2`) | ctx-dependent | `512K` |
@@ -128,6 +129,109 @@ When serving concurrent agent bursts with `--serve` + `--prefix-cache`:
 - **Smart auto `--embed-host` (override: `--no-embed-host`):** stays `100%` GPU-resident on default short-context runs (`11,812 MiB/GPU` plain / `12,668 MiB/GPU` with `DFlash2` at `4K`), auto-enabling NUMA host embeddings only when estimated VRAM exceeds `vram_total - 512 MiB` (`15,872 MiB` on `16,384 MiB` V100) and host RAM admission passes (e.g., `256K` `Q8` triggers at `est_vram=16,147 MiB` and lands at `14,911 MiB/GPU`).
 - **Typed HTTP `400 context_over_budget`:** prompts exceeding `--max-seq` return OpenAI-formatted JSON `400` (`type: "context_over_budget"`, `code: "context_length_exceeded"`, plus integer `prompt_tokens`, `max_context_tokens`, `excess_tokens`, `active_slots`) without clobbering resident GPU slots.
 - **Automatic in-flight prefill coalescing:** active whenever `--serve` + `--prefix-cache` are combined (bounded `16`-slot hold queue, disconnect pruning, `0` FD leak). On a Dual-V100 `N=4` `13K` (`13,075`-tok) shared-prefix burst, total wall time drops **`90.74 -> 24.53 s` (`3.70×` speedup; `TTFT p50` `56.30 -> 23.49 s` = `2.40×`, `p95` `86.96 -> 24.30 s` = `3.58×`, `12,968 / 13,075` cached tokens on followers, `4/4` exact parity)**, identical `N=2` prompts clamp cleanly to `len - 1` (`3,767 / 3,768` cached tokens), and interleaved ABBA solo non-overlapping requests (`3,743` tok) measure **`1,273.28 -> 1,272.79 ms` (`-0.039%`)**.
+
+#### Proactive `32K` Context Compaction (Long-Horizon Terminal Agents)
+
+Instead of letting multi-step shell/debugging transcripts grow linearly until they overflow `--max-seq` (or saturate prefill time on large build logs), trigger **proactive client-side summarization** once accumulated tokens cross a working threshold (for example, `32,000` tokens on Dual-V100 or `22,000–24,000` tokens on Single-V100 `16GB`), folding old turns into a concise structured handoff note while preserving the verbatim `system` prompt and the most recent turns. This mirrors long-horizon terminal-agent harness practice (e.g., Terminus-2 / [Terminal-RSI](https://arxiv.org/abs/2610.22192): proactive summarization at `32,000` tokens inside a `96,000`-token call cap, `8,192` max output tokens/turn, `T=0.60`, `top_p=0.95`, `enable_thinking=False`) and plays directly to `voltasm`'s fast `<= 32K` prefill, KV, and `--df2-retrieve 32k` sweet spot.
+
+| Hardware Profile | Model | `--max-seq` | Proactive Compact At | Headroom Reserved (compaction + tool spike) | Notes |
+|---|---|---:|---:|---:|---|
+| **Dual `V100-16GB` (`TP=2`, recommended)** | `Diamond v2` | `65536` (`64K`) or `98304` (`96K`) | **`32,000` tok** | `33K–66K` tok | Pairs with `--dflash2 --df2-retrieve 32k --spec auto --sam-min-len 6` (covers the entire pre-compaction window) + `--prefix-cache 4096` |
+| **Single `V100-16GB` (`TP=1`, compact)** | [`Diamond v3`](https://huggingface.co/MidhatN/Qwen3.8-27B-V100-Diamond-v3) | `32768` (`32K`) | **`22,000–24,000` tok** | `8K–10K` tok | `13,699 MiB` (`50.61 tok/s`) with `--kv-k8v4` (`13,955 MiB`, `49.41 tok/s` with default Q8 KV); solo `--serve` (no `--dflash2`/`--prefix-cache` in `TP=1` yet) |
+| **Dual `V100-16GB` (max burst window)** | `Diamond v2` | `262144` (`256K`) | **`229,376` tok** | `32,768` tok | Leaves the last `32K` tokens strictly for the compaction pass (`--kv-q8 --rope-fp64`, auto `--embed-host`) |
+
+```bash
+# Dual V100-16GB (TP=2, Diamond v2): 96K safety ceiling, steady-state <= 32K via compaction
+./voltasm -m ./Qwen3.8-27B-V100-FP6-Diamond \
+  --dflash2 ./Qwen3.8-27B-V100-FP6-Diamond/dflash2 \
+  --df2-retrieve 32k --spec auto --sam-min-len 6 \
+  --frspec 64k --max-seq 98304 \
+  --prefix-cache 4096 --pc-evict-only --pc-min-tokens 1024 \
+  --model-id qwen3.8-27b-diamond \
+  --serve 127.0.0.1:8080
+
+# Single V100-16GB (TP=1, Diamond v3 compact text-only edition): 32K ceiling, compact at ~22K–24K
+./voltasm -m ./Qwen3.8-27B-V100-Diamond-v3 \
+  --single-card --embed-host --kv-k8v4 \
+  --max-seq 32768 \
+  --model-id qwen3.8-27b-diamond-v3 \
+  --serve 127.0.0.1:8080
+```
+
+*(Note: `--kv-k8v4` auto-loads `kv_v_center.safetensors` when present in the model directory, and `--frspec 1bit` can substitute for `--frspec 64k` on Dual-V100 for lossless multilingual draft-head shortlists. Pass `--no-prefill-think` to default new chat calls out of `<think>`, or toggle per request via `chat_template_kwargs` below.)*
+
+Minimal Python harness loop using `voltasm`'s exact `usage` counters (`prompt_tokens` + `completion_tokens`) for proactive compaction and typed HTTP `400 context_over_budget` (`error.excess_tokens`) as a fail-closed safety net:
+
+```python
+import openai
+
+client = openai.OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="not-needed")
+MODEL = "qwen3.8-27b-diamond"
+COMPACT_AT = 32_000   # Use 22_000–24_000 on 1x V100-16GB (--max-seq 32768)
+KEEP_RECENT = 4       # Recent user/assistant/tool messages kept verbatim
+NO_THINK = {"chat_template_kwargs": {"enable_thinking": False}}  # Omit to allow <think>
+
+COMPACT_PROMPT = (
+    "Summarize the completed session state for continuation. Include only verified facts: "
+    "(1) goal & constraints, (2) files inspected/edited with exact paths, "
+    "(3) commands run and pass/fail outputs, (4) unresolved errors, (5) exact next action."
+)
+
+def compact_history(messages: list[dict]) -> list[dict]:
+    """Keep messages[0] (system) byte-identical so Dual-V100 --prefix-cache reuses it."""
+    system_msg = messages[0]
+    body = messages[1:]
+    if len(body) <= KEEP_RECENT:
+        return messages
+    older, recent = body[:-KEEP_RECENT], body[-KEEP_RECENT:]
+    summary = client.chat.completions.create(
+        model=MODEL,
+        messages=[system_msg, *older, {"role": "user", "content": COMPACT_PROMPT}],
+        max_tokens=2048,
+        temperature=0.0,
+        extra_body=NO_THINK,
+    ).choices[0].message.content
+    handoff = {"role": "user", "content": f"[Compacted session state]\n{summary}"}
+    return [system_msg, handoff, *recent]
+
+def agent_step(messages: list[dict], max_tokens: int = 8192) -> tuple[str, list[dict]]:
+    try:
+        resp = client.chat.completions.create(
+            model=MODEL,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=0.6,
+            top_p=0.95,
+            extra_body=NO_THINK,
+        )
+    except openai.BadRequestError as exc:
+        err = exc.response.json().get("error", {})
+        if err.get("type") != "context_over_budget":
+            raise
+        # Reactive fallback when a single oversized tool output exceeds --max-seq
+        # (resident GPU slots remain intact). Truncate tail output using excess_tokens, then compact.
+        excess_chars = max(1, int(err.get("excess_tokens", 2048))) * 4
+        if len(messages) > 1 and isinstance(messages[-1].get("content"), str):
+            tail = messages[-1]["content"]
+            messages[-1]["content"] = tail[: max(512, len(tail) - excess_chars)] + "\n[...truncated]"
+        messages = compact_history(messages)
+        resp = client.chat.completions.create(
+            model=MODEL, messages=messages, max_tokens=max_tokens,
+            temperature=0.6, top_p=0.95, extra_body=NO_THINK,
+        )
+
+    reply = resp.choices[0].message.content or ""
+    messages.append({"role": "assistant", "content": reply})
+    # For stream=True, pass stream_options={"include_usage": True} and read chunk.usage on the final event.
+    used = (resp.usage.prompt_tokens or 0) + (resp.usage.completion_tokens or 0)
+    if used >= COMPACT_AT:
+        messages = compact_history(messages)
+    return reply, messages
+```
+
+- **Prefix-cache preservation (Dual-V100):** Keeping `messages[0]` (`system`) byte-identical before and after compaction preserves the shared system prefix in `--prefix-cache` so only the compacted handoff and recent turns prefill cold.
+- **Avoid low hard turn caps:** In long-horizon terminal tasks, capping agents at `~60` turns routinely terminates solvable hard tasks mid-fix; bound execution by wall-clock timeout and proactive compaction instead (keeping `max_turns` generous, e.g. `200–500+`).
+- **Low-latency action loops vs. deep planning:** Passing `chat_template_kwargs: {"enable_thinking": false}` instructs `voltasm`'s HTTP server to prefill an empty closed `<think>\n\n</think>\n\n` block for fast structured JSON/tool-call steps; omit it (or set `true`) on complex planning or root-cause analysis turns where `delta.reasoning_content` helps.
 
 ---
 
