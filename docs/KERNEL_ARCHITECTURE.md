@@ -1,11 +1,11 @@
-# Kernel & Execution Graph Architecture (`183` SM70 Kernels)
+# Kernel & Execution Graph Architecture (`204` SM70 Kernels)
 
 `voltasm` executes **Qwen3.8-27B** (`64` transformer layers: `48` Gated DeltaNet linear-attention
 layers + `16` full gated attention layers, `D = 5120`, `F = 17408`, `V = 248,320`, plus the
-`27`-block Vision Transformer) across **Dual NVIDIA Tesla V100-SXM2-16GB (`TP=2`)** using
-**`183` hand-assembled Volta `SM70` kernels** (`129,328` instruction slots = `2,069,248` bytes of
-kernel `.rodata` across `29` kernel modules, `65.8%` of `3.00 MiB` `PROG_ARENA_BYTES` with
-`1,077,248 B` [`1.027 MiB`] headroom) orchestrated by a pure x86-64 NASM `QMDv02_02` graph
+`27`-block Vision Transformer) across **Single (`--single-card`, `TP=1`) or Dual NVIDIA Tesla V100 (`TP=2`)** using
+**`204` hand-assembled Volta `SM70` kernels** (`110,176` instruction slots = `1,762,816` bytes of
+kernel `.rodata` across `39` kernel modules, `56.0%` of `3.00 MiB` `PROG_ARENA_BYTES` with
+`1,382,912 B` [`1.319 MiB`] headroom) orchestrated by a pure x86-64 NASM `QMDv02_02` graph
 runtime (`engine/qwen38/qwen38_engine.asm`).
 
 ---
@@ -29,7 +29,7 @@ runtime (`engine/qwen38/qwen38_engine.asm`).
    ├── Direct NVRM/UVM 580.x + NVLink 2.0 Driver (nvrm.asm, nvrm_consts.inc)
    │     ├── GPU 0 & GPU 1 VOLTA_COMPUTE_A (0xC3C0) QMDv02_02 DEPENDENT_QMD chains
    │     └── Dedicated 5-PCE Async Copy Engine COPY4 / NVC3B5 (async_ce_nvrm.inc)
-   └── 183 Hand-Assembled SM70 SASS Kernels (engine/kernels/kernels_all_q38.asm, 29 modules)
+   └── 204 Hand-Assembled SM70 SASS Kernels (engine/kernels/kernels_all_q38.asm, 39 modules)
 ```
 
 ---
@@ -181,37 +181,47 @@ Implemented in `engine/kernels/kernels_vision_sm70.asm` (`9` kernels),
 
 ---
 
-## 6. Complete Module Inventory (`29` Kernel Modules, `183` Kernels)
+## 6. Complete Module Inventory (`39` Kernel Modules, `204` Kernels)
 
 | Module (`engine/kernels/`) | Kernels | Primary Role |
 |---|---:|---|
 | `kernels_decode_rd32_sm70.asm` | 22 | `RD32` register-direct planar GGUF decode GEMVs, algebraic `IQ4`, `61/64` fused SwiGLU FFN, XOR DQ (hosts hoisted `Q21_*` helper macros) |
-| `kernels_dflash2_sm70.asm` | 20 | Lossless `DFlash2` 5-layer `TP=2` drafter, `Split-K=16` SWA, `CandidateSelector`, rollback |
-| `kernels_gemm_256x128_soa16_sm70.asm` | 18 | `256×128` 8-warp `HMMA.884` prefill GEMMs, fused `QKV+Gate`, Dual SwiGLU, Half-N helpers |
+| `kernels_dflash2_sm70.asm` | 16 | Lossless `DFlash2` 5-layer `TP=2` drafter, `Split-K=16` SWA, `CandidateSelector`, rollback |
 | `kernels_decode_hmma_sm70.asm` | 14 | Decode GEMV & fused attention/norm micro-kernels |
 | `kernels_loop_adapter_sm70.asm` | 11 | Project Diamond-Loop: 80-SM persistent cooperative FP16 `v3.1`/`v4.1` adapters (`K1_v2`/`K2_v2`/`K3_v2`), `TreeWY` (`K10`), `BallotCompact` (`K11`), `LoopCD`/`CHASE`/`EchoLock` |
 | `kernels_diamond_fast_sm70.asm` | 9 | Fused `V100-FP6`/`INT8 g=64` `256×128` `HMMA.884` prefill, `64/64` SwiGLU, 16-warp & DB decode |
 | `kernels_diamond_vfp6_sm70.asm` | 9 | `V100-FP6` / `INT8 g=64` prefill DQ, embed, remap, argmax & `Q8_0_64` KV + `IDP4A` FlashDecoding |
 | `kernels_vision_sm70.asm` | 9 | 4-pillar Pure-SASS Vision: bicubic patchify, pos interp, FP32-accum ViT GEMM, 2D RoPE, FA2, PatchMerger, 3D `mRoPE` |
+| `kernels_lmhead_1bit_sm70.asm` | 8 | Multilingual lossless `1-bit` FWHT `lm_head` shortlist (`--frspec 1bit`, Harley-Seal CSA + zero-atomic top-k) |
 | `kernels_qwen38_sm70.asm` | 8 | Core Qwen3.8 norms, RoPE, DeltaNet prefill, argmax stage-2, embedding, SwiGLU ops |
+| `kernels_gemm_256x128_soa16_sm70.asm` | 7 | `256×128` 8-warp `HMMA.884` prefill GEMMs, fused `QKV+Gate`, Dual SwiGLU, Half-N helpers |
 | `kernels_v100_ext_sm70.asm` | 7 | Serving/microarch: `top20_merge`, `FMNMX` clamped tap, FP16-Q FlashDecode, `0x4800` v2 unpack, `FastDivmod`, `Q8-RoPE+FP4-NoPE` KV pack & FlashDecode |
 | `kernels_dequant_sm70.asm` | 6 | Standalone GGUF `Q4_K` / `Q5_K` / `Q6_K` / `IQ4` / `Q8_0` dequantizers |
-| `kernels_nongemm_fused_sm70.asm` | 6 | `Br=32` 2-CTA Volta `HMMA.884` FlashAttention-2 & fused non-GEMM prefill kernels |
+| `kernels_df2_multislot_sm70.asm` | 5 | Batched multi-slot `DFlash2` draft kernels for joint speculative serving (`U=2..4`, `320 → 91` QMDs) |
+| `kernels_df2_retrieve_sm70.asm` | 5 | Pre-RoPE `int8` Far-KV passage retrieval & parallel warp/SMEM bitonic top-32 compaction (`--df2-retrieve`) |
+| `kernels_diamond_v3_sm70.asm` | 5 | Diamond v3 `QT_I3G128_RD32` (`INT3 g=128`) & `QT_I4G64_RD32` (`INT4 g=64`) fallback DQ, GEMVs & embed |
 | `kernels_gdn_f16_sm70.asm` | 5 | Native FP16 chunkwise WY Gated DeltaNet prefill kernels |
 | `kernels_gemm_256x128_h884_sm70.asm` | 5 | `256×128` `HMMA.884.F16.F16` (`h884`) TDP-optimal prefill GEMMs |
-| `kernels_gemm_fused_dq_sm70.asm` | 5 | Fused dequantization + Stream-K GEMM & repack kernels |
-| `kernels_gdn_nvlink_sm70.asm` | 5 | GDN + NVLink overlap & state synchronization kernels |
+| `kernels_nongemm_fused_sm70.asm` | 5 | `Br=32` 2-CTA Volta `HMMA.884` FlashAttention-2 & fused non-GEMM prefill kernels |
 | `kernels_batched_decode_sm70.asm` | 4 | `BN=16/32` `V100-FP6` & `INT8 g=64` continuous-batching, Sarathi & `TETRIS` Tensor Core kernels |
+| `kernels_dlsa_sm70.asm` | 4 | Distilled latent sparse-attention (`--attn-dlsa`) router scoring & sparse gather FlashDecode |
+| `kernels_kv_k8v4_sm70.asm` | 4 | Asymmetric `--kv-k8v4` (`Q8_0_64` K + V-centered `FP4-E2M1 g=32` V, `−23.5%` KV, `KL=0.000105`) |
 | `kernels_spec_decode_ext_sm70.asm` | 4 | FP64 modular RoPE (`256K`), `FP8-E4M3` GEMV, `FR-Spec` draft-head scoring & warp bitonic top-16 merge |
+| `kernels_attn_multislot_sm70.asm` | 3 | Batched multi-slot `Q8_0_64` full attention (`1,024 → 48` QMDs, `15.43×` FA speedup) |
+| `kernels_diamond_v3_decode_sm70.asm` | 3 | Fused `QT_I3G128_RD32` `B≤8` decode & verify GEMVs (Split-Lane `BM=16` SwiGLU, `BM=32` multi, `16w` `K_STEP=512`) |
+| `kernels_gdn_nvlink_sm70.asm` | 3 | GDN + NVLink overlap & state synchronization kernels |
 | `kernels_nvlink_overlap_sm70.asm` | 3 | `SP-TP` & dedicated 5-PCE Async CE NVLink AllReduce kernels |
-| `kernels_gemm_streamk_sm70.asm` | 2 | Stream-K persistent GEMM & cross-CTA reduction |
-| `kernels_gemm_fused_128x256_sm70.asm` | 2 | `128×256` HSK fused dequant-GEMM kernels |
-| `kernels_gemm_f16_128x256_sm70.asm` | 2 | `128×256` HSK FP16 Tensor Core GEMM & Stream-K fixup |
-| `kernels_gemm_f16_sm70.asm` | 1 | `64×64` FP16 Tensor Core GEMM |
+| `kernels_tp1_sm70.asm` | 3 | Local-only single-GPU (`--single-card`, `TP=1`) `res_rmsnorm` kernels (zero NVLink barriers, `0`-ULP vs `TP=2`) |
+| `kernels_b1_fused_sm70.asm` | 2 | Fused `B≤8` decode micro-kernels (`−18` QMDs/step, `0`-ULP parity) |
+| `kernels_bn16_fused_sm70.asm` | 2 | Pipelined `BN=16` `VFP6` GEMM (`M≤7680`) + fused SwiGLU → FP16 (`−128` QMDs) |
+| `kernels_df2_swa_hmma_sm70.asm` | 2 | GQA-4 cooperative `HMMA.884` `DFlash2` SWA ring attention (`sk=16`, `2.18×` cold `5L` SWA) |
+| `kernels_diamond_v3_fast_sm70.asm` | 2 | Direct-unpack `QT_I3G128_RD32` `256×128` `HMMA.884.F16.F16` fused prefill GEMM & Dual-SwiGLU (`−272` DQ QMDs) |
+| `kernels_gdn_decode_fused_sm70.asm` | 2 | 1-QMD fused 48-layer GDN decode & batched multi-slot GDN decode micro-megakernels |
+| `kernels_fa2_fp4_prefill_sm70.asm` | 1 | Native `512K` `FP4-NoPE` chunked `pp512` `HMMA.884` FlashAttention-2 prefill |
+| `kernels_fa2_q8_prefill_sm70.asm` | 1 | Native `Q8_0_64` chunked `pp512` `HMMA.884` FlashAttention-2 prefill (`0..256K`) |
+| `kernels_fa_verify_hmma_fp4_sm70.asm` | 1 | Single-pass `HMMA.884` `512K` `FP4-NoPE` verify FlashDecode (`90.4×` @ `65K` `B=8`) |
+| `kernels_fa_verify_hmma_q8_sm70.asm` | 1 | Single-pass `HMMA.884` `Q8_0_64` verify FlashDecode (`0.0445 ms/K` flat) |
 | `kernels_gemm_f16_128x128_4w_sm70.asm` | 1 | `128×128` 4-warp FP16 Tensor Core GEMM |
+| `kernels_gemm_f16_sm70.asm` | 1 | `64×64` FP16 Tensor Core GEMM |
 | `kernels_nvlink_q38_sm70.asm` | 1 | Dual-V100 NVLink 2.0 release/acquire barrier (`k_nvlink_barrier_only`) |
-| `kernels_gdn_wy_sm70.asm` | 1 | Chunkwise WY GDN triangular solve (`-DQ20_GDN_F16=0` fallback) |
-| `kernels_fa2_256_sm70.asm` | 1 | `256`-wide FlashAttention-2 kernel (`-DB8_ATTN_HMMA=1` fallback) |
-| `kernels_gdn_ab_hmma_sm70.asm` | 1 | `HMMA.884` GDN intra-chunk attention products (`-DQ23_FUSED_GDN=0 -DB8_AB_HMMA=1` fallback) |
-| `kernels_gdn_decode_fused_sm70.asm` | 1 | 1-QMD fused 48-layer Gated DeltaNet decode micro-megakernel (`k_gdn_decode_fused_b8_sm70`) |
-| **Total** | **183** | **`129,328` 128-bit SM70 slots (`2,069,248 B` `.rodata`, `65.8%` of `3.00 MiB` arena, `1.027 MiB` free)** |
+| **Total** | **204** | **`110,176` 128-bit SM70 slots (`1,762,816 B` `.rodata`, `56.0%` of `3.00 MiB` arena, `1.319 MiB` free)** |

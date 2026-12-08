@@ -82,15 +82,15 @@ implemented, isolated, and evaluated via thermally-balanced 6-sample `ABBA` on D
 ## `K7` `[open]` — Advisory Scoreboard Warnings & Notes in `toolchain/sass.py`
 
 Running `toolchain/sass.py verify --arch SM70 build/kernels_all_q38.o` reports **`0` errors**,
-**`53` advisory warnings** (down from `97` after pruning `55` unconditionally dead kernels), and
-**`1,113` register-bank notes** (down from `1,453`) across `183` kernels / `129,328`
+**`23` advisory warnings** (down from `97` after dead-kernel pruning passes), and
+**`721` register-bank notes** (down from `1,453`) across `204` kernels / `110,176`
 instruction slots.
 
 - **Cause:** `toolchain/hazards.py` performs conservative static fixpoint analysis without
   tracking predicate correlations or cross-iteration loop-entry barrier invariants in deeply
   double-buffered unrolled K-loops, and uses a conservative `24`-cycle tensor issue-window
   estimate (`TENSOR_LATENCY = 24`).
-- **Verification:** All `183` kernels pass `audit_sass_sm70.py` (`0` errors),
+- **Verification:** All `204` kernels pass `audit_sass_sm70.py` (`0` errors),
   `check_raw_sm70.py` (`0` CFG fixed-latency RAW errors, `0` CFG MIO addr/src WAR errors),
   and real Dual-V100 lossless text + vision + continuous-batching parity + `156.9 MiB` bitwise-deterministic GDN state checks.
   Refining predicate-correlated double-buffer tracking in `toolchain/hazards.py` to separate
