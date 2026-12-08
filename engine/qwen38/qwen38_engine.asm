@@ -466,6 +466,7 @@ global q38_print_profile
 %define CTRL_PB_PR7_BENCH_OFF 0x0900
 %define CTRL_PB_DLSA_REBUILD_OFF 0x0980
 %define CTRL_PB_SSW_OFF       0x0A00    ; 48 B compute PB for shader I$/SKED cache inv (spec_sass_swap)
+%define CTRL_PB_MG_OFF        0x0A80    ; 40 B compute PB for GPU 0 L1D inv (spec_sass_mindgit)
 %define CTRL_SEM_OFF          0x1000
 %define CTRL_TOKS_OFF         0x2000
 %define CTRL_OUT_OFF          0x3000
@@ -9766,3 +9767,5 @@ section .text
 %include "tp1_engine.inc"
 %include "spec_sass_mindgit.inc"
 %include "spec_sass_swap.inc"
+%include "spec_sass_legal.inc"
+%include "spec_sass_mutate.inc"

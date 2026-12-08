@@ -69,6 +69,29 @@ class TestNvlinkMindGitContract(unittest.TestCase):
         self.assertIn("ace_pb_emit_flush_rel_overwrite", inc)
         self.assertIn("NVC3C0_INV_SHADER_CACHES_NO_WFI", inc)
         self.assertIn("NVC3C0_INV_GLOBAL_DATA_VAL", inc)
+        # mg_inv_gpu0_l1d must use dedicated CTRL_PB_MG_OFF so static CTRL_PB_OFF (+0) is never clobbered
+        m_fn = re.search(r"(?m)^mg_inv_gpu0_l1d:.*?(?=^\S+:)", inc, re.S)
+        self.assertIsNotNone(m_fn)
+        fn_body = m_fn.group(0)
+        self.assertRegex(fn_body, r"add\s+r8,\s*CTRL_PB_MG_OFF\b")
+        self.assertLess(
+            fn_body.index("CTRL_SEM_OFF"),
+            fn_body.index("CTRL_PB_MG_OFF"),
+            "CTRL_SEM_OFF must be computed from G_CTRL_VA before offsetting r8",
+        )
+        eng = ENG.read_text(encoding="utf-8")
+        m_mg = re.search(r"%define\s+CTRL_PB_MG_OFF\s+(0x[0-9A-Fa-f]+|\d+)", eng)
+        m_ssw = re.search(r"%define\s+CTRL_PB_SSW_OFF\s+(0x[0-9A-Fa-f]+|\d+)", eng)
+        self.assertIsNotNone(m_mg)
+        self.assertIsNotNone(m_ssw)
+        mg_off = int(m_mg.group(1), 0)
+        ssw_off = int(m_ssw.group(1), 0)
+        self.assertGreaterEqual(mg_off, 0x0A80)
+        self.assertLess(mg_off + 40, 0x1000)
+        self.assertTrue(
+            mg_off >= ssw_off + 48 or ssw_off >= mg_off + 40,
+            f"CTRL_PB_MG_OFF ({mg_off:#x}..{mg_off + 40:#x}) overlaps CTRL_PB_SSW_OFF ({ssw_off:#x}..{ssw_off + 48:#x})",
+        )
 
     def test_03_plain_tp1_contract_preserved(self):
         eng = ENG.read_text(encoding="utf-8")

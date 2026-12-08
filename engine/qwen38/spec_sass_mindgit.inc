@@ -358,6 +358,7 @@ mg_inv_gpu0_l1d:
     lea     r12, [rel g_dev]
     mov     r8, [r12 + G_CTRL_VA]
     lea     r9, [r8 + CTRL_SEM_OFF]
+    add     r8, CTRL_PB_MG_OFF                  ; dedicated PB slot; never clobber CTRL_PB_OFF (+0)!
     inc     qword [r12 + G_SEM_SEQ]
     mov     r10, [r12 + G_SEM_SEQ]
 
