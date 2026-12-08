@@ -73,7 +73,7 @@ extern q38_dump_gdn_state
 %endif
 
 section .rodata
-m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--serve-slots 1..4] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-k8v4|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--attn-dlsa [path.safetensors]] [--attn-dlsa-min-seq N] [--attn-dlsa-key-fmt fp16|int8] [--dlsa-sal-scale F] [--no-b1-qmd-trim] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|1bit|1bit-1k|off] [--sam] [--spec auto|sam] [--ev-tau|--no-ev-tau] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
+m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--serve-slots 1..4] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-k8v4|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--attn-dlsa [path.safetensors]] [--attn-dlsa-min-seq N] [--attn-dlsa-key-fmt fp16|int8] [--dlsa-sal-scale F] [--no-b1-qmd-trim] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|1bit|1bit-512|1bit-1k|off] [--sam] [--spec auto|sam] [--ev-tau|--no-ev-tau] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
 m_fl_help:  db "--help", 0
 m_fl_h:     db "-h", 0
 m_def_p:    db "The capital of France is", 0
@@ -745,26 +745,26 @@ _start:
     call    str_eq
     pop     rdi
     test    rax, rax
-    jnz     .fr_1bit_set256
-    push    rdi
-    lea     rsi, [rel m_val_1bit512]
-    call    str_eq
-    pop     rdi
-    test    rax, rax
-    jz      .fr_1bit_1k
-.fr_1bit_set256:
-    mov     dword [rel g_frspec_m], -1
-    mov     dword [rel g_lmh_1bit_kg], 256
-    jmp     .arg_next
-.fr_1bit_1k:
+    jnz     .fr_1bit_set512
     push    rdi
     lea     rsi, [rel m_val_1bit1k]
     call    str_eq
     pop     rdi
     test    rax, rax
-    jz      .fr_off
+    jz      .fr_1bit_512
+.fr_1bit_set512:
     mov     dword [rel g_frspec_m], -1
     mov     dword [rel g_lmh_1bit_kg], 512
+    jmp     .arg_next
+.fr_1bit_512:
+    push    rdi
+    lea     rsi, [rel m_val_1bit512]
+    call    str_eq
+    pop     rdi
+    test    rax, rax
+    jz      .fr_off
+    mov     dword [rel g_frspec_m], -1
+    mov     dword [rel g_lmh_1bit_kg], 256
     jmp     .arg_next
 .fr_off:
     lea     rsi, [rel m_val_off]

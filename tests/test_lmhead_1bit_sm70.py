@@ -719,7 +719,10 @@ class TestLmhead1BitSm70(unittest.TestCase):
         sc = (REPO_ROOT / "engine/qwen38/serve_scale_runtime.inc").read_text(encoding="utf-8")
         ka = (REPO_ROOT / "engine/kernels/kernels_all_q38.asm").read_text(encoding="utf-8")
 
-        self.assertIn("[--frspec 32k|64k|1bit|1bit-1k|off]", mn)
+        self.assertIn("[--frspec 32k|64k|1bit|1bit-512|1bit-1k|off]", mn)
+        # Default --frspec 1bit maps to kg=512/GPU (1,024 total); 1bit-512 explicitly selects kg=256/GPU.
+        self.assertIn(".fr_1bit_set512:", mn)
+        self.assertIn(".fr_1bit_512:", mn)
         self.assertIn("g_lmh_1bit_kg", mn)
         self.assertIn("q38_df2_lmh_1bit_init", eng)
         for sym in EXPECTED_NEW_KERNELS:

@@ -493,6 +493,134 @@ class TestPR5LoopCLI(unittest.TestCase):
             r = subprocess.run([str(self.bin), *args], capture_output=True, text=True, timeout=10)
             self.assertNotEqual(r.returncode, 0, f"Invalid args {args} unexpectedly succeeded")
 
+    def test_loop_engine_zero_norm_guard_wired(self):
+        src = (REPO_ROOT / "engine" / "qwen38" / "loop_engine.inc").read_text(encoding="utf-8")
+        self.assertIn("call    loop_tensor_is_zero", src)
+        self.assertIn("msg_lp_zero_warn:", src)
+        self.assertIn("skipping loop injection", src)
+        self.assertIn(".li_zn_allzero:", src)
+
+
+@unittest.skipUnless(shutil.which("nasm") and shutil.which("ld"), "nasm/ld required")
+class TestLoopZeroNormGuard(unittest.TestCase):
+    def test_loop_tensor_is_zero_dtypes_and_tails(self):
+        asm = r"""
+bits 64
+default rel
+%include "loop_runtime.inc"
+
+section .rodata
+align 16
+buf_f32_zero:    dd 0x00000000, 0x80000000, 0x80000000
+buf_f32_sub:     dd 0x00000000, 0x80000000, 0x00000001
+buf_f32_negsub:  dd 0x80000001, 0x00000000
+buf_f32_nan:     dd 0x00000000, 0x7fc00000
+buf_f16_zero:    dw 0x0000, 0x8000, 0x0000, 0x8000, 0x8000
+buf_f16_sub:     dw 0x0000, 0x8000, 0x0000, 0x8000, 0x0001
+buf_f16_neg:     dw 0x0000, 0xbc00, 0x0000, 0x0000
+buf_raw_zero:    db 0,0,0,0,0,0,0,0,0,0,0
+buf_raw_neg0:    db 0,0,0,0,0,0,0,0,0,0x80
+buf_f16_tail_nz: dw 0x0000, 0x8000
+                 db 0x01
+
+section .bss
+out: resd 13
+
+section .text
+global _start
+_start:
+    xor     edi, edi
+    mov     esi, 16
+    xor     edx, edx
+    call    loop_tensor_is_zero
+    mov     [rel out + 0*4], eax
+
+    lea     rdi, [rel buf_f32_sub]
+    xor     esi, esi
+    xor     edx, edx
+    call    loop_tensor_is_zero
+    mov     [rel out + 1*4], eax
+
+    lea     rdi, [rel buf_f32_zero]
+    mov     esi, 12
+    xor     edx, edx
+    call    loop_tensor_is_zero
+    mov     [rel out + 2*4], eax
+
+    lea     rdi, [rel buf_f32_sub]
+    mov     esi, 12
+    xor     edx, edx
+    call    loop_tensor_is_zero
+    mov     [rel out + 3*4], eax
+
+    lea     rdi, [rel buf_f32_negsub]
+    mov     esi, 8
+    xor     edx, edx
+    call    loop_tensor_is_zero
+    mov     [rel out + 4*4], eax
+
+    lea     rdi, [rel buf_f32_nan]
+    mov     esi, 8
+    xor     edx, edx
+    call    loop_tensor_is_zero
+    mov     [rel out + 5*4], eax
+
+    lea     rdi, [rel buf_f16_zero]
+    mov     esi, 10
+    mov     edx, 1
+    call    loop_tensor_is_zero
+    mov     [rel out + 6*4], eax
+
+    lea     rdi, [rel buf_f16_zero]
+    mov     esi, 10
+    mov     edx, 2
+    call    loop_tensor_is_zero
+    mov     [rel out + 7*4], eax
+
+    lea     rdi, [rel buf_f16_sub]
+    mov     esi, 10
+    mov     edx, 1
+    call    loop_tensor_is_zero
+    mov     [rel out + 8*4], eax
+
+    lea     rdi, [rel buf_f16_neg]
+    mov     esi, 8
+    mov     edx, 2
+    call    loop_tensor_is_zero
+    mov     [rel out + 9*4], eax
+
+    lea     rdi, [rel buf_raw_zero]
+    mov     esi, 11
+    mov     edx, 99
+    call    loop_tensor_is_zero
+    mov     [rel out + 10*4], eax
+
+    lea     rdi, [rel buf_raw_neg0]
+    mov     esi, 10
+    mov     edx, 99
+    call    loop_tensor_is_zero
+    mov     [rel out + 11*4], eax
+
+    lea     rdi, [rel buf_f16_tail_nz]
+    mov     esi, 5
+    mov     edx, 1
+    call    loop_tensor_is_zero
+    mov     [rel out + 12*4], eax
+
+    mov     eax, 1
+    mov     edi, 1
+    lea     rsi, [rel out]
+    mov     edx, 13*4
+    syscall
+    mov     eax, 60
+    xor     edi, edi
+    syscall
+"""
+        with tempfile.TemporaryDirectory() as td:
+            raw = _build_and_run_nasm(Path(td), "t_zero_norm", asm)
+        vals = struct.unpack("<13i", raw)
+        self.assertEqual(vals, (1, 1, 1, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0))
+
 
 if __name__ == "__main__":
     unittest.main()
