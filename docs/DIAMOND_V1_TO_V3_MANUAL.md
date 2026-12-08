@@ -2,7 +2,7 @@
 
 > **Audience:** Systems, quantization, and GPU kernel engineers targeting **pre-FP8 Tensor Core GPUs** — primarily **NVIDIA Volta (`SM70` / `GV100`, Tesla V100 16 GB & 32 GB)**, with principles directly portable to Turing (`SM75`) and Ampere (`SM80`/`SM86`).  
 > **Reference Engine:** [`midhatn/voltasm`](https://github.com/midhatn/voltasm) (MIT — zero-`libc`, zero-`libcuda`, zero-`cuBLAS`, pure x86-64 NASM + native `SM70` SASS static ELF).  
-> **Reference Checkpoints:** [`MidhatN/Qwen3.8-27B-V100-FP6-Diamond`](https://huggingface.co/MidhatN/Qwen3.8-27B-V100-FP6-Diamond) (`v1`), [`MidhatN/Qwen3.8-27B-V100-FP6-Diamond-v2`](https://huggingface.co/MidhatN/Qwen3.8-27B-V100-FP6-Diamond-v2) (`v2`), [`MidhatN/Qwen3.8-27B-V100-Diamond-v3`](https://huggingface.co/MidhatN/Qwen3.8-27B-V100-Diamond-v3) (`v3-s2b`).  
+> **Reference Checkpoints:** [`MidhatN/Qwen3.8-27B-V100-FP6-Diamond`](https://huggingface.co/MidhatN/Qwen3.8-27B-V100-FP6-Diamond) (`v2` on `main @ dac20b8`; `v1` pinned at `--revision f7586d0`), [`MidhatN/Qwen3.8-27B-V100-Diamond-v3`](https://huggingface.co/MidhatN/Qwen3.8-27B-V100-Diamond-v3) (`v3-s2b`).  
 > **Reference Model Family:** `Qwen3.8-27B` (64 layers: 48 Gated DeltaNet `GDN` + 16 Full Attention `GQA`, `H=5120`, `I=17408`, `V=248,320`, `head_dim=256` with `64` RoPE + `192` NoPE).
 
 ---
@@ -28,13 +28,16 @@ flowchart LR
 
 ### Hardware & Release Positioning
 
+> [!IMPORTANT]
+> **Naming note — `v3` is NOT a quality replacement for `v2`:** Despite the higher version number, **`Diamond v2` (`FP6-E2M3` + `INT8 g=64`, `22.31 GiB`, multimodal) is the recommended flagship** whenever you have **`2× V100-16GB` NVLink** or **`1× V100-32GB`** (`89/102` vs `85/102` no-think, `33/40` vs `31/40` raw / `32/40` adj. think, `DF2 τ = 4.54` vs `4.33`, plus native 333-tensor vision). **`Diamond v3` (`13.85 GB`, hybrid `INT3 g=128`, text-only) is specifically the compact edition for a single `1× V100-16GB`**, where `v1`/`v2` exceed `16 GiB` and cannot fit. Dual-`V100-16GB` users should default to `Diamond v2` unless explicitly trading accuracy for speed or `+8.36 GiB` extra KV headroom.
+
 | Target Hardware | Recommended Checkpoint | Disk Size | Peak VRAM (short / `32K` Q8) | Plain `B=1` Decode | Speculative `--serve` | Role |
 |---|---|---:|---:|---:|---:|---|
-| **`1× V100-16GB`** | **`Diamond v3-s2b`** *(only tier that fits)* | `13.85 GB` | `12.7 GiB` (`--embed-host`) / `13.6 GiB` | **`51.1–52.0 tok/s`** | — *(solo `TP=1`)* | Standalone 16 GB deployment |
-| **`1× V100-32GB`** | **`Diamond v2`** | `22.31 GiB` | `~23–25 GiB` | *via `--single-card`* | — | Max-accuracy single card |
-| **`2× V100-16GB NVLink`** | **`Diamond v2`** | `22.31 GiB` | `11.5 GiB/GPU` (base) / `12.4 GiB/GPU` (`DF2`) | `77.7 tok/s` | **`222.3 tok/s`** 9-dom mean (`389` peak) | Flagship quality (`89/102`) |
-| **`2× V100-16GB NVLink`** | **`Diamond v3-s2b`** | `13.85 GB` | `7.35 GiB/GPU` (base) / `8.27 GiB/GPU` (`DF2`) | **`97.1 tok/s`** | **`259.4 tok/s`** 9-dom mean (`447` peak) | Max speed + `+8.36 GiB` KV headroom |
-| **`2× V100-16GB NVLink`** | **`Diamond v3-s0`** *(extreme speed)* | `11.55 GB` | `6.28 GiB/GPU` (`5.65 GiB/GPU` host-emb) | **`97.0+ tok/s`** | `553.5 tok/s` peak math | Compact ceiling profile (`0` promoted backbone layers) |
+| **`1× V100-16GB`** | **`Diamond v3-s2b`** *(only tier that fits)* | `13.85 GB` | `12.7 GiB` (`--embed-host`) / `13.6 GiB` | **`51.1–52.0 tok/s`** | — *(solo `TP=1`)* | **Primary purpose of `v3`:** standalone `16 GB` |
+| **`1× V100-32GB`** | **`Diamond v2` ★ (Recommended)** | `22.31 GiB` | `~23–25 GiB` | *via `--single-card`* | — | **Recommended** single `32 GB` flagship |
+| **`2× V100-16GB NVLink`** | **`Diamond v2` ★ (Recommended)** | `22.31 GiB` | `11.5 GiB/GPU` (base) / `12.4 GiB/GPU` (`DF2`) | `77.7 tok/s` | **`222.3 tok/s`** 9-dom mean (`389` peak) | **Recommended** dual-V100 flagship (`89/102` + vision) |
+| **`2× V100-16GB NVLink`** *(optional)* | `Diamond v3-s2b` *(trades accuracy for speed/KV)* | `13.85 GB` | `7.35 GiB/GPU` (base) / `8.27 GiB/GPU` (`DF2`) | `97.1 tok/s` | `259.4 tok/s` 9-dom mean (`447` peak) | Optional only if prioritizing `+8.36 GiB` KV / `tok/s` over quality |
+| **`2× V100-16GB NVLink`** *(optional)* | `Diamond v3-s0` *(extreme compact)* | `11.55 GB` | `6.28 GiB/GPU` (`5.65 GiB/GPU` host-emb) | `97.0+ tok/s` | `553.5 tok/s` peak math | Compact ceiling profile (`0` promoted backbone layers) |
 
 > [!NOTE]
 > `Diamond v1` (`26 GB` with vision + drafter) and `Diamond v2` (`22.31 GiB`) exceed `16 GiB` on a single card and fail closed cleanly on `1× V100-16GB`. **`Diamond v3` is the first and only tier that runs standalone on `1× V100-16GB`.**
@@ -347,7 +350,7 @@ When writing native `SM70` SASS (where no `ptxas` rescues you from missing stall
 | **MIO RAW / WAR** | `MIO` addr & store-data payload `≥ 6c` RAW; never overwrite `LDG`/`LDS`/`STG`/`STS` addr or `.64`/`.128` data bundles until `rd_bar` (or `wr_bar`) is waited. | Corrupted addresses / silent bad stores |
 | **XU/SFU Barriers** | Every `I2F`/`F2F`/`F2I`/`MUFU`/`POPC`/FP64 op needs `wr ∈ 0..5`; **never reuse a live `Bi`** on any CFG path before draining with `wait`. | Silent conversion corruption |
 | **Barrier Arm Window** | Any op setting `rd_bar` or `wr_bar ∈ 0..5` **MUST** encode **`stall ≥ 2`** if any direct CFG successor immediately waits on that barrier. | Races GV100 scoreboard arm window |
-| **`12 KiB` L0I$ Cliff** | Keep every hot inner loop strictly **`< 768` slots (`12.00 KiB`)** per quadrant. | Thrashing L0I$ every K-tile iteration |
+| **`12 KiB` `L0I$` Cliff** | Keep every hot inner loop strictly **`< 768` slots (`12.00 KiB`)** per quadrant. | Thrashing `L0I$` every K-tile iteration |
 | **`HMMA.884` `F16.F16`** | Halving accumulators (`128 → 64` regs) cuts RF power and yields **`+105 MHz` (`+8.14%`)** sustained clock under the `300 W` TDP ceiling (`max |partial_dot| ≤ 53.93`, `1,200×` below FP16 max!). Interleave `AUX` on `STEP0` only. | Lower prefill clock / register pressure |
 | **SMEM/L1 Carveout** | Keep uniform **`0x11` (`64 KiB` SMEM / `64 KiB` L1)** across consecutive QMDs; for grid-wide intra-GPU sync, prove all launched CTAs fit across `80` SMs simultaneously. | Repartition stalls / GPU deadlock |
 | **Cache Hints** | `.EF.SYS` (evict-first) on single-pass decode weights; `.CONSTANT.GPU` on reused prefill weights; **normal write-back** (never `.EF`) on NVLink AllReduce buffers. | L2 thrashing or extra DRAM traffic |

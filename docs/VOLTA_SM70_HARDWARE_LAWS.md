@@ -63,7 +63,7 @@ before `FMNMX`).
 
 Enforced by: `toolchain/audit_sass_sm70.py` (`HADD2.F32 <8c`, `IADD3->FP32 <5c`,
 `IMAD.WIDE->LDG/STG <4c`) and `toolchain/check_raw_sm70.py` Pass 1 (full-CFG multi-pipe RAW).
-All `174` shipped SM70 kernels satisfy every rule above fail-closed with `0` errors, `0` warnings,
+All `204` shipped SM70 kernels satisfy every rule above fail-closed with `0` errors, `0` warnings,
 and no legacy allowlist.
 
 ---
