@@ -477,6 +477,7 @@ class TestServeConcurrentContracts(unittest.TestCase):
             "q38_batch_reset_slot", "q38_batch_forward_ragged",
             "q38_df2_ingest_tap_slice", "g_pbt_slot_pos", "g_pbt_slot_cpar",
             "g_pbt_slot_cseq", "g_conv_parity", "g_zero_stage", "g_gpu_poisoned",
+            "pr7_sample_top20",
         ):
             all_globals.add(eng_sym)
 
@@ -541,6 +542,10 @@ class TestServeConcurrentContracts(unittest.TestCase):
                 "q38_jspec_finish_stage0_slot",
                 "q38_jspec_init_ragged_slot",
                 "q38_jspec_prefill_ragged_chunk",
+                "q38_jspec_config_slot_sampler",
+                "q38_jspec_stage0_prep_sampler",
+                "q38_jspec_stage0_finish_sampler",
+                "q38_jspec_note_slot_token",
             },
         )
         _audit_functions_abi(self, "joint_spec_runtime.inc", jspec_new)
@@ -733,7 +738,8 @@ _start:
             (-1, 1, 2, 3, 4, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1),
         )
         self.assertEqual(vals[15:21], (0, 8, 8, 5, 4, 0))
-        self.assertEqual(vals[21:29], (0, 1, 1, 1, 0, 1, 0, 1))
+        # T>0 and presence_penalty!=0 now execute concurrently (0); only multimodal (mm=1) & NULL isolate (1)
+        self.assertEqual(vals[21:29], (0, 0, 0, 0, 0, 1, 0, 1))
         hlen = vals[29]
         self.assertEqual(vals[30], -1)
         hjson = json.loads(raw[128 : 128 + hlen].decode("ascii"))
@@ -1479,6 +1485,10 @@ q38_jspec_shutdown:
 q38_jspec_drain_all_taps:
 q38_jspec_zero_slot_ring:
 q38_jspec_copy_ring_from_slot0:
+q38_jspec_config_slot_sampler:
+q38_jspec_stage0_prep_sampler:
+q38_jspec_stage0_finish_sampler:
+q38_jspec_note_slot_token:
 df2_supp_reset:
 df2_supp_note_tokens:
 q38_pfx_lookup_and_restore:
@@ -1497,7 +1507,14 @@ _vis_mmap_ro:
 q38_vision_prepare_images:
 q38_vision_encode_all:
 q38_vision_setup_mrope:
+    xor     eax, eax
+    ret
+
 encode_multimodal_prompt:
+    xor     r8d, r8d
+    mov     r9d, 1
+    jmp     gg_encode_prompt
+
 q38_loop_reset_seq:
 q38_loop_reset_seq_empty:
 q38_loop_feed_tokens:
@@ -1521,6 +1538,7 @@ _start:
     mov     dword [rel g_kv_q8], 1
     mov     dword [rel cfg_serve_slots], 4
     mov     dword [rel g_pfx_active], 0
+    mov     dword [rel g_vis_inited], 1
     mov     dword [rel srv_tok_im_end], 248046
     mov     dword [rel srv_tok_tool_open], 248058
     mov     dword [rel srv_tok_tool_close], 248059
@@ -1621,10 +1639,10 @@ _start:
     syscall
 """
 
-        def _send_post(port: int, body: dict) -> socket.socket:
+        def _send_post(port: int, body: dict, path: str = "/v1/completions") -> socket.socket:
             payload = json.dumps(body).encode("utf-8")
             req = (
-                f"POST /v1/completions HTTP/1.1\r\n"
+                f"POST {path} HTTP/1.1\r\n"
                 f"Host: 127.0.0.1:{port}\r\n"
                 f"Content-Type: application/json\r\n"
                 f"Content-Length: {len(payload)}\r\n"
@@ -1730,14 +1748,44 @@ _start:
                     self.assertTrue(done)
                     self.assertEqual(txt, chr(ord("A") + t + 10) * 24)
 
-                # Phase 4: 6 concurrent greedy (> U=4 -> queued & auto-admitted) + 1 isolated T=0.7
+                # Phase 4: 6 concurrent mixed greedy + T=0.7 (> U=4 -> queued & auto-admitted) + 1 isolated multimodal image_url
                 socks4 = [
-                    _send_post(port, {"model": "voltasm-e2e", "prompt": f"{t+14},4", "max_tokens": 6, "temperature": 0, "stream": False})
+                    _send_post(
+                        port,
+                        {
+                            "model": "voltasm-e2e",
+                            "prompt": f"{t+14},4",
+                            "max_tokens": 6,
+                            "temperature": 0.7 if (t % 2 == 1) else 0,
+                            "seed": 42 + t,
+                            "stream": False,
+                        },
+                    )
                     for t in range(6)
                 ]
                 s_iso = _send_post(
                     port,
-                    {"model": "voltasm-e2e", "prompt": "25,4", "max_tokens": 3, "temperature": 0.7, "stream": False},
+                    {
+                        "model": "voltasm-e2e",
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "image_url",
+                                        "image_url": {
+                                            "url": "data:image/x-portable-pixmap;base64,UDYKMSAxCjI1NQoAAAA"
+                                        },
+                                    },
+                                    {"type": "text", "text": "25,4"},
+                                ],
+                            }
+                        ],
+                        "max_tokens": 3,
+                        "temperature": 0,
+                        "stream": False,
+                    },
+                    path="/v1/chat/completions",
                 )
                 with concurrent.futures.ThreadPoolExecutor(max_workers=7) as ex:
                     futs = [ex.submit(_read_json, s) for s in socks4]
@@ -1748,7 +1796,7 @@ _start:
                         self.assertEqual(obj["choices"][0]["text"], chr(ord("A") + t + 14) * 6)
                     st_i, obj_i = f_iso.result()
                     self.assertEqual(st_i, 200)
-                    self.assertEqual(obj_i["choices"][0]["text"], "Z" * 3)
+                    self.assertEqual(obj_i["choices"][0]["message"]["content"], "Z" * 3)
 
                 # Phase 5: Overflow 16-entry pending ring (4 active + 16 pending + extra -> >=1 HTTP 503)
                 flood = [

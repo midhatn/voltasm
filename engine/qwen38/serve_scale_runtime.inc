@@ -64,6 +64,10 @@
 %define CTRL_PB_PBT_OFF         0x0580      ; 32 B static compute PB for batched graph
 %define CTRL_PB_ONE_OFF         0x0500      ; 32 B scratch single-QMD PB (HGCA live check)
 %define CTRL_PBT_STATES_OFF     0x7400      ; 16 * 64 B = 1024 B host mirror of slot states
+%define CTRL_PBT_T20_VAL_OFF    0xB000      ; [<=32, 20] f32 <= 2560 B (0xB000..0xBBFF free in 64 KiB G_CTRL_VA)
+%define CTRL_PBT_T20_ID_OFF     0xBC00      ; [<=32, 20] u32 <= 2560 B (0xBC00..0xC7FF free in 64 KiB G_CTRL_VA)
+%define CTRL_PBT_DF2_T16_VAL_OFF 0xC800     ; [<=16, 16] f32 <= 1024 B (0xC800..0xCBFF free in 64 KiB G_CTRL_VA)
+%define CTRL_PBT_DF2_T16_ID_OFF  0xCC00     ; [<=16, 16] u32 <= 1024 B (0xCC00..0xCFFF free in 64 KiB G_CTRL_VA)
 
 ; HGCA worker pool limits & Linux clone/futex syscalls
 %define HGCA_MAX_WORKERS        72
@@ -225,6 +229,8 @@ g_pbt_nqmd:             resd 2
 g_pbt_global_ar_seq:    resd 1              ; monotonic AR call_seq (shared with g_call_seq!)
 g_pbt_cache_valid:      resd 1
 g_pbt_cache_jspec:      resd 1
+g_pbt_want_t20:         resd 1              ; 0 = greedy argmax tail, 1 = k_pr7_top20_merge_sm70 tail
+g_pbt_cache_t20:        resd 1              ; cached tail mode for g_pbt_cache_valid
 g_pbt_cache_n:          resd 1
 g_pbt_cache_btot:       resd 1
 g_pbt_cache_slots:      resd 16
@@ -246,6 +252,9 @@ g_pbt_bench_slots:      resd 16
 g_pbt_bench_ks:         resd 16
 g_pbt_bench_out:        resd 64
 g_pbt_ref_toks:         resd 32
+alignb 64
+g_pbt_merged_t20_val:   resd (32 * 20)      ; 2560 B host-merged target Top-20 logits
+g_pbt_merged_t20_id:    resd (32 * 20)      ; 2560 B host-merged target Top-20 canonical IDs
 
 ; 72T AVX2 HGCA-Exact thread pool state
 alignb 64
@@ -2917,6 +2926,8 @@ q38_batch_init_engine:
 
     mov     dword [rel g_pbt_inited], 1
     mov     dword [rel g_pbt_cache_valid], 0
+    mov     dword [rel g_pbt_want_t20], 0
+    mov     dword [rel g_pbt_cache_t20], 0
 
     lea     rdi, [rel m_pbt_init1]
     call    sys_write_str
@@ -4801,6 +4812,33 @@ pbt_build_graph:
     call    pbt_emit_bn_gemm
     add     rsp, 8
 
+    cmp     dword [rel g_pbt_want_t20], 0
+    je      .pbg_tail_greedy
+
+    ; Sampled/mixed batch tail: single QMD/GPU k_pr7_top20_merge_sm70 (0 new SASS, -2 QMDs vs argmax+remap!)
+    mov     ecx, [rsp + 20]
+    PBT_Q   k_pr7_top20_merge_sm70, ecx, 1, 256, 56, 0x400
+    mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
+    mov     r8, [r12 + G_CTRL_VA]
+    lea     r9, [r8 + CTRL_PBT_T20_VAL_OFF]
+    mov     [rdx + 0x160], r9               ; out_val_va [B_tot, 20] f32
+    lea     r9, [r8 + CTRL_PBT_T20_ID_OFF]
+    mov     [rdx + 0x168], r9               ; out_id_va  [B_tot, 20] u32
+    mov     r9, [r12 + G_WF16_VA]
+    mov     [rdx + 0x170], r9               ; val_a_va [B_tot, VOCAB_HALF] f32
+    mov     qword [rdx + 0x178], 0          ; id_a_va = 0 -> idx + vocab_off_a
+    mov     qword [rdx + 0x180], 0          ; val_b_va = 0 -> N_b = 0
+    mov     qword [rdx + 0x188], 0          ; id_b_va = 0
+    mov     dword [rdx + 0x190], VOCAB_HALF ; N_a = 124160
+    mov     dword [rdx + 0x194], 0          ; N_b = 0
+    mov     dword [rdx + 0x198], 20         ; K = 20
+    mov     r8d, r13d
+    imul    r8d, VOCAB_HALF
+    mov     [rdx + 0x19c], r8d              ; vocab_off_a = rank * 124160
+    mov     dword [rdx + 0x1a0], 0          ; vocab_off_b = 0
+    jmp     .pbg_tail_rel0
+
+.pbg_tail_greedy:
     ; Batched Stage-1 Argmax: grid = (256, B_tot, 1) -> ACT_SK_OFF
     mov     ecx, [rsp + 20]
     PBT_Q   k_argmax_p1_b8_sm70, 256, ecx, 256, 32, 0x100
@@ -4971,6 +5009,9 @@ q38_batch_forward_ragged:
     mov     r9d, [rel g_jspec_build_mode]
     cmp     r9d, [rel g_pbt_cache_jspec]
     jne     .bfr_rebuild
+    mov     r9d, [rel g_pbt_want_t20]
+    cmp     r9d, [rel g_pbt_cache_t20]
+    jne     .bfr_rebuild
     cmp     ecx, [rel g_pbt_cache_n]
     jne     .bfr_rebuild
     cmp     eax, [rel g_pbt_cache_btot]
@@ -5018,6 +5059,8 @@ q38_batch_forward_ragged:
 .bfr_cdone:
     mov     eax, [rel g_jspec_build_mode]
     mov     [rel g_pbt_cache_jspec], eax
+    mov     eax, [rel g_pbt_want_t20]
+    mov     [rel g_pbt_cache_t20], eax
     mov     dword [rel g_pbt_cache_valid], 1
 
 .bfr_cache_hit:
@@ -5284,6 +5327,8 @@ q38_batch_forward_ragged:
 
     ; Reduce GPU 0 vs GPU 1 {f32 val, u32 tok_id} for ALL B_tot rows -> out_toks_u32!
     lfence
+    cmp     dword [rel g_pbt_want_t20], 0
+    jne     .bfr_red_t20
     mov     r8, [rel g_dev + G_CTRL_VA]
     add     r8, CTRL_OUT_OFF
     mov     r9, [rel g_dev + G_STRIDE + G_CTRL_VA]
@@ -5304,6 +5349,59 @@ q38_batch_forward_ragged:
     mov     [rdi + rbx*4], edx
     inc     ebx
     jmp     .bfr_red
+
+.bfr_red_t20:
+    ; Host-side 20+20 Top-20 merge + canonical perm_lut remap (< 2.5 us for B_tot <= 16!)
+    mov     r12, [rel g_dev + G_CTRL_VA]
+    mov     r13, [rel g_dev + G_STRIDE + G_CTRL_VA]
+    mov     r15d, [rsp + 28]                ; B_tot
+    xor     ebx, ebx
+.bfr_t20_lp:
+    cmp     ebx, r15d
+    jae     .bfr_t20_remap
+    mov     r14d, ebx
+    imul    r14d, 80                        ; row * 20 * 4 B
+    lea     rdi, [r12 + CTRL_PBT_T20_VAL_OFF]
+    add     rdi, r14
+    lea     rsi, [r12 + CTRL_PBT_T20_ID_OFF]
+    add     rsi, r14
+    lea     rdx, [r13 + CTRL_PBT_T20_VAL_OFF]
+    add     rdx, r14
+    lea     rcx, [r13 + CTRL_PBT_T20_ID_OFF]
+    add     rcx, r14
+    lea     r8,  [rel g_pbt_merged_t20_val]
+    add     r8,  r14
+    lea     r9,  [rel g_pbt_merged_t20_id]
+    add     r9,  r14
+    call    jspec_merge_t20_pair
+    inc     ebx
+    jmp     .bfr_t20_lp
+.bfr_t20_remap:
+    lea     rdi, [rel g_pbt_merged_t20_id]
+    mov     esi, r15d
+    imul    esi, esi, 20
+    xor     edx, edx
+    cmp     dword [rel g_b8_perm_lut_ready], 0
+    je      .bfr_t20_do_rm
+    cmp     qword [rel st_gpu_perm_lut + GSLOT_VA], 0
+    je      .bfr_t20_do_rm
+    lea     rdx, [rel g_b8_perm_host_lut]
+.bfr_t20_do_rm:
+    call    jspec_remap_u32_lut
+    mov     rdi, [rsp + 32]
+    test    rdi, rdi
+    jz      .bfr_ok
+    lea     rsi, [rel g_pbt_merged_t20_id]
+    xor     ebx, ebx
+.bfr_t20_top0:
+    cmp     ebx, r15d
+    jae     .bfr_ok
+    mov     eax, ebx
+    imul    eax, 80
+    mov     edx, [rsi + rax]
+    mov     [rdi + rbx*4], edx
+    inc     ebx
+    jmp     .bfr_t20_top0
 
 .bfr_ok:
     xor     eax, eax
