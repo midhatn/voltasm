@@ -2628,9 +2628,11 @@ sse_launch_gpu1_timed:
 ;               rcx = out_res) -> eax = 0 OK, -1 err
 ; Streams candidate into GPU 1 BAR1 WC slot, prepares qmd_gold & qmd_cand,
 ; runs 2 warmup launches + 6 interleaved ABBA rounds [gold, cand, cand, gold]
-; (12 gold + 12 cand timed runs), verifies exact 0-ULP bitwise output match
-; via ssj_gpu1_run_cmp_sync, computes median gain & paired A/A noise floor,
-; bans any non-zero-ULP candidate, and writes SSE_ABBA_RES.
+; (12 gold + 12 cand timed runs), verifies exact 0-ULP + finite output after
+; every (A1, B1) and (B2, A2) pair via ssj_gpu1_run_cmp_sync (12 fail-fast
+; checks total, preserving equal step counts for stateful GDN_B8 kernels),
+; computes median gain & paired A/A noise floor, bans any mismatch/nonfinite
+; candidate, and writes SSE_ABBA_RES.
 ; ----------------------------------------------------------------------------
 sse_eval_abba:
     cmp     dword [rel g_sse_ready], 0
@@ -2745,6 +2747,9 @@ sse_eval_abba:
     js      .sea_err
 
     ; 4. 6 interleaved ABBA rounds: [gold, cand, cand, gold] (12 gold + 12 cand)
+    ;    Verify exact 0-ULP + finite output after every (A1, B1) and (B2, A2) pair
+    ;    (12 checks total, fail-fast on first mismatch/nonfinite; equal step counts
+    ;    in both slots are preserved for stateful GDN_B8 kernels).
     xor     ebx, ebx                            ; round r = 0..5
 .sea_abba_lp:
     cmp     dword [rel g_sse_stop], 0
@@ -2752,47 +2757,60 @@ sse_eval_abba:
     mov     ebp, ebx
     shl     ebp, 1                              ; idx = 2*r
 
-    ; A: gold[2*r]
+    ; A1: gold[2*r]
     mov     rdi, r14
     call    sse_launch_gpu1_timed
     test    rax, rax
     js      .sea_err
     mov     [rsp + rbp*8], rax
 
-    ; B: cand[2*r]
+    ; B1: cand[2*r]
     mov     rdi, r15
     call    sse_launch_gpu1_timed
     test    rax, rax
     js      .sea_err
     mov     [rsp + 96 + rbp*8], rax
 
-    ; B: cand[2*r + 1]
+    ; Verify (A1, B1) pair immediately before B2 overwrites y_cand
+    mov     rdi, [r12 + SSE_ED_Y_CAND_VA]
+    mov     rsi, [r12 + SSE_ED_Y_GOLD_VA]
+    mov     edx, [r12 + SSE_ED_N_U32]
+    mov     ecx, [r12 + SSE_ED_IS_FP16]
+    call    ssj_gpu1_run_cmp_sync
+    test    eax, eax
+    js      .sea_err
+    jnz     .sea_cmp_fail
+
+    ; B2: cand[2*r + 1]
     mov     rdi, r15
     call    sse_launch_gpu1_timed
     test    rax, rax
     js      .sea_err
     mov     [rsp + 96 + rbp*8 + 8], rax
 
-    ; A: gold[2*r + 1]
+    ; A2: gold[2*r + 1]
     mov     rdi, r14
     call    sse_launch_gpu1_timed
     test    rax, rax
     js      .sea_err
     mov     [rsp + rbp*8 + 8], rax
 
-    inc     ebx
-    cmp     ebx, SSE_ABBA_ROUNDS
-    jl      .sea_abba_lp
-
-    ; 5. Exact 0-ULP bitwise output verification on GPU 1 via shadow judge helper
+    ; Verify (B2, A2) pair immediately before next round overwrites y_gold/y_cand
     mov     rdi, [r12 + SSE_ED_Y_CAND_VA]
     mov     rsi, [r12 + SSE_ED_Y_GOLD_VA]
     mov     edx, [r12 + SSE_ED_N_U32]
     mov     ecx, [r12 + SSE_ED_IS_FP16]
     call    ssj_gpu1_run_cmp_sync
-    mov     r14d, eax                           ; cmp_rc (0 = exact 0-ULP match)
+    test    eax, eax
+    js      .sea_err
+    jnz     .sea_cmp_fail
 
-    ; 6. Compute medians, signed gain_bps, and paired A/A noise floor
+    inc     ebx
+    cmp     ebx, SSE_ABBA_ROUNDS
+    jl      .sea_abba_lp
+
+    ; 5. All 12 ABBA pair comparisons passed (0-ULP exact, finite in both slots)
+    ;    Compute medians, signed gain_bps, and paired A/A noise floor
     mov     rdi, rsp
     lea     rsi, [rsp + 96]
     mov     rdx, [rsp + 240]
@@ -2801,18 +2819,24 @@ sse_eval_abba:
     js      .sea_err
 
     mov     rbx, [rsp + 240]
-    mov     [rbx + SSE_AR_CMP_RC], r14d
+    mov     dword [rbx + SSE_AR_CMP_RC], 0
 
     ; Wall elapsed ns for duty-cycle throttling
     call    sys_clock_ns
     sub     rax, [rsp + 224]
     mov     [rbx + SSE_AR_TOTAL_NS], rax
     inc     qword [rel g_sse_eval_count]
+    jmp     .sea_chk_ban
 
-    ; Fail on timeout/uninit (<0); ban immediately on any >0 ULP/NaN divergence!
-    test    r14d, r14d
-    js      .sea_err
-    jz      .sea_chk_ban
+.sea_cmp_fail:
+    ; Fail-fast abort on first >0 ULP mismatch or nonfinite (NaN/+-Inf) fault
+    mov     r14d, eax                           ; positive cmp_rc (bad + nonfinite)
+    mov     rbx, [rsp + 240]
+    mov     [rbx + SSE_AR_CMP_RC], r14d
+    call    sys_clock_ns
+    sub     rax, [rsp + 224]
+    mov     [rbx + SSE_AR_TOTAL_NS], rax
+    inc     qword [rel g_sse_eval_count]
     inc     qword [rel g_sse_reject_ulp]
     mov     rdi, [rsp + 232]
     call    ssj_ban_add
