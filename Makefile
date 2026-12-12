@@ -160,6 +160,7 @@ EMU_CI_TESTS := \
 	tests/test_ev_tau.py \
 	tests/test_ops_qa_gate.py \
 	tests/test_serve_concurrent.py \
+	tests/test_serve_slots_sampled.py \
 	tests/test_fa2_q8_prefill.py \
 	tests/test_fa2_fp4_prefill.py \
 	tests/test_fa_verify_hmma_fp4.py \
