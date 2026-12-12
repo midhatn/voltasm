@@ -1988,6 +1988,8 @@ q38_jspec_step:
     call    df2_supp_sync_ctrl
     mov     edi, 0x2100
     call    sync_df2_state_to_vram
+    test    rax, rax
+    js      .jst_err_unbind
     mov     edi, CTRL_PB_DF2_DRF_OFF
     mov     esi, G_DF2_DRF_LAST
     call    submit_and_wait_dual
@@ -2007,21 +2009,9 @@ q38_jspec_step:
     jmp     .jst_full_clr_ctx
 
 .jst_full_samp_drf:
-    ; Single-slot serial fallback with sampling: DMA GPU 0 merged Top-16 -> CTRL_DF2_T16_{VAL,ID}_OFF
-    xor     edi, edi
-    call    gpu_set_active
-    mov     rdi, [rel g_dev + G_CTRL_VA]
-    add     rdi, CTRL_DF2_T16_VAL_OFF
-    mov     rsi, [rel g_dev + G_ACT_VA]
-    add     rsi, DF2_LOGITS_OFF
-    mov     edx, 448
-    call    gpu_dma_copy
-    mov     rdi, [rel g_dev + G_CTRL_VA]
-    add     rdi, CTRL_DF2_T16_ID_OFF
-    mov     rsi, [rel g_dev + G_ACT_VA]
-    add     rsi, (DF2_LOGITS_OFF + 0x1000)
-    mov     edx, 448
-    call    gpu_dma_copy
+    ; Single-slot serial fallback with sampling: GPU 0 k_df2_top16_merge_sm70 (and optional
+    ; k_frspec_remap_top16_sm70) already wrote merged canonical [7, 16] Top-16 logits & IDs
+    ; directly to CPU-cached G_CTRL_VA[0] + CTRL_DF2_T16_{VAL,ID}_OFF with QMD_DW11_SYSMEMBAR!
     lfence
     mov     rax, [rel g_dev + G_CTRL_VA]
     lea     rcx, [rax + CTRL_DF2_T16_VAL_OFF]

@@ -23,6 +23,12 @@
 %define LMH1B_IDX_OFF           0x450000        ; [<=16, 1024] u32     <= 64 KiB
 %define LMH1B_LOGITS_OFF        0x470000        ; [<=16, 1024] f32     <= 64 KiB
 
+; Dedicated DFlash2 Async CE pushbuffer & host semaphore inside ACE_PB_VA (64 KiB).
+; Disjoint from SP-TP (0..0x25D4), serving KV offload (0x3000), VIS (0x4000..0x47FF),
+; prefix/mindgit (0x5000..0x6FFF), and host semaphores 0x8000..0x8300.
+%define DF2_ACE_PB_OFF          0x7000
+%define DF2_ACE_SEM_OFF         0x8400
+
 q38_get_stage_va:
     mov     rax, [rel g_zero_stage]
     ret
@@ -626,6 +632,18 @@ build_df2_graphs:
     push    r14
     push    r15
     mov     rbp, rdi                            ; peer_dev
+
+    ; Zero dedicated DFlash2 Async CE host semaphore at ACE_PB_VA + DF2_ACE_SEM_OFF
+    mov     edi, r13d
+    call    ace_ctx_ptr
+    cmp     dword [rax + ACE_INITIALIZED], 0
+    je      .df2_ace_sem_ok
+    mov     rcx, [rax + ACE_PB_VA]
+    mov     qword [rcx + DF2_ACE_SEM_OFF], 0
+    test    r13d, r13d
+    jnz     .df2_ace_sem_ok
+    mov     qword [rel g_df2_ce_seq], 0
+.df2_ace_sem_ok:
 
     ; Pre-fill mask token IDs [1..7] in G_CTRL_VA + CTRL_DF2_TOKS_OFF
     mov     r8, [r12 + G_CTRL_VA]
@@ -1857,11 +1875,24 @@ build_df2_graphs:
     jz      .q19_m_ord_ok
     xchg    r9, r10                             ; rank 1: swap so r9 = GPU 0, r10 = GPU 1!
 .q19_m_ord_ok:
-    mov     rcx, [r12 + G_ACT_VA]
-    lea     r8, [rcx + DF2_LOGITS_OFF]          ; local out_unary_va   (448 B)
+    test    r13d, r13d
+    jnz     .q19_m_dst_r1
+    ; GPU 0 writes merged [7, 16] Top-16 logits & IDs directly to CPU-cached G_CTRL_VA[0]
+    ; (eliminates 2 serial D2H DMAs in df2_sample_draft_block + 1 in df2_maybe_apply_ev_tau).
+    mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
+    mov     rcx, [r12 + G_CTRL_VA]
+    lea     r8, [rcx + CTRL_DF2_T16_VAL_OFF]    ; host-mapped out_unary_va   (448 B)
     mov     [rdx + 0x160], r8
-    lea     r8, [rcx + DF2_LOGITS_OFF + 0x1000] ; local out_cand_id_va (448 B)
+    lea     r8, [rcx + CTRL_DF2_T16_ID_OFF]     ; host-mapped out_cand_id_va (448 B)
     mov     [rdx + 0x168], r8
+    jmp     .q19_m_dst_ok
+.q19_m_dst_r1:
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + DF2_LOGITS_OFF]          ; GPU 1 local out_unary_va   (448 B)
+    mov     [rdx + 0x160], r8
+    lea     r8, [rcx + DF2_LOGITS_OFF + 0x1000] ; GPU 1 local out_cand_id_va (448 B)
+    mov     [rdx + 0x168], r8
+.q19_m_dst_ok:
     lea     r8, [r9  + PEER_DF2_Q19_T16_VAL_OFF] ; val_a = GPU 0
     mov     [rdx + 0x170], r8
     lea     r8, [r9  + PEER_DF2_Q19_T16_ID_OFF]  ; id_a  = GPU 0
@@ -1896,8 +1927,16 @@ build_df2_graphs:
     cmp     qword [r8 + rcx + GSLOT_VA], 0
     je      .df2_t16_no_remap
     EMIT_Q  k_frspec_remap_top16_sm70, 1, 1, 128, 32, 0
+    test    r13d, r13d
+    jnz     .df2_t16_rm_r1
+    mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
+    mov     rcx, [r12 + G_CTRL_VA]
+    lea     r8, [rcx + CTRL_DF2_T16_ID_OFF]     ; GPU 0 host-mapped [7, 16] u32 in-place!
+    jmp     .df2_t16_rm_va
+.df2_t16_rm_r1:
     mov     rcx, [r12 + G_ACT_VA]
-    lea     r8, [rcx + DF2_LOGITS_OFF + 0x1000]
+    lea     r8, [rcx + DF2_LOGITS_OFF + 0x1000] ; GPU 1 local [7, 16] u32 in-place!
+.df2_t16_rm_va:
     mov     [rdx + 0x160], r8                   ; dst_ids_va ([7, 16] u32 in-place!)
     mov     [rdx + 0x168], r8                   ; src_ids_va
     mov     rcx, r13
@@ -1946,13 +1985,13 @@ build_df2_graphs:
     EMIT_Q  k_df2_selector_walk_fast_sm70, 1, 1, 256, 48, 0x1000
     mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
     mov     r8, [r12 + G_CTRL_VA]
-    add     r8, CTRL_DF2_VERIFY_OFF
-    mov     [rdx + 0x160], r8                   ; out_verify_ids_va ([8] u32)
+    lea     r9, [r8 + CTRL_DF2_VERIFY_OFF]
+    mov     [rdx + 0x160], r9                   ; out_verify_ids_va ([8] u32)
+    lea     r9, [r8 + CTRL_DF2_T16_VAL_OFF]
+    mov     [rdx + 0x168], r9                   ; GPU 0 host-mapped unary[7, 16] (L2-hot!)
+    lea     r9, [r8 + CTRL_DF2_T16_ID_OFF]
+    mov     [rdx + 0x170], r9                   ; GPU 0 host-mapped cand_id[7, 16] (L2-hot!)
     mov     rcx, [r12 + G_ACT_VA]
-    lea     r8, [rcx + DF2_LOGITS_OFF]          ; GPU 0 local unary[7, 16]
-    mov     [rdx + 0x168], r8
-    lea     r8, [rcx + DF2_LOGITS_OFF + 0x1000] ; GPU 0 local cand_id[7, 16]
-    mov     [rdx + 0x170], r8
     lea     r8, [rcx + DF2_H_PROJ_OFF]          ; GPU 0 local h_proj[7, 256]
     xor     r9d, r9d
 %if DF2_SELH_SK > 1
@@ -2026,31 +2065,163 @@ build_df2_graphs:
     ret
 
 
-; Copy contiguous host CTRL_DF2_STATE_OFF..(+nbytes) -> VRAM ACT_STATE_OFF (GPU 0 only in TP=1, BOTH in TP=2)!
+; Copy contiguous host CTRL_DF2_STATE_OFF..(+edi) -> VRAM ACT_STATE_OFF:
+;   - TP=2 (g_tp1_mode == 0): concurrent dual-GPU NVC3B5 Async Copy Engines (1 RTT
+;     instead of 2 serial DMAs; optional esi != 0 piggybacks 512 B Far-KV base RoPE
+;     into the same pushbuffer per GPU for 1 RTT instead of 4 serial DMAs).
+;   - TP=1 (g_tp1_mode != 0) or uninitialized Async CE: rank-0-only (TP=1) or
+;     dual-rank (TP=2) gpu_dma_copy fallback (NEVER accesses g_dev[1] or ace_ctx_ptr(1)
+;     when g_tp1_mode != 0!).
+; Returns rax = 0 OK, -1 DMA/timeout/poisoned error.
 sync_df2_state_to_vram:
+    xor     esi, esi
+df2_sync_state_and_far_rope:
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .sd_err_fast
     push    rbx
-    mov     ebx, edi
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8                              ; 16B aligned before calls
+    mov     r12d, edi                           ; state_nbytes
+    mov     r13d, esi                           ; include_far_rope (0 or 1)
     sfence
-    xor     edi, edi
-    call    gpu_set_active
-    mov     rdi, [rel g_dev + G_ACT_VA]
-    add     rdi, ACT_STATE_OFF
-    mov     rsi, [rel g_dev + G_CTRL_VA]
-    add     rsi, CTRL_DF2_STATE_OFF
-    mov     edx, ebx
-    call    gpu_dma_copy
+
     cmp     dword [rel g_tp1_mode], 0
-    jne     .sds_ret
-    mov     edi, 1
+    jne     .sd_fallback
+    cmp     dword [rel g_async_ce + ACE_INITIALIZED], 0
+    je      .sd_fallback
+    cmp     dword [rel g_async_ce + ACE_CTX_SIZE + ACE_INITIALIZED], 0
+    je      .sd_fallback
+
+    inc     qword [rel g_df2_ce_seq]
+    mov     r14, [rel g_df2_ce_seq]
+
+    ; Submit BOTH GPU 0 and GPU 1 Async CE DMAs concurrently before waiting on either!
+    xor     ebx, ebx                            ; rank = 0, 1
+.sd_sub_rk:
+    mov     edi, ebx
+    call    ace_ctx_ptr
+    mov     rbp, [rax + ACE_PB_VA]
+    lea     r15, [rbp + DF2_ACE_PB_OFF]
+    mov     rdi, r15
+
+    test    r12d, r12d
+    jz      .sd_chk_far
+    mov     rax, rbx
+    imul    rax, G_STRIDE
+    lea     r8, [rel g_dev]
+    mov     rsi, [r8 + rax + G_CTRL_VA]
+    add     rsi, CTRL_DF2_STATE_OFF             ; src_va (sysmem)
+    mov     rdx, [r8 + rax + G_ACT_VA]
+    add     rdx, ACT_STATE_OFF                  ; dst_va (VRAM)
+    mov     ecx, r12d
+    call    ace_pb_emit_dma_1d_bare
+    mov     rdi, rax
+
+.sd_chk_far:
+    test    r13d, r13d
+    jz      .sd_emit_rel
+    mov     rax, rbx
+    imul    rax, G_STRIDE
+    lea     r8, [rel g_dev]
+    mov     rsi, [r8 + rax + G_CTRL_VA]
+    add     rsi, CTRL_DF2_FAR_ROPE_OFF          ; src_va (sysmem)
+    lea     r8, [rel g_df2_far_va]
+    mov     rdx, [r8 + rbx*8]
+    add     rdx, [rel g_df2_far_off_bcs]        ; dst_va (VRAM)
+    mov     ecx, 512
+    call    ace_pb_emit_dma_1d_bare
+    mov     rdi, rax
+
+.sd_emit_rel:
+    lea     rsi, [rbp + DF2_ACE_SEM_OFF]
+    mov     edx, r14d
+    call    ace_pb_emit_flush_rel_overwrite
+    sub     rax, r15
+    shr     rax, 2
+    mov     edi, ebx
+    mov     rsi, r15
+    mov     edx, eax
+    call    ace_submit
+    inc     ebx
+    cmp     ebx, 2
+    jl      .sd_sub_rk
+
+    ; Wait for BOTH GPU 0 and GPU 1 Async CE completions
+    xor     ebx, ebx
+.sd_wt_rk:
+    mov     edi, ebx
+    call    ace_ctx_ptr
+    mov     rdi, [rax + ACE_PB_VA]
+    add     rdi, DF2_ACE_SEM_OFF
+    mov     rsi, r14
+    call    gpu_wait_u64
+    test    rax, rax
+    js      .sd_err
+    inc     ebx
+    cmp     ebx, 2
+    jl      .sd_wt_rk
+    xor     eax, eax
+    jmp     .sd_ret
+
+.sd_fallback:
+    xor     ebx, ebx
+.sd_fb_rk:
+    mov     edi, ebx
     call    gpu_set_active
-    mov     rdi, [rel g_dev + G_STRIDE + G_ACT_VA]
+    test    r12d, r12d
+    jz      .sd_fb_far
+    mov     rax, rbx
+    imul    rax, G_STRIDE
+    lea     r8, [rel g_dev]
+    mov     rdi, [r8 + rax + G_ACT_VA]
     add     rdi, ACT_STATE_OFF
-    mov     rsi, [rel g_dev + G_STRIDE + G_CTRL_VA]
+    mov     rsi, [r8 + rax + G_CTRL_VA]
     add     rsi, CTRL_DF2_STATE_OFF
-    mov     edx, ebx
+    mov     edx, r12d
     call    gpu_dma_copy
-.sds_ret:
+    test    rax, rax
+    js      .sd_err
+.sd_fb_far:
+    test    r13d, r13d
+    jz      .sd_fb_nxt
+    mov     rax, rbx
+    imul    rax, G_STRIDE
+    lea     r8, [rel g_dev]
+    mov     rsi, [r8 + rax + G_CTRL_VA]
+    add     rsi, CTRL_DF2_FAR_ROPE_OFF
+    lea     r8, [rel g_df2_far_va]
+    mov     rdi, [r8 + rbx*8]
+    add     rdi, [rel g_df2_far_off_bcs]
+    mov     edx, 512
+    call    gpu_dma_copy
+    test    rax, rax
+    js      .sd_err
+.sd_fb_nxt:
+    inc     ebx
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .sd_ok
+    cmp     ebx, 2
+    jl      .sd_fb_rk
+.sd_ok:
+    xor     eax, eax
+    jmp     .sd_ret
+.sd_err:
+    mov     rax, -1
+.sd_ret:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
     pop     rbx
+    ret
+.sd_err_fast:
+    mov     rax, -1
     ret
 
 submit_and_wait_dual:
@@ -2060,28 +2231,35 @@ submit_and_wait_dual:
     mov     r12d, edi
     mov     r13, rsi
 
+    ; Write BAR1 WC release payload(s) first, flush WC once, then issue BAR1
+    ; readback(s) (overlapped back-to-back PCIe RTTs in TP=2, rank 0 only in TP=1)
+    ; before ringing compute doorbell(s).
     lea     rbx, [rel g_dev]
     inc     qword [rbx + G_SEM_SEQ]
     mov     rax, [rbx + G_SEM_SEQ]
     mov     rcx, [rbx + r13]
     mov     [rcx + QMD_REL0_PAYLOAD_OFF], eax
-    mfence
-    mov     eax, [rcx + QMD_REL0_PAYLOAD_OFF]
-    lfence
 
     cmp     dword [rel g_tp1_mode], 0
     jne     .swd_tp1_sub
     lea     rbx, [rel g_dev + G_STRIDE]
     inc     qword [rbx + G_SEM_SEQ]
     mov     rax, [rbx + G_SEM_SEQ]
-    mov     rcx, [rbx + r13]
-    mov     [rcx + QMD_REL0_PAYLOAD_OFF], eax
-    mfence
+    mov     rdx, [rbx + r13]
+    mov     [rdx + QMD_REL0_PAYLOAD_OFF], eax
+
+    sfence
     mov     eax, [rcx + QMD_REL0_PAYLOAD_OFF]
+    mov     r8d, [rdx + QMD_REL0_PAYLOAD_OFF]
     lfence
+    jmp     .swd_sub_g0
+
 .swd_tp1_sub:
     sfence
+    mov     eax, [rcx + QMD_REL0_PAYLOAD_OFF]
+    lfence
 
+.swd_sub_g0:
     xor     edi, edi
     call    gpu_set_active
     mov     rdi, [rel g_dev + G_CTRL_VA]
@@ -2216,6 +2394,8 @@ q38_df2_ingest_tap_slice:
 
     mov     edi, 0x1100
     call    sync_df2_state_to_vram
+    test    rax, rax
+    js      .ret
 
     mov     edi, CTRL_PB_DF2_ING_OFF
     mov     esi, G_DF2_ING_LAST
@@ -2290,10 +2470,148 @@ q38_df2_begin_decode:
     mov     qword [rel g_df2_acc_total], 0
     mov     qword [rel g_df2_draft_ns], 0
     mov     qword [rel g_df2_verify_ns], 0
+    call    df2_reset_spec_patch_cache
     call    ev_tau_reset_stats
 
     pop     r13
     pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; df2_reset_spec_patch_cache()
+;   Resets G_SPEC_NPATCH delta-cache state on engine init, q38_engine_reset,
+;   and decode start so the next verify step re-syncs all BAR1 QMD fields.
+; ----------------------------------------------------------------------------
+df2_reset_spec_patch_cache:
+    mov     dword [rel g_last_spec_patched_B], 0
+    mov     dword [rel g_last_spec_patched_pos], 0xFFFFFFFF
+    mov     dword [rel g_last_spec_patched_swiglu], 0
+    mov     dword [rel g_last_spec_patched_ceil4], 0
+    ret
+
+; ----------------------------------------------------------------------------
+; df2_patch_spec_qmds(edi = u32 B [1..8], esi = u32 pos, edx = u32 call_seq)
+;   Delta-cached BAR1 QMD patcher for DFlash2 Verify (spec_graph) across ranks
+;   0..g_n_ranks-1 (1 in TP=1, 2 in TP=2):
+;     - Always updates G_SPEC_FIRST_QMD cbuf0[+0x188] = call_seq.
+;     - Updates cbuf0[+0x184] = pos ONLY when pos != g_last_spec_patched_pos
+;       (or on initial post-reset miss when g_last_spec_patched_B == 0).
+;     - On steady-state B == g_last_spec_patched_B: skips the entire
+;       G_SPEC_NPATCH BAR1 loop, cbuf0[+0x180], cbuf0[+0x18c], and DW5/DW33.
+;     - On B transition: updates cbuf0[+0x180] = B and G_SPEC_NPATCH grid dims
+;       (skipping PT_GRID_X_SWIGLU / PT_GRID_Y_CEIL4 writes when derived grid
+;       counts are unchanged), and asserts sticky DW5/DW33 INV_CONST + zero
+;       cbuf0[+0x18c] once on initial post-reset sync.
+; ----------------------------------------------------------------------------
+df2_patch_spec_qmds:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r15d, edi                           ; B (1..8)
+    mov     ebp, esi                            ; pos
+    mov     r14d, edx                           ; call_seq
+
+    mov     r8d, [rel g_last_spec_patched_B]    ; prev_B (0 = initial / post-reset)
+    xor     r9d, r9d                            ; ceil4
+    xor     r10d, r10d                          ; swiglu_gx
+    cmp     r15d, r8d
+    je      .dpsq_ranks
+    lea     r9d, [r15d + 3]
+    shr     r9d, 2                              ; ceil(B / 4)
+    mov     r10d, r15d
+    imul    r10d, FFN_LOCAL
+    add     r10d, 511
+    shr     r10d, 9                             ; ceil(B * FFN_LOCAL / 512)
+
+.dpsq_ranks:
+    xor     r13d, r13d                          ; rank = 0, 1
+.dpsq_rk:
+    mov     rax, r13
+    imul    rax, G_STRIDE
+    lea     r12, [rel g_dev]
+    add     r12, rax
+
+    mov     rbx, [r12 + G_SPEC_FIRST_QMD]
+    mov     [rbx + QSLOT_CBUF_OFF + 0x188], r14d ; call_seq (monotonic every step)
+    test    r8d, r8d
+    jz      .dpsq_wr_pos
+    cmp     ebp, [rel g_last_spec_patched_pos]
+    je      .dpsq_pos_ok
+.dpsq_wr_pos:
+    mov     [rbx + QSLOT_CBUF_OFF + 0x184], ebp ; pos
+.dpsq_pos_ok:
+    cmp     r15d, r8d
+    je      .dpsq_pt_done
+
+    mov     [rbx + QSLOT_CBUF_OFF + 0x180], r15d ; B
+    test    r8d, r8d
+    jnz     .dpsq_do_arr
+    mov     dword [rbx + QSLOT_CBUF_OFF + 0x18c], 0
+    or      dword [rbx + 5*4],  QMD_DW5_INV_CONST
+    or      dword [rbx + 33*4], QMD_DW33_CBUF0_INV
+
+.dpsq_do_arr:
+    mov     ecx, [r12 + G_SPEC_NPATCH]
+    mov     rax, r13
+    shl     rax, 11
+    shl     rax, 4
+    lea     rbx, [rel g_spec_patch_arr]
+    add     rbx, rax
+    mov     r11d, [rel g_last_spec_patched_ceil4]
+.dpsq_pt_lp:
+    test    ecx, ecx
+    jz      .dpsq_pt_done
+    mov     rdi, [rbx]
+    mov     eax, [rbx + 8]
+    cmp     eax, PT_GRID_X_B
+    je      .dpsq_xb
+    cmp     eax, PT_GRID_Y_B
+    je      .dpsq_yb
+    cmp     eax, PT_GRID_X_SWIGLU
+    je      .dpsq_sw
+    cmp     r9d, r11d
+    je      .dpsq_nxt
+    mov     [rdi + 13*4], r9d
+    jmp     .dpsq_nxt
+.dpsq_xb:
+    mov     [rdi + 12*4], r15d
+    jmp     .dpsq_nxt
+.dpsq_yb:
+    mov     [rdi + 13*4], r15d
+    jmp     .dpsq_nxt
+.dpsq_sw:
+    cmp     r10d, [rel g_last_spec_patched_swiglu]
+    je      .dpsq_nxt
+    mov     [rdi + 12*4], r10d
+.dpsq_nxt:
+    add     rbx, 16
+    dec     ecx
+    jmp     .dpsq_pt_lp
+.dpsq_pt_done:
+    inc     r13d
+    cmp     r13d, [rel g_n_ranks]
+    jl      .dpsq_rk
+
+    mov     [rel g_last_spec_patched_pos], ebp
+    cmp     r15d, r8d
+    je      .dpsq_hit
+    mov     [rel g_last_spec_patched_B], r15d
+    mov     [rel g_last_spec_patched_swiglu], r10d
+    mov     [rel g_last_spec_patched_ceil4], r9d
+    inc     qword [rel g_spec_patch_misses]
+    jmp     .dpsq_ret
+.dpsq_hit:
+    inc     qword [rel g_spec_patch_hits]
+.dpsq_ret:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
     pop     rbx
     ret
 
@@ -2375,6 +2693,8 @@ q38_df2_step:
 .b1_st_ok:
     mov     edi, 64
     call    sync_df2_state_to_vram
+    test    rax, rax
+    js      .step_ret
     call    sys_clock_ns
     mov     rcx, rax
     sub     rcx, [rsp + 24]
@@ -2482,14 +2802,16 @@ q38_df2_step:
     mov     dword [rbx + CTRL_DF2_STATE_OFF + 16], 7
 .df2_b7_ok:
     call    df2_supp_sync_ctrl
-    mov     edi, 0x2100
-    call    sync_df2_state_to_vram
+    xor     esi, esi
     cmp     dword [rel g_df2_ret_cap], 0
-    je      .df2_skip_far_rope
-    call    q38_df2_far_sync_base_rope
+    je      .df2_sync_go
+    call    df2_far_fill_base_rope_ctrl
+    mov     esi, eax
+.df2_sync_go:
+    mov     edi, 0x2100
+    call    df2_sync_state_and_far_rope
     test    rax, rax
     js      .step_ret
-.df2_skip_far_rope:
 
     mov     edi, CTRL_PB_DF2_DRF_OFF
     mov     esi, G_DF2_DRF_LAST
@@ -2557,117 +2879,24 @@ q38_df2_step:
     test    rax, rax
     js      .step_ret
 .sp_dlsa_ready:
-    cmp     r15d, [rel g_last_spec_patched_B]
-    je      .sp_skip_pre
-    lea     r9d, [r15d + 3]
-    shr     r9d, 2
-    mov     r10d, r15d
-    imul    r10d, FFN_LOCAL
-    add     r10d, 511
-    shr     r10d, 9
-.sp_skip_pre:
-    xor     r13d, r13d
-.sp_rank:
-    mov     rax, r13
-    imul    rax, G_STRIDE
-    lea     r12, [rel g_dev]
-    add     r12, rax
-
-    mov     rdi, [r12 + G_CTRL_VA]
+    cld
+    mov     rdi, [rel g_dev + G_CTRL_VA]
     add     rdi, CTRL_TOKS_OFF
     mov     rsi, r14
     mov     ecx, r15d
     rep     movsd
-
-    mov     eax, [rel g_call_seq]
-    mov     rbx, [r12 + G_SPEC_FIRST_QMD]
-    mov     [rbx + QSLOT_CBUF_OFF + 0x180], r15d
-    mov     [rbx + QSLOT_CBUF_OFF + 0x184], ebp
-    mov     [rbx + QSLOT_CBUF_OFF + 0x188], eax
-    mov     dword [rbx + QSLOT_CBUF_OFF + 0x18c], 0
-
-    cmp     r15d, [rel g_last_spec_patched_B]
-    je      .sp_pt_done
-    or      dword [rbx + 5*4],  QMD_DW5_INV_CONST
-    or      dword [rbx + 33*4], QMD_DW33_CBUF0_INV
-    mov     ecx, [r12 + G_SPEC_NPATCH]
-    mov     rax, r13
-    shl     rax, 11
-    shl     rax, 4
-    lea     rbx, [rel g_spec_patch_arr]
-    add     rbx, rax
-.sp_pt_lp:
-    test    ecx, ecx
-    jz      .sp_pt_done
-    mov     rdi, [rbx]
-    mov     eax, [rbx + 8]
-    cmp     eax, PT_GRID_X_B
-    je      .sp_xb
-    cmp     eax, PT_GRID_Y_B
-    je      .sp_yb
-    cmp     eax, PT_GRID_X_SWIGLU
-    je      .sp_sw
-    cmp     eax, PT_FD_Q8_IDP4A
-    je      .sp_pfd
-    cmp     eax, PT_FD_Q8_RED
-    je      .sp_pfdr
-    mov     [rdi + 13*4], r9d
-    jmp     .sp_nxt
-.sp_xb:
-    mov     [rdi + 12*4], r15d
-    jmp     .sp_nxt
-.sp_yb:
-    mov     [rdi + 13*4], r15d
-    jmp     .sp_nxt
-.sp_sw:
-    mov     [rdi + 12*4], r10d
-    jmp     .sp_nxt
-.sp_pfd:
-    lea     eax, [r15d + 1]
-    shr     eax, 1
-    cmp     eax, 4
-    jbe     .sp_pfd_kc
-    mov     eax, 4
-.sp_pfd_kc:
-    mov     [rdi + 12*4], eax
-    mov     edx, 80
-    cmp     eax, 1
-    je      .sp_pfd_sk
-    mov     edx, 60
-    cmp     eax, 2
-    je      .sp_pfd_sk
-    mov     edx, 40
-    cmp     eax, 3
-    je      .sp_pfd_sk
-    mov     edx, 30
-.sp_pfd_sk:
-    mov     [rdi + 14*4], edx
-    mov     [rdi + QSLOT_CBUF_OFF + 0x198], edx
-    jmp     .sp_nxt
-.sp_pfdr:
-    mov     [rdi + 13*4], r15d
-    mov     edx, 80
-    cmp     r15d, 2
-    jbe     .sp_pfdr_sk
-    mov     edx, 60
-    cmp     r15d, 4
-    jbe     .sp_pfdr_sk
-    mov     edx, 40
-    cmp     r15d, 6
-    jbe     .sp_pfdr_sk
-    mov     edx, 30
-.sp_pfdr_sk:
-    mov     [rdi + QSLOT_CBUF_OFF + 0x180], edx
-.sp_nxt:
-    add     rbx, 16
-    dec     ecx
-    jmp     .sp_pt_lp
-.sp_pt_done:
-    inc     r13d
-    cmp     r13d, [rel g_n_ranks]
-    jl      .sp_rank
-
-    mov     [rel g_last_spec_patched_B], r15d
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .sp_toks_ok
+    mov     rdi, [rel g_dev + G_STRIDE + G_CTRL_VA]
+    add     rdi, CTRL_TOKS_OFF
+    mov     rsi, r14
+    mov     ecx, r15d
+    rep     movsd
+.sp_toks_ok:
+    mov     edi, r15d
+    mov     esi, ebp
+    mov     edx, [rel g_call_seq]
+    call    df2_patch_spec_qmds
     inc     dword [rel g_call_seq]
 
 %ifdef PROFILE_QMD
@@ -2809,6 +3038,8 @@ q38_df2_flush:
 
     mov     edi, 64
     call    sync_df2_state_to_vram
+    test    rax, rax
+    js      .fl_ret
 
     mov     edi, CTRL_PB_DF2_FLS_OFF
     mov     esi, G_DF2_FLS_LAST
@@ -2850,21 +3081,9 @@ df2_sample_draft_block:
     lea     r13d, [esi - 1]                     ; k_draft = B - 1 (1..7)
     test    r13d, r13d
     jle     .dsd_ret
-    ; DMA GPU 0 merged canonical draft Top-16 logits & IDs (448 B + 448 B) -> CTRL_VA
-    xor     edi, edi
-    call    gpu_set_active
-    mov     rdi, [rel g_dev + G_CTRL_VA]
-    add     rdi, CTRL_DF2_T16_VAL_OFF
-    mov     rsi, [rel g_dev + G_ACT_VA]
-    add     rsi, DF2_LOGITS_OFF
-    mov     edx, 448
-    call    gpu_dma_copy
-    mov     rdi, [rel g_dev + G_CTRL_VA]
-    add     rdi, CTRL_DF2_T16_ID_OFF
-    mov     rsi, [rel g_dev + G_ACT_VA]
-    add     rsi, (DF2_LOGITS_OFF + 0x1000)
-    mov     edx, 448
-    call    gpu_dma_copy
+    ; GPU 0 k_df2_top16_merge_sm70 (and optional k_frspec_remap_top16_sm70) already wrote
+    ; merged canonical [7, 16] Top-16 logits & IDs directly to CPU-cached G_CTRL_VA[0]
+    ; (CTRL_DF2_T16_VAL_OFF / CTRL_DF2_T16_ID_OFF) with QMD_DW11_SYSMEMBAR -> 0 D2H DMAs!
     lfence
     xor     ebx, ebx                            ; j = 0..k_draft-1
 .dsd_lp:
@@ -3071,6 +3290,12 @@ g_df2_draft_ids:        resd 160
 g_df2_target_probs:     resd 160
 g_df2_orig_pres:        resb 8
 alignb 8
+g_df2_ce_seq:           resq 1      ; monotonic host sem seq for DF2_ACE_SEM_OFF
+g_spec_patch_hits:      resq 1      ; G_SPEC_NPATCH delta-cache steady-state hits
+g_spec_patch_misses:    resq 1      ; G_SPEC_NPATCH delta-cache B-transition misses
+g_last_spec_patched_pos:    resd 1  ; cached pos on G_SPEC_FIRST_QMD (0xFFFFFFFF = invalid)
+g_last_spec_patched_swiglu: resd 1  ; cached PT_GRID_X_SWIGLU grid_x
+g_last_spec_patched_ceil4:  resd 1  ; cached PT_GRID_Y_CEIL4 grid_y
 g_df2_ret_cap:          resd 1      ; 0=off (default), 16384=16k, 32768=32k
 g_df2_ret_nc:           resd 1      ; cap / 16 (0, 1024, or 2048)
 g_df2_far_va:           resq 2      ; per-rank contiguous VRAM slab (0 when off)
@@ -3396,38 +3621,43 @@ q38_df2_far_reset:
 .dfr_noop:
     ret
 
-; q38_df2_far_sync_base_rope() -> rax = 0 OK / -1 DMA err
-;   Computes 64-pair cos/sin(base_pos * g_df2_inv_freq) ONCE per draft step
-;   when g_df2_ctx_len > 2048 and DMAs 512 B to both GPUs' far_rope_base_cs.
-q38_df2_far_sync_base_rope:
+; df2_far_fill_base_rope_ctrl() -> eax = 1 if filled (ctx_len > 2048 & far_va != 0), 0 if skipped
+;   Computes 64-pair cos/sin((q_rope_pos - 2048) * g_df2_inv_freq) into BOTH GPUs'
+;   G_CTRL_VA + CTRL_DF2_FAR_ROPE_OFF (512 B) so df2_sync_state_and_far_rope can piggyback
+;   it into the same concurrent Async CE DMA submission!
+df2_far_fill_base_rope_ctrl:
     cmp     qword [rel g_df2_far_va], 0
-    je      .fsb_ok
+    je      .ffbr_skip
     mov     eax, [rel g_df2_ctx_len]
     cmp     eax, 2048
-    jbe     .fsb_ok
+    jbe     .ffbr_skip
 
     push    rbx
     push    r12
     push    r13
-    sub     rsp, 32                             ; 16B aligned before calls!
+    sub     rsp, 32                             ; 16B aligned
 
     cmp     dword [rel g_vis_active], 0
-    je      .fsb_pos_ok
+    je      .ffbr_pos_ok
     add     eax, [rel g_vis_rope_delta]
-    jns     .fsb_pos_ok
+    jns     .ffbr_pos_ok
     xor     eax, eax
-.fsb_pos_ok:
+.ffbr_pos_ok:
     sub     eax, 2048                           ; signed base_pos = q_rope_pos - 2048
     cvtsi2sd xmm1, eax
     movsd   [rsp + 8], xmm1
 
     mov     r12, [rel g_dev + G_CTRL_VA]
     add     r12, CTRL_DF2_FAR_ROPE_OFF
+    xor     r13d, r13d
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .ffbr_r13_ok
     mov     r13, [rel g_dev + G_STRIDE + G_CTRL_VA]
     add     r13, CTRL_DF2_FAR_ROPE_OFF
+.ffbr_r13_ok:
     lea     rdx, [rel g_df2_inv_freq]
     xor     ecx, ecx
-.fsb_lp:
+.ffbr_lp:
     movsd   xmm0, [rsp + 8]
     mulsd   xmm0, [rdx + rcx*8]
     movsd   [rsp + 0], xmm0
@@ -3439,46 +3669,36 @@ q38_df2_far_sync_base_rope:
     mov     r9d, [rsp + 20]
     mov     [r12 + rcx*4],       r8d
     mov     [r12 + rcx*4 + 256], r9d
+    test    r13, r13
+    jz      .ffbr_no_r13
     mov     [r13 + rcx*4],       r8d
     mov     [r13 + rcx*4 + 256], r9d
+.ffbr_no_r13:
     inc     ecx
     cmp     ecx, 64
-    jl      .fsb_lp
-    sfence
-
-    xor     edi, edi
-    call    gpu_set_active
-    mov     rdi, [rel g_df2_far_va]
-    add     rdi, [rel g_df2_far_off_bcs]
-    mov     rsi, r12
-    mov     edx, 512
-    call    gpu_dma_copy
-    test    rax, rax
-    js      .fsb_err
-
-    mov     edi, 1
-    call    gpu_set_active
-    mov     rdi, [rel g_df2_far_va + 8]
-    add     rdi, [rel g_df2_far_off_bcs]
-    mov     rsi, r13
-    mov     edx, 512
-    call    gpu_dma_copy
-    test    rax, rax
-    js      .fsb_err
+    jl      .ffbr_lp
 
     add     rsp, 32
     pop     r13
     pop     r12
     pop     rbx
-.fsb_ok:
+    mov     eax, 1
+    ret
+.ffbr_skip:
     xor     eax, eax
     ret
-.fsb_err:
-    add     rsp, 32
-    pop     r13
-    pop     r12
-    pop     rbx
-    mov     rax, -1
+
+; q38_df2_far_sync_base_rope() -> rax = 0 OK / -1 DMA err
+;   Standalone wrapper: fills CTRL_DF2_FAR_ROPE_OFF and DMAs 512 B concurrently to both GPUs.
+q38_df2_far_sync_base_rope:
+    call    df2_far_fill_base_rope_ctrl
+    test    eax, eax
+    jz      .fsb_ok
+    xor     edi, edi                            ; state_nbytes = 0 (far_rope only)
+    mov     esi, 1
+    jmp     df2_sync_state_and_far_rope
+.fsb_ok:
+    xor     eax, eax
     ret
 
 ; emit_df2_far_phase2a() - Called from emit_df2_phase2a (r12=dev, r13=rank)
@@ -3656,8 +3876,8 @@ emit_df2_far_layer_retrieve:
 ; ----------------------------------------------------------------------------
 ; df2_maybe_apply_ev_tau(edi = u32 pos, esi = u32 max_b) -> eax = effective_b
 ;   Context-aware lossless EV-tau dynamic draft length hook (mode == 2 only).
-;   Phase 1 (T > 0): 0 B extra DMA (reuses CTRL_DF2_T16_VAL_OFF + g_df2_draft_probs).
-;   Phase 2 (T = 0, pos >= 2048): single 448 B D2H DMA of DF2_LOGITS_OFF (u_top1).
+;   Phase 1 (T > 0): 0 B extra DMA (reuses host-mapped CTRL_DF2_T16_VAL_OFF + g_df2_draft_probs).
+;   Phase 2 (T = 0, pos >= 2048): 0 B extra DMA (reads host-mapped CTRL_DF2_T16_VAL_OFF, u_top1).
 ;   Active strictly on Q8_0_64 IDP4A KV (disabled on --kv-fp16q, --kv-fp4-nope,
 ;   --kv-fp16, looped verify, M8-SAM mode==1, plain mode==0, and --no-ev-tau).
 ; ----------------------------------------------------------------------------
@@ -3693,15 +3913,8 @@ df2_maybe_apply_ev_tau:
     cmp     dword [rel g_sampling_active], 0
     jne     .ev_t_pos
 
-    ; Phase 2 (T = 0 greedy, pos >= 2048): DMA GPU 0 merged Top-16 logits (448 B)
-    xor     edi, edi
-    call    gpu_set_active
-    mov     rdi, [rel g_dev + G_CTRL_VA]
-    add     rdi, CTRL_DF2_T16_VAL_OFF
-    mov     rsi, [rel g_dev + G_ACT_VA]
-    add     rsi, DF2_LOGITS_OFF
-    mov     edx, 448
-    call    gpu_dma_copy
+    ; Phase 2 (T = 0 greedy, pos >= 2048): 0 B extra DMA — GPU 0 k_df2_top16_merge_sm70
+    ; already wrote merged Top-16 logits directly to CPU-cached CTRL_DF2_T16_VAL_OFF!
     lfence
     xor     esi, esi                            ; NULL -> unscaled u_top1 (scale = 1.0)
     jmp     .ev_decide

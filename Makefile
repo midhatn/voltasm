@@ -181,7 +181,8 @@ EMU_CI_TESTS := \
 	tests/test_lmhead_1bit_sm70.py \
 	tests/test_diamond_v3_fast_sm70.py \
 	tests/test_diamond_v3_decode_sm70.py \
-	tests/test_tp1_single_card_sm70.py
+	tests/test_tp1_single_card_sm70.py \
+	tests/test_dflash2_host_trim.py
 
 # Auto-discover all non-emu-ci tests so CORE_TESTS + EMU_CI_TESTS partitions tests/test_*.py with 0 duplicates.
 CORE_TESTS := $(sort $(filter-out $(EMU_CI_TESTS),$(wildcard tests/test_*.py)))

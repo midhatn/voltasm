@@ -11,8 +11,9 @@
 ;   over k_cnt = ceil(B / 2) sequential token passes, creating a sharp
 ;   even->odd verify latency staircase at long context (~+1.5 ms per jump
 ;   at 10.6K tokens, 0.750 ms/row avg; vs flat 0.179 ms/row on --kv-fp16q).
-;   Therefore EV-tau activates ONLY on Q8_0_64 IDP4A KV and evaluates even
-;   candidate widths B in {2, 4, 6, 8} (plus odd max_b only on tail steps).
+;   Therefore EV-tau activates ONLY on Q8_0_64 KV and evaluates all candidate
+;   widths B in {2, 3, ..., max_b} (single-pass T14-Bc32 HMMA.884 eliminated
+;   the legacy ceil(B/2) staircase, giving uniform linear per-row slope).
 ;
 ; Mathematical losslessness (exact Leviathan/Chen sampling at T > 0):
 ;   Inspecting the sampled draw x_j to decide whether k* >= j biases verified
@@ -37,8 +38,8 @@
 ;   t_post      = 0.28 (flags & EV_TAU_FLAG_SAMPLING) else 0.0
 ;   t_switch    = 0.020 (1 <= prev_b <= 8 and B != prev_b) else 0.0
 ;
-; Phase 1 (T > 0): 0 B extra DMA (reuses CTRL_DF2_T16_VAL_OFF + g_df2_draft_probs).
-; Phase 2 (T = 0): gated to pos >= 2048; single 448 B D2H DMA of DF2_LOGITS_OFF,
+; Phase 1 (T > 0): 0 B extra DMA (reuses host-mapped CTRL_DF2_T16_VAL_OFF + g_df2_draft_probs).
+; Phase 2 (T = 0): gated to pos >= 2048; 0 B extra DMA (reads host-mapped CTRL_DF2_T16_VAL_OFF),
 ;                  unscaled u_top1 (scale = 1.0), bit-exact greedy parity.
 ; ============================================================================
 %ifndef EV_TAU_RUNTIME_INC
@@ -402,7 +403,7 @@ ev_tau_slot_prob_f64:
 ;                     ecx = u32 sampling_active,
 ;                     r8d = u32 prev_b) -> eax = B* in [1, max_b]
 ;
-; Selects B in {2, 4, 6, 8} <= max_b (plus odd max_b on tail steps) maximizing
+; Selects B in {2, 3, ..., max_b} maximizing
 ;   E[tok(B - 1)] / ev_tau_step_cost_ms(B, pos, sampling_active, prev_b)
 ; Ties prefer the larger B (conservative). NaN probs default to 1.0.
 ; ----------------------------------------------------------------------------
@@ -416,7 +417,7 @@ ev_tau_select_b:
     ; Frame = 104 B (6*8 + 8 + 104 = 160 = 16 * 10 -> 16B aligned before call!)
     ;   [rsp+0..63]   double etok[8]
     ;   [rsp+64]      double best_rate
-    ;   [rsp+72..91]  u32 cand[5]
+    ;   [rsp+72..91]  reserved scratch
     ;   [rsp+92]      u32 best_b
     sub     rsp, 104
 
@@ -462,47 +463,30 @@ ev_tau_select_b:
     cmp     ebx, ebp
     jl      .sb_et_lp
 
-    ; Populate ascending candidates: even B in {2,4,6,8} <= max_b, plus odd max_b
-    xor     ebp, ebp                        ; n_cand = 0
-    mov     ebx, 2
-.sb_c_lp:
-    cmp     ebx, r12d
-    jg      .sb_c_odd
-    mov     [rsp + 72 + rbp*4], ebx
-    inc     ebp
-    add     ebx, 2
-    jmp     .sb_c_lp
-.sb_c_odd:
-    test    r12d, 1
-    jz      .sb_eval_init
-    mov     [rsp + 72 + rbp*4], r12d
-    inc     ebp
-
-.sb_eval_init:
+    ; Evaluate all ascending candidates B in {2, 3, ..., max_b} (single-pass
+    ; T14-Bc32 HMMA has linear per-row slope with zero even/odd staircase).
     movsd   xmm0, [rel _ev_d_neg_one]
     movsd   [rsp + 64], xmm0
     mov     [rsp + 92], r12d
-    xor     ebx, ebx
+    mov     ebx, 2
 .sb_eval_lp:
-    mov     edi, [rsp + 72 + rbx*4]
+    mov     edi, ebx
     mov     esi, r13d
     mov     edx, r14d
     mov     ecx, r15d
     call    ev_tau_step_cost_ms             ; xmm0 = W(b) > 0
-    mov     eax, [rsp + 72 + rbx*4]
-    dec     eax                             ; k = b - 1 (zero-extended)
+    lea     eax, [ebx - 1]                  ; k = b - 1 (zero-extended)
     movsd   xmm1, [rsp + rax*8]             ; etok[k]
     divsd   xmm1, xmm0                      ; rate
     ucomisd xmm1, [rsp + 64]
     jp      .sb_eval_nxt
     jb      .sb_eval_nxt                    ; ties pick larger b
     movsd   [rsp + 64], xmm1
-    inc     eax
-    mov     [rsp + 92], eax
+    mov     [rsp + 92], ebx
 .sb_eval_nxt:
     inc     ebx
-    cmp     ebx, ebp
-    jl      .sb_eval_lp
+    cmp     ebx, r12d
+    jle     .sb_eval_lp
 
     mov     eax, [rsp + 92]
     jmp     .sb_ret
