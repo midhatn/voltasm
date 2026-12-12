@@ -214,9 +214,8 @@ m_err_ss_tp1:   db "[ERR] --spec-sass / --spec-sass-tune / --bench-spec-sass req
 m_err_ss_duty:  db "[ERR] --spec-sass-duty: expected integer percentage in 10..100", 10, 0
 m_err_ss_jrate: db "[ERR] --spec-sass-judge-rate: expected integer K >= 1", 10, 0
 m_err_nvlv_val:  db "[ERR] --nvlink-vault: expected slot count in 1..64", 10, 0
-m_err_nvlv_tp1:  db "[ERR] --nvlink-vault requires --single-card (TP=1 serving GPU + NVLink peer vault GPU)", 10, 0
 m_err_nvlvf_req: db "[ERR] --nvlink-vault-full requires --nvlink-vault", 10, 0
-m_err_bnvlv_req: db "[ERR] --bench-nvlink-vault requires --single-card --nvlink-vault", 10, 0
+m_err_bnvlv_req: db "[ERR] --bench-nvlink-vault requires --nvlink-vault", 10, 0
 m_err_gpu_val:   db "[ERR] --gpu: expected integer device index in 0..15", 10, 0
 m_err_gpu_need:  db "[ERR] --gpu requires --single-card", 10, 0
 m_err_tp1_df2:   db "[ERR] --single-card: --dflash2 is not supported yet in TP=1 mode", 10, 0
@@ -1923,6 +1922,7 @@ _start:
     jmp     .die
 .gpu_req_ok:
     ; Early fail-closed validation for --nvlink-vault / --nvlink-vault-full / --bench-nvlink-vault
+    ; Supported in BOTH TP=1 (--single-card peer vault) and TP=2 (rank-parallel local HBM2 vault).
     cmp     dword [rel g_nvl_vault_full], 0
     je      .nvlvf_ok
     cmp     dword [rel g_nvl_vault_slots], 0
@@ -1933,23 +1933,12 @@ _start:
 .nvlvf_ok:
     cmp     dword [rel g_bench_nvl_vault], 0
     je      .bnvlv_ok
-    cmp     dword [rel g_tp1_mode], 0
-    je      .bnvlv_bad
     cmp     dword [rel g_nvl_vault_slots], 0
     jne     .bnvlv_ok
-.bnvlv_bad:
     lea     rdi, [rel m_err_bnvlv_req]
     call    sys_write_str
     jmp     .die
 .bnvlv_ok:
-    cmp     dword [rel g_nvl_vault_slots], 0
-    je      .nvlv_tp1_ok
-    cmp     dword [rel g_tp1_mode], 0
-    jne     .nvlv_tp1_ok
-    lea     rdi, [rel m_err_nvlv_tp1]
-    call    sys_write_str
-    jmp     .die
-.nvlv_tp1_ok:
     cmp     dword [rel g_spec_sass_enabled], 0
     jne     .chk_ss_tp1
     cmp     dword [rel g_spec_sass_bench], 0
