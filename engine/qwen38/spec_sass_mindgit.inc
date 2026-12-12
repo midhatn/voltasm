@@ -1,27 +1,36 @@
 ; SPDX-License-Identifier: MIT
 ; ============================================================================
-; spec_sass_mindgit.inc - Pure x86-64 NASM NVLink 2.0 Mind-Git Rollback Vault
+; spec_sass_mindgit.inc - Pure x86-64 NASM Mind-Git Rollback Vault (TP=1 & TP=2)
 ;
 ; Zero libc. Zero libcuda.so. Zero Python. Uses dedicated Volta NVC3B5 5-PCE
-; Async NVLink Copy Engines (async_ce_nvrm.inc) and UVM unified peer VAs
-; (GPU_ALLOC_PEER) to snapshot and restore Qwen3.8-27B TP=1 state on the
-; idle peer V100-SXM2-16GB over NVLink 2.0 (~125-140 GB/s P2P, 0% SM usage):
+; Async Copy Engines (async_ce_nvrm.inc) with 0% SM usage:
+;
+;   - TP=1 (--single-card): peer-GPU NVLink 2.0 vault via UVM unified peer VAs
+;     (GPU_ALLOC_PEER) on the idle peer V100 (~125-140 GB/s P2P):
+;       * Save pushes GPU 0 -> GPU 1 via rank 0 Async CE; restore pushes
+;         GPU 1 -> GPU 0 via rank 1 Async CE + rank 0 L1D invalidation.
+;   - TP=2 (default Dual-V100): rank-parallel local HBM2 D2D vault on BOTH
+;     rank 0 and rank 1 (local GPU VRAM, zero GPU_ALLOC_PEER pressure):
+;       * Each rank owns its local half of the 48 GDN layers (77.8125 MiB DMA,
+;         78 MiB/GPU slot stride) + optional 16 FA KV layers (2D pitch DMA).
+;       * Save & restore fire BOTH rank 0 and rank 1 Async CEs concurrently
+;         (~0.15-0.22 ms GDN_ONLY, ~1.0-1.3 TB/s aggregate local HBM2 BW),
+;         followed by L1D shader cache invalidation on BOTH rank 0 and rank 1.
+;       * Pending DFlash2 Mechanism-D deltas (df2_enabled && g_df2_prev_a != 0)
+;         are flushed cleanly via q38_df2_flush before snapshotting G_ST_VA.
 ;
 ;   1. GDN_ONLY (default): O(1) constant-time snapshot of all 48 GDN layers
-;      (conv0 + ssm + conv1 = 0x4DD0000 B / 77.81 MiB per head-half,
-;      155.625 MiB total for TP=1). Causal KV behind `pos` is read-only
-;      during pure GEMV/GEMM decode; rollback rewinds `pos` in 0 B.
+;      (conv0 + ssm + conv1 = 0x4DD0000 B / 77.8125 MiB per head-half,
+;      155.625 MiB aggregate across both halves). Causal KV behind `pos` is
+;      append-only during decode; ancestor rollback rewinds `pos` in 0 B.
 ;   2. FULL_VAULT (--nvlink-vault-full): also snapshots active [0..pos) KV
 ;      for all 16 full-attention layers via strict NON_PIPELINED NVC3B5 2D
 ;      pitch DMA (0x00000382):
 ;        - Q8_0_64 / K8V4 : 4 x 2D DMAs per head-half (16 lines each)
 ;        - FP4-NoPE       : 6 x 2D DMAs per head-half (16 lines each)
 ;        - FP16           : 2 x 2D DMAs per head-half (16 lines each)
-;   3. Save pushes from rank 0 (serving GPU -> peer GPU); restore pushes from
-;      rank 1 (peer GPU -> serving GPU) so BOTH directions run as native
-;      NVLink writes, followed by NVC3C0_INV_SHADER_CACHES_NO_WFI (L1D flush).
-;   4. Each 128-byte MgSlot records pos, step, next_tok, g_conv_parity,
-;      Pr7RngState (s0, s1), byte counts, ns timings, and vis_sha256 token hash.
+;   3. Each 128-byte MgSlot records pos, step, next_tok, g_conv_parity,
+;      Pr7RngState (s0, s1), byte counts, ns timings, slot VAs, and SHA-256.
 ; ============================================================================
 %ifndef SPEC_SASS_MINDGIT_INC
 %define SPEC_SASS_MINDGIT_INC
@@ -34,7 +43,8 @@
 ;   conv0 [0x0000000..0x02D0000), ssm [0x0300000..0x4B00000), conv1 [0x4B00000..0x4DD0000)
 %define MG_HALF_GDN_DMA         0x04DD0000          ; 81,592,320 B (77.8125 MiB)
 %define MG_HALF_GDN_STRIDE      0x04E00000          ; 81,788,928 B (78 MiB, 2 MiB aligned)
-%define MG_PEER_RESERVE_BYTES   (512 << 20)         ; reserve 512 MiB on peer GPU (judge/evolver/RM)
+%define MG_PEER_RESERVE_BYTES   (512 << 20)         ; reserve 512 MiB on peer GPU (TP=1 judge/evolver/RM)
+%define MG_TP2_RESERVE_BYTES    (512 << 20)         ; reserve 512 MiB per GPU in TP=2 (NVRM/runtime safety)
 
 ; Dedicated non-overlapping offsets inside ACE_PB_VA (64 KiB WC sysmem per rank)
 %define MG_ACE_PB_OFF           0x005000            ; 8 KiB pushbuffer (0x5000..0x6FFF)
@@ -58,30 +68,40 @@
 %define MGS_KV_MODE             20                  ; u32
 %define MGS_RNG_S0              24                  ; u64
 %define MGS_RNG_S1              32                  ; u64
-%define MGS_GDN_BYTES           40                  ; u64
-%define MGS_KV_BYTES            48                  ; u64
+%define MGS_GDN_BYTES           40                  ; u64 (aggregate across both head-halves)
+%define MGS_KV_BYTES            48                  ; u64 (aggregate across both head-halves)
 %define MGS_SAVE_NS             56                  ; u64
 %define MGS_RESTORE_NS          64                  ; u64
-%define MGS_SLOT_VA             72                  ; u64
-%define MGS_TOK_SHA256          80                  ; u8[32]
+%define MGS_SLOT_VA             72                  ; u64 (TP=1: peer slot VA; TP=2: rank 0 local slot VA)
+%define MGS_TOK_SHA256          80                  ; u8[32] (bytes 80..111)
+%define MGS_SLOT_VA1            112                 ; u64 (TP=2: rank 1 local slot VA; 0 in TP=1)
 
 global g_nvl_vault_slots, g_nvl_vault_full, g_bench_nvl_vault
-global g_mg_vault_va, g_mg_slot_stride, g_mg_total_bytes
+global g_mg_mode_tp2, g_mg_kv_mode, g_mg_vault_ready
+global g_mg_vault_va, g_mg_vault_va_r, g_mg_vault_hmem_r
+global g_mg_slot_stride, g_mg_kv_half_stride, g_mg_per_gpu_bytes, g_mg_total_bytes
+global mg_state_alloc_flags, mg_compute_slot_layout, mg_compute_tp2_avail_vram
+global mg_inv_rank_l1d, mg_inv_gpu0_l1d
 global mg_vault_init, mg_vault_save, mg_vault_restore, mg_vault_get_slot
 global q38_run_bench_nvlink_vault
 
 section .bss
 alignb 64
-g_nvl_vault_slots:      resd 1          ; 0=disabled, 1..64=active slots on peer GPU
+g_nvl_vault_slots:      resd 1          ; 0=disabled, 1..64=active slots
 g_nvl_vault_full:       resd 1          ; 0=GDN_ONLY, 1=FULL_VAULT (+ active KV [0..pos))
 g_bench_nvl_vault:      resd 1          ; 1=run --bench-nvlink-vault self-test
+g_mg_mode_tp2:          resd 1          ; 0=TP=1 peer-GPU NVLink vault, 1=TP=2 rank-parallel local HBM2
 g_mg_kv_mode:           resd 1          ; MG_KVM_*
 g_mg_vault_ready:       resd 1          ; 1 after mg_vault_init succeeds
-g_mg_vault_hmem:        resd 1          ; RM memory handle on peer GPU
-g_mg_vault_va:          resq 1          ; UVM peer-mapped vault slab base VA on peer GPU
-g_mg_slot_stride:       resq 1          ; bytes per slot (2 MiB aligned)
-g_mg_kv_half_stride:    resq 1          ; bytes per KV head-half inside slot (0 if GDN_ONLY)
-g_mg_total_bytes:       resq 1          ; total peer VRAM allocated
+g_mg_vault_hmem:        resd 1          ; RM memory handle (TP=1 peer GPU; mirrored rank 0 in TP=2)
+g_mg_vault_hmem_r:      resd 2          ; RM memory handles for TP=2 rank 0 / rank 1 local vault slabs
+alignb 8
+g_mg_vault_va:          resq 1          ; TP=1 peer vault VA (mirrored rank 0 VA in TP=2)
+g_mg_vault_va_r:        resq 2          ; TP=2 rank-local HBM2 vault slab base VAs [rank 0, rank 1]
+g_mg_slot_stride:       resq 1          ; bytes per slot per vault slab (TP=1: 156 MiB+; TP=2: 78 MiB+/GPU)
+g_mg_kv_half_stride:    resq 1          ; bytes per KV head-half inside slot (0 if GDN_ONLY, 2 MiB aligned)
+g_mg_per_gpu_bytes:     resq 1          ; bytes allocated per GPU (== g_mg_total_bytes in TP=1; /2 in TP=2)
+g_mg_total_bytes:       resq 1          ; total vault VRAM allocated across vault GPU(s)
 g_mg_ce_seq0:           resq 1          ; monotonic completion seq on rank 0 Async CE
 g_mg_ce_seq1:           resq 1          ; monotonic completion seq on rank 1 Async CE
 alignb 64
@@ -93,24 +113,38 @@ g_mg_bench_sha_ref:     resb 32
 g_mg_bench_sha_rep:     resb 32
 
 section .rodata
-msg_mg_ok1:     db "[OK] NVLink Mind-Git vault ready (peer GPU ", 0
-msg_mg_ok2:     db ", slots=", 0
-msg_mg_ok3:     db ", mode=", 0
-msg_mg_mgdn:    db "GDN_ONLY", 0
-msg_mg_mfull:   db "FULL_VAULT", 0
-msg_mg_ok4:     db ", slot=", 0
-msg_mg_ok5:     db " MiB, total=", 0
-msg_mg_ok6:     db " MiB / ", 0
-msg_mg_ok7:     db " MiB peer HBM2)", 10, 0
+msg_mg_ok1:      db "[OK] NVLink Mind-Git vault ready (peer GPU ", 0
+msg_mg_ok2:      db ", slots=", 0
+msg_mg_ok3:      db ", mode=", 0
+msg_mg_mgdn:     db "GDN_ONLY", 0
+msg_mg_mfull:    db "FULL_VAULT", 0
+msg_mg_ok4:      db ", slot=", 0
+msg_mg_ok5:      db " MiB, total=", 0
+msg_mg_ok6:      db " MiB / ", 0
+msg_mg_ok7:      db " MiB peer HBM2)", 10, 0
 
-msg_mg_err_p2p: db "[ERR] --nvlink-vault requires an NVLink peer GPU (peer mapping inactive)", 10, 0
-msg_mg_err_oom: db "[ERR] --nvlink-vault exceeds peer GPU HBM2 budget (need ", 0
+msg_mg_tp2_ok1:  db "[OK] TP=2 Local-HBM2 Mind-Git vault ready (ranks=0+1, slots=", 0
+msg_mg_tp2_ok2:  db ", mode=", 0
+msg_mg_tp2_ok3:  db ", slot=", 0
+msg_mg_tp2_ok4:  db " MiB/GPU, total=", 0
+msg_mg_tp2_ok5:  db " MiB/GPU / ", 0
+msg_mg_tp2_ok6:  db " MiB avail)", 10, 0
+
+msg_mg_err_p2p:  db "[ERR] --nvlink-vault requires an NVLink peer GPU (peer mapping inactive)", 10, 0
+msg_mg_err_ace:  db "[ERR] --nvlink-vault TP=2 requires initialized Async Copy Engines on ranks 0 & 1", 10, 0
+msg_mg_err_oom:  db "[ERR] --nvlink-vault exceeds peer GPU HBM2 budget (need ", 0
 msg_mg_err_oom2: db " MiB, avail ", 0
 msg_mg_err_oom3: db " MiB after 512 MiB reserve)", 10, 0
-msg_mg_err_alc: db "[ERR] --nvlink-vault peer gpu_alloc failed", 10, 0
-msg_mg_err_dma: db "[ERR] NVLink Mind-Git DMA wait timed out or poisoned", 10, 0
+msg_mg_err_t2o1: db "[ERR] --nvlink-vault exceeds TP=2 per-GPU HBM2 budget (need ", 0
+msg_mg_err_t2o2: db " MiB/GPU, avail ", 0
+msg_mg_err_t2o3: db " MiB/GPU after 512 MiB reserve; max ", 0
+msg_mg_err_t2o4: db " slots)", 10, 0
+msg_mg_err_alc:  db "[ERR] --nvlink-vault peer gpu_alloc failed", 10, 0
+msg_mg_err_alc2: db "[ERR] --nvlink-vault TP=2 local HBM2 gpu_alloc failed", 10, 0
+msg_mg_err_dma:  db "[ERR] NVLink Mind-Git DMA wait timed out or poisoned", 10, 0
 
-msg_mgb_hdr:    db "[NVLINK-VAULT] Running live TP=1 Mind-Git rollback self-test...", 10, 0
+msg_mgb_hdr:     db "[NVLINK-VAULT] Running live TP=1 Mind-Git rollback self-test...", 10, 0
+msg_mgb_hdr_tp2: db "[NVLINK-VAULT] Running live TP=2 Local-HBM2 Mind-Git rollback self-test (aggregate BW across GPU 0+1)...", 10, 0
 msg_mgb_gdn:    db "[NVLINK-VAULT] GDN_ONLY  (bytes=", 0
 msg_mgb_full:   db "[NVLINK-VAULT] FULL_VAULT(pos=", 0
 msg_mgb_bsep:   db ", bytes=", 0
@@ -346,16 +380,21 @@ mg_emit_kv_half_2d:
     ret
 
 ; ----------------------------------------------------------------------------
-; Internal: mg_inv_gpu0_l1d() -> rax = 0 OK, -1 err
-; Flushes GPU 0 shader global data cache (L1D) after peer NVLink write restore.
+; Internal: mg_inv_rank_l1d(edi = rank [0|1]) -> rax = 0 OK, -1 err
+; Flushes rank's shader global data cache (L1D) after Async CE restore using
+; dedicated CTRL_PB_MG_OFF (0x0A80) so static CTRL_PB_OFF (+0) is never clobbered.
+; Always restores g_active_gpu to rank 0 before returning.
 ; ----------------------------------------------------------------------------
-mg_inv_gpu0_l1d:
+mg_inv_rank_l1d:
     push    rbx
     push    r12
     sub     rsp, 8
-    xor     edi, edi
+    mov     ebx, edi                            ; rank (0 or 1)
     call    gpu_set_active
+    mov     eax, ebx
+    imul    rax, G_STRIDE
     lea     r12, [rel g_dev]
+    add     r12, rax                            ; &g_dev[rank]
     mov     r8, [r12 + G_CTRL_VA]
     lea     r9, [r8 + CTRL_SEM_OFF]
     add     r8, CTRL_PB_MG_OFF                  ; dedicated PB slot; never clobber CTRL_PB_OFF (+0)!
@@ -403,19 +442,282 @@ mg_inv_gpu0_l1d:
 .mil_err:
     mov     rax, -1
 .mil_out:
+    mov     rbx, rax
+    xor     edi, edi
+    call    gpu_set_active                      ; always restore active GPU to rank 0
+    mov     rax, rbx
     add     rsp, 8
     pop     r12
     pop     rbx
     ret
 
 ; ----------------------------------------------------------------------------
+; Internal: mg_inv_gpu0_l1d() -> rax = 0 OK, -1 err
+; Compatibility wrapper for TP=1 callers (invalidates rank 0 L1D via CTRL_PB_MG_OFF).
+; ----------------------------------------------------------------------------
+mg_inv_gpu0_l1d:
+    xor     edi, edi
+    jmp     mg_inv_rank_l1d
+
+; ----------------------------------------------------------------------------
+; mg_compute_slot_layout() -> rax = g_mg_slot_stride, rdx = g_mg_per_gpu_bytes
+; Pure layout calculation for both TP=1 (peer vault, 2 halves/slot) and TP=2
+; (rank-parallel local HBM2 vault, 1 half/slot/GPU = 78 MiB/GPU GDN_ONLY).
+; Sets g_mg_mode_tp2, g_mg_kv_mode, g_mg_kv_half_stride, g_mg_slot_stride,
+; g_mg_per_gpu_bytes, and g_mg_total_bytes.
+; ----------------------------------------------------------------------------
+mg_compute_slot_layout:
+    xor     eax, eax
+    cmp     dword [rel g_tp1_mode], 0
+    sete    al
+    mov     [rel g_mg_mode_tp2], eax
+
+    ; Determine KV mode and per-head-half KV slab size
+    xor     rcx, rcx                            ; kv_half_bytes
+    cmp     dword [rel g_kv_fp4_nope], 0
+    je      .mcsl_chk_q8
+    mov     dword [rel g_mg_kv_mode], MG_KVM_FP4
+    mov     rcx, [rel g_kv_fp4_layer_bytes]
+    shl     rcx, 4
+    jmp     .mcsl_kv_known
+.mcsl_chk_q8:
+    cmp     dword [rel g_kv_q8], 0
+    je      .mcsl_is_fp16
+    mov     dword [rel g_mg_kv_mode], MG_KVM_Q8
+    cmp     dword [rel g_kv_k8v4], 0
+    je      .mcsl_q8_sz
+    mov     dword [rel g_mg_kv_mode], MG_KVM_K8V4
+.mcsl_q8_sz:
+    mov     rcx, [rel g_kv_q8_layer_bytes]
+    shl     rcx, 4
+    jmp     .mcsl_kv_known
+.mcsl_is_fp16:
+    mov     dword [rel g_mg_kv_mode], MG_KVM_FP16
+    mov     rcx, KV_TOTAL_BYTES
+.mcsl_kv_known:
+    ; Align kv_half_stride up to 2 MiB (0x200000) if FULL_VAULT, else 0
+    cmp     dword [rel g_nvl_vault_full], 0
+    jne     .mcsl_align_kv
+    xor     ecx, ecx
+    jmp     .mcsl_stride
+.mcsl_align_kv:
+    add     rcx, 0x1FFFFF
+    and     rcx, ~0x1FFFFF
+.mcsl_stride:
+    mov     [rel g_mg_kv_half_stride], rcx
+    cmp     dword [rel g_mg_mode_tp2], 0
+    jne     .mcsl_tp2
+    ; TP=1: single peer GPU holds BOTH head-halves per slot (156 MiB + 2 * kv_half_stride)
+    mov     rax, (2 * MG_HALF_GDN_STRIDE)
+    lea     rax, [rax + rcx*2]
+    mov     [rel g_mg_slot_stride], rax
+    mov     edx, [rel g_nvl_vault_slots]
+    imul    rdx, rax
+    mov     [rel g_mg_per_gpu_bytes], rdx
+    mov     [rel g_mg_total_bytes], rdx
+    ret
+.mcsl_tp2:
+    ; TP=2: each rank holds 1 local head-half per slot (78 MiB/GPU + kv_half_stride)
+    mov     rax, MG_HALF_GDN_STRIDE
+    add     rax, rcx
+    mov     [rel g_mg_slot_stride], rax
+    mov     edx, [rel g_nvl_vault_slots]
+    imul    rdx, rax                            ; per-GPU bytes
+    mov     [rel g_mg_per_gpu_bytes], rdx
+    lea     rcx, [rdx + rdx]                    ; aggregate bytes across rank 0 + rank 1
+    mov     [rel g_mg_total_bytes], rcx
+    ret
+
+; ----------------------------------------------------------------------------
+; mg_compute_tp2_avail_vram(rdi = fb_min_bytes, rsi = used_bytes) -> rax = avail_bytes
+; Overflow-safe TP=2 per-GPU headroom after reserving MG_TP2_RESERVE_BYTES (512 MiB).
+; Returns 0 if fb_min_bytes <= used_bytes + MG_TP2_RESERVE_BYTES.
+; ----------------------------------------------------------------------------
+mg_compute_tp2_avail_vram:
+    mov     rax, rsi
+    add     rax, MG_TP2_RESERVE_BYTES
+    jc      .mctav_zero
+    cmp     rdi, rax
+    jbe     .mctav_zero
+    mov     rax, rdi
+    sub     rax, rsi
+    sub     rax, MG_TP2_RESERVE_BYTES
+    ret
+.mctav_zero:
+    xor     eax, eax
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal: mg_estimate_tp2_used_vram() -> rax = estimated per-GPU VRAM bytes used
+; Conservative per-GPU sum of weights + KV + runtime + DFlash2 + optional batch slabs.
+; ----------------------------------------------------------------------------
+mg_estimate_tp2_used_vram:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    sub     rsp, 24                             ; [rsp+0] = embd_bytes (16B aligned)
+    mov     qword [rsp + 0], 0
+
+    cmp     qword [rel g_vfp6_dir], 0
+    je      .metu_gguf
+    mov     edi, 2
+    lea     rsi, [rsp + 0]
+    call    st_vfp6_estimate_vram_tp2
+    jmp     .metu_got_w
+.metu_gguf:
+    lea     rdi, [rsp + 0]
+    call    q38_gguf_estimate_vram_tp2
+.metu_got_w:
+    test    rax, rax
+    jns     .metu_w_ok
+    xor     eax, eax
+.metu_w_ok:
+    mov     r12, rax                            ; weights_bytes
+    cmp     dword [rel g_embed_host], 0
+    je      .metu_w_done
+    mov     rcx, [rsp + 0]
+    cmp     r12, rcx
+    jae     .metu_sub_e
+    xor     r12d, r12d
+    jmp     .metu_w_done
+.metu_sub_e:
+    sub     r12, rcx
+.metu_w_done:
+
+    ; Effective batch_max (accounts for --bench-batch raising to 16)
+    mov     r13d, [rel g_batch_max]
+    cmp     dword [rel g_bench_batch], 0
+    je      .metu_bm_ok
+    cmp     r13d, 16
+    jae     .metu_bm_ok
+    mov     r13d, 16
+.metu_bm_ok:
+    cmp     r13d, 1
+    jae     .metu_bm_ge1
+    mov     r13d, 1
+.metu_bm_ge1:
+
+    ; KV slabs per GPU (G_KV_VA always allocated in TP=2 + optional Q8/K8V4/FP4 + extra batch slots)
+    mov     rbx, KV_TOTAL_BYTES
+    mov     rcx, KV_TOTAL_BYTES
+    cmp     dword [rel g_kv_q8], 0
+    je      .metu_chk_fp4
+    mov     rcx, [rel g_kv_q8_layer_bytes]
+    shl     rcx, 4
+    add     rcx, 0x1FFFFF
+    and     rcx, ~0x1FFFFF
+    add     rbx, rcx
+    jmp     .metu_kv_bat
+.metu_chk_fp4:
+    cmp     dword [rel g_kv_fp4_nope], 0
+    je      .metu_kv_bat
+    mov     rcx, [rel g_kv_fp4_layer_bytes]
+    shl     rcx, 4
+    add     rcx, 0x1FFFFF
+    and     rcx, ~0x1FFFFF
+    add     rbx, rcx
+.metu_kv_bat:
+    mov     edx, r13d
+    dec     edx
+    jz      .metu_kv_done
+    imul    rcx, rdx
+    add     rbx, rcx
+.metu_kv_done:
+    add     r12, rbx
+
+    ; Fixed runtime slabs + NVRM (3 MiB GPFIFO + 16 MiB LMEM + 1 MiB ACE GPFIFO) + RoPE + WF16
+    mov     rax, (PROG_ARENA_BYTES + QMD_ARENA_BYTES + ACT_TOTAL_BYTES + ST_TOTAL_BYTES + PEER_TOTAL_BYTES + (20 << 20))
+    add     rax, [rel g_rope_invf_off]
+    add     rax, 0x1000
+    mov     ecx, [rel g_decode_raw]
+    or      ecx, [rel g_decode_compact]
+    or      ecx, [rel g_vis_n_images]
+    cmp     qword [rel g_vis_mmproj_path], 0
+    je      .metu_w16_d
+    or      ecx, 1
+.metu_w16_d:
+    cmp     qword [rel g_vfp6_dir], 0
+    je      .metu_w16_c
+    or      ecx, 1
+.metu_w16_c:
+    mov     rdx, (1 << 20)
+    mov     rsi, (176 << 20)
+    test    ecx, ecx
+    cmovnz  rdx, rsi
+    add     rax, rdx
+
+    ; Optional DFlash2 weights, aux, retrieve archive, and 1-bit shortlist index
+    cmp     dword [rel df2_enabled], 0
+    je      .metu_chk_bat
+    add     rax, (DF2_AUX_TOTAL_BYTES + 0x40E00000)
+    mov     ecx, [rel g_df2_ret_cap]
+    cmp     ecx, 16384
+    jne     .metu_chk_df2r32
+    add     rax, (88 << 20)
+    jmp     .metu_chk_1bit
+.metu_chk_df2r32:
+    cmp     ecx, 32768
+    jne     .metu_chk_1bit
+    add     rax, (174 << 20)
+.metu_chk_1bit:
+    cmp     dword [rel g_lmh_1bit_kg], 0
+    je      .metu_chk_bat
+    add     rax, LMH1B_ALLOC_BYTES
+
+.metu_chk_bat:
+    ; Optional multi-slot batch & joint-spec slabs allocated later in q38_pr4_init
+    mov     edx, r13d
+    dec     edx
+    jz      .metu_chk_js
+    imul    rcx, rdx, ST_TOTAL_BYTES
+    add     rax, rcx
+    add     rax, PBT_QMD_ARENA_BYTES
+.metu_chk_js:
+    mov     edx, [rel g_bench_jspec]
+    cmp     edx, 2
+    jb      .metu_done
+    dec     edx
+    imul    rcx, rdx, JSPEC_EXTRA_SLOT_BYTES
+    add     rcx, 0x1FFFFF
+    and     rcx, ~0x1FFFFF
+    add     rax, rcx
+
+.metu_done:
+    add     rax, r12
+    add     rsp, 24
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
 ; mg_vault_init() -> rax = 0 OK (or disabled no-op), -1 on fail-closed error
+; Supports both TP=1 (idle peer GPU 1 over NVLink) and TP=2 (rank-parallel
+; local HBM2 on BOTH rank 0 and rank 1 with MG_TP2_RESERVE_BYTES headroom).
 ; ----------------------------------------------------------------------------
 mg_vault_init:
     mov     dword [rel g_mg_vault_ready], 0
+    mov     dword [rel g_mg_mode_tp2], 0
     mov     qword [rel g_mg_vault_va], 0
+    mov     qword [rel g_mg_vault_va_r], 0
+    mov     qword [rel g_mg_vault_va_r + 8], 0
+    mov     dword [rel g_mg_vault_hmem], 0
+    mov     dword [rel g_mg_vault_hmem_r], 0
+    mov     dword [rel g_mg_vault_hmem_r + 4], 0
+    mov     qword [rel g_mg_per_gpu_bytes], 0
+    mov     qword [rel g_mg_total_bytes], 0
     cmp     dword [rel g_nvl_vault_slots], 0
+    jne     .mvi_have_slots
+    cmp     dword [rel g_bench_nvl_vault], 0
     je      .mvi_noop
+    mov     dword [rel g_nvl_vault_slots], MG_DEFAULT_SLOTS
+.mvi_have_slots:
+    cmp     dword [rel g_nvl_vault_slots], 1
+    jb      .mvi_bad_arg
+    cmp     dword [rel g_nvl_vault_slots], MG_MAX_SLOTS
+    ja      .mvi_bad_arg
 
     push    rbx
     push    rbp
@@ -423,55 +725,19 @@ mg_vault_init:
     push    r13
     sub     rsp, 8
 
-    ; Verify NVLink peer mapping is live
+    call    mg_compute_slot_layout              ; rax = slot_stride, rdx = per_gpu_bytes
+    mov     r13, rdx                            ; r13 = per-GPU allocation size
+
+    cmp     dword [rel g_mg_mode_tp2], 0
+    jne     .mvi_tp2_init
+
+    ; ==================== TP=1 Peer-GPU NVLink Vault ====================
     cmp     dword [rel g_peer_enabled], 0
     jne     .mvi_peer_ok
     lea     rdi, [rel msg_mg_err_p2p]
     call    sys_write_str
     jmp     .mvi_fail
 .mvi_peer_ok:
-
-    ; Determine KV mode and per-head-half KV slab size
-    xor     r12, r12                            ; kv_half_bytes
-    cmp     dword [rel g_kv_fp4_nope], 0
-    je      .mvi_chk_q8
-    mov     dword [rel g_mg_kv_mode], MG_KVM_FP4
-    mov     r12, [rel g_kv_fp4_layer_bytes]
-    shl     r12, 4
-    jmp     .mvi_kv_known
-.mvi_chk_q8:
-    cmp     dword [rel g_kv_q8], 0
-    je      .mvi_is_fp16
-    mov     dword [rel g_mg_kv_mode], MG_KVM_Q8
-    cmp     dword [rel g_kv_k8v4], 0
-    je      .mvi_q8_sz
-    mov     dword [rel g_mg_kv_mode], MG_KVM_K8V4
-.mvi_q8_sz:
-    mov     r12, [rel g_kv_q8_layer_bytes]
-    shl     r12, 4
-    jmp     .mvi_kv_known
-.mvi_is_fp16:
-    mov     dword [rel g_mg_kv_mode], MG_KVM_FP16
-    mov     r12, KV_TOTAL_BYTES
-.mvi_kv_known:
-    ; Align kv_half_stride up to 2 MiB (0x200000) if FULL_VAULT, else 0
-    cmp     dword [rel g_nvl_vault_full], 0
-    jne     .mvi_align_kv
-    xor     r12, r12
-    jmp     .mvi_stride
-.mvi_align_kv:
-    add     r12, 0x1FFFFF
-    and     r12, ~0x1FFFFF
-.mvi_stride:
-    mov     [rel g_mg_kv_half_stride], r12
-    mov     rax, (2 * MG_HALF_GDN_STRIDE)
-    lea     rax, [rax + r12*2]
-    mov     [rel g_mg_slot_stride], rax
-    mov     ebx, [rel g_nvl_vault_slots]
-    mov     r13, rax
-    imul    r13, rbx                            ; total_bytes = slot_stride * n_slots
-    mov     [rel g_mg_total_bytes], r13
-
     ; Admission check against peer GPU (rank 1) FB size minus 512 MiB reserve
     mov     edi, 1
     call    gpu_get_fb_size
@@ -480,7 +746,7 @@ mg_vault_init:
     jbe     .mvi_oom_zero
     sub     rax, MG_PEER_RESERVE_BYTES
     cmp     r13, rax
-    jbe     .mvi_alloc
+    jbe     .mvi_alloc_tp1
     jmp     .mvi_oom
 .mvi_oom_zero:
     xor     eax, eax
@@ -500,7 +766,7 @@ mg_vault_init:
     call    sys_write_str
     jmp     .mvi_fail
 
-.mvi_alloc:
+.mvi_alloc_tp1:
     ; Allocate unified peer-mapped slab physically on peer GPU (rank 1)
     mov     edi, 1
     call    gpu_set_active
@@ -512,11 +778,11 @@ mg_vault_init:
     xor     edi, edi
     call    gpu_set_active
     test    r12, r12
-    jnz     .mvi_alloc_ok
+    jnz     .mvi_alloc_tp1_ok
     lea     rdi, [rel msg_mg_err_alc]
     call    sys_write_str
     jmp     .mvi_fail
-.mvi_alloc_ok:
+.mvi_alloc_tp1_ok:
     mov     [rel g_mg_vault_va], r12
     mov     [rel g_mg_vault_hmem], ebx
 
@@ -532,7 +798,7 @@ mg_vault_init:
     mov     qword [rel g_mg_ce_seq0], 0
     mov     qword [rel g_mg_ce_seq1], 0
 
-    ; Zero all MgSlot descriptors and stamp slot_va
+    ; Zero all MgSlot descriptors and stamp slot_va (MGS_SLOT_VA1 = 0 in TP=1)
     lea     rdi, [rel g_mg_slots]
     xor     eax, eax
     mov     ecx, (MG_MAX_SLOTS * MG_SLOT_SIZE) / 8
@@ -553,7 +819,7 @@ mg_vault_init:
 
     mov     dword [rel g_mg_vault_ready], 1
 
-    ; Print clean startup confirmation banner
+    ; Print clean TP=1 startup confirmation banner
     lea     rdi, [rel msg_mg_ok1]
     call    sys_write_str
     mov     edi, [rel g_gpu_index]
@@ -588,7 +854,189 @@ mg_vault_init:
     call    sys_print_u64
     lea     rdi, [rel msg_mg_ok7]
     call    sys_write_str
+    jmp     .mvi_ok
 
+    ; ==================== TP=2 Rank-Parallel Local HBM2 Vault ====================
+.mvi_tp2_init:
+    ; Verify dedicated Async Copy Engines are live on BOTH rank 0 and rank 1
+    xor     edi, edi
+    call    ace_ctx_ptr
+    cmp     dword [rax + ACE_INITIALIZED], 0
+    je      .mvi_ace_err
+    cmp     qword [rax + ACE_PB_VA], 0
+    je      .mvi_ace_err
+    mov     edi, 1
+    call    ace_ctx_ptr
+    cmp     dword [rax + ACE_INITIALIZED], 0
+    je      .mvi_ace_err
+    cmp     qword [rax + ACE_PB_VA], 0
+    jne     .mvi_ace_ok
+.mvi_ace_err:
+    lea     rdi, [rel msg_mg_err_ace]
+    call    sys_write_str
+    jmp     .mvi_fail
+.mvi_ace_ok:
+
+    ; Compute per-GPU VRAM headroom: min(fb0, fb1) - used_per_gpu - MG_TP2_RESERVE_BYTES
+    xor     edi, edi
+    call    gpu_get_fb_size
+    mov     r12, rax
+    mov     edi, 1
+    call    gpu_get_fb_size
+    cmp     rax, r12
+    cmovb   r12, rax                            ; r12 = min(fb0, fb1)
+    call    mg_estimate_tp2_used_vram           ; rax = est used VRAM bytes/GPU
+    mov     rdi, r12
+    mov     rsi, rax
+    call    mg_compute_tp2_avail_vram
+    mov     rbp, rax                            ; rbp = avail_per_gpu_bytes after 512 MiB reserve
+    cmp     r13, rbp
+    jbe     .mvi_alloc_tp2
+
+    ; Fail closed with clear per-GPU budget message and max fitting slot count
+    lea     rdi, [rel msg_mg_err_t2o1]
+    call    sys_write_str
+    mov     rdi, r13
+    shr     rdi, 20
+    call    sys_print_u64
+    lea     rdi, [rel msg_mg_err_t2o2]
+    call    sys_write_str
+    mov     rdi, rbp
+    shr     rdi, 20
+    call    sys_print_u64
+    lea     rdi, [rel msg_mg_err_t2o3]
+    call    sys_write_str
+    mov     rax, rbp
+    xor     edx, edx
+    mov     rcx, [rel g_mg_slot_stride]
+    test    rcx, rcx
+    jz      .mvi_t2o_z
+    div     rcx
+    jmp     .mvi_t2o_p
+.mvi_t2o_z:
+    xor     eax, eax
+.mvi_t2o_p:
+    mov     rdi, rax
+    call    sys_print_u64
+    lea     rdi, [rel msg_mg_err_t2o4]
+    call    sys_write_str
+    jmp     .mvi_fail
+
+.mvi_alloc_tp2:
+    ; Allocate local HBM2 slab on rank 0 (flags = 0, ZERO GPU_ALLOC_PEER overhead!)
+    xor     edi, edi
+    call    gpu_set_active
+    mov     rdi, r13
+    xor     esi, esi
+    call    gpu_alloc
+    mov     r12, rax                            ; va0
+    mov     ebx, edx                            ; hmem0
+    test    r12, r12
+    jz      .mvi_alc2_err
+    mov     [rel g_mg_vault_va_r], r12
+    mov     [rel g_mg_vault_hmem_r], ebx
+
+    ; Allocate local HBM2 slab on rank 1 (flags = 0); free rank 0 on partial failure!
+    mov     edi, 1
+    call    gpu_set_active
+    mov     rdi, r13
+    xor     esi, esi
+    call    gpu_alloc
+    test    rax, rax
+    jnz     .mvi_alc2_r1_ok
+    xor     edi, edi
+    call    gpu_set_active
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     edx, ebx
+    call    gpu_free
+    mov     qword [rel g_mg_vault_va_r], 0
+    mov     dword [rel g_mg_vault_hmem_r], 0
+    jmp     .mvi_alc2_err
+.mvi_alc2_r1_ok:
+    mov     [rel g_mg_vault_va_r + 8], rax
+    mov     [rel g_mg_vault_hmem_r + 4], edx
+    mov     [rel g_mg_vault_va], r12
+    mov     [rel g_mg_vault_hmem], ebx
+    xor     edi, edi
+    call    gpu_set_active
+    jmp     .mvi_tp2_slabs_ok
+.mvi_alc2_err:
+    xor     edi, edi
+    call    gpu_set_active
+    lea     rdi, [rel msg_mg_err_alc2]
+    call    sys_write_str
+    jmp     .mvi_fail
+
+.mvi_tp2_slabs_ok:
+    ; Zero dedicated host completion semaphores on both rank 0 and rank 1 Async CEs
+    xor     edi, edi
+    call    ace_ctx_ptr
+    mov     rax, [rax + ACE_PB_VA]
+    mov     qword [rax + MG_ACE_SEM_OFF], 0
+    mov     edi, 1
+    call    ace_ctx_ptr
+    mov     rax, [rax + ACE_PB_VA]
+    mov     qword [rax + MG_ACE_SEM_OFF], 0
+    mov     qword [rel g_mg_ce_seq0], 0
+    mov     qword [rel g_mg_ce_seq1], 0
+
+    ; Zero all MgSlot descriptors and stamp BOTH rank 0 (MGS_SLOT_VA) and rank 1 (MGS_SLOT_VA1)
+    lea     rdi, [rel g_mg_slots]
+    xor     eax, eax
+    mov     ecx, (MG_MAX_SLOTS * MG_SLOT_SIZE) / 8
+    rep     stosq
+
+    xor     ecx, ecx
+    mov     r8d, [rel g_nvl_vault_slots]
+    mov     r9, [rel g_mg_slot_stride]
+    mov     r10, [rel g_mg_vault_va_r]
+    mov     r11, [rel g_mg_vault_va_r + 8]
+    lea     rdi, [rel g_mg_slots]
+.mvi_init_sl_tp2:
+    mov     [rdi + MGS_SLOT_VA], r10
+    mov     [rdi + MGS_SLOT_VA1], r11
+    add     r10, r9
+    add     r11, r9
+    add     rdi, MG_SLOT_SIZE
+    inc     ecx
+    cmp     ecx, r8d
+    jl      .mvi_init_sl_tp2
+
+    mov     dword [rel g_mg_vault_ready], 1
+
+    ; Print clean TP=2 startup confirmation banner
+    lea     rdi, [rel msg_mg_tp2_ok1]
+    call    sys_write_str
+    mov     edi, [rel g_nvl_vault_slots]
+    call    sys_print_u64
+    lea     rdi, [rel msg_mg_tp2_ok2]
+    call    sys_write_str
+    lea     rdi, [rel msg_mg_mgdn]
+    cmp     dword [rel g_nvl_vault_full], 0
+    je      .mvi_pm2
+    lea     rdi, [rel msg_mg_mfull]
+.mvi_pm2:
+    call    sys_write_str
+    lea     rdi, [rel msg_mg_tp2_ok3]
+    call    sys_write_str
+    mov     rdi, [rel g_mg_slot_stride]
+    shr     rdi, 20
+    call    sys_print_u64
+    lea     rdi, [rel msg_mg_tp2_ok4]
+    call    sys_write_str
+    mov     rdi, r13
+    shr     rdi, 20
+    call    sys_print_u64
+    lea     rdi, [rel msg_mg_tp2_ok5]
+    call    sys_write_str
+    mov     rdi, rbp
+    shr     rdi, 20
+    call    sys_print_u64
+    lea     rdi, [rel msg_mg_tp2_ok6]
+    call    sys_write_str
+
+.mvi_ok:
     xor     eax, eax
     add     rsp, 8
     pop     r13
@@ -603,6 +1051,9 @@ mg_vault_init:
     pop     r12
     pop     rbp
     pop     rbx
+    ret
+.mvi_bad_arg:
+    mov     rax, -1
     ret
 .mvi_noop:
     xor     eax, eax
@@ -624,7 +1075,7 @@ mg_vault_get_slot:
     ret
 
 ; ----------------------------------------------------------------------------
-; Internal: mg_get_kv_bases() -> rax = half0_kv_va, rdx = half1_kv_va
+; Internal: mg_get_kv_bases() -> rax = half0/rank0 kv_va, rdx = half1/rank1 kv_va
 ; ----------------------------------------------------------------------------
 mg_get_kv_bases:
     mov     ecx, [rel g_mg_kv_mode]
@@ -634,7 +1085,12 @@ mg_get_kv_bases:
     je      .mgkb_fp4
     lea     rcx, [rel g_dev]
     mov     rax, [rcx + G_KV_Q8_VA]
+    cmp     dword [rel g_mg_mode_tp2], 0
+    jne     .mgkb_q8_tp2
     mov     rdx, [rel g_tp1_kv_q8_va]
+    ret
+.mgkb_q8_tp2:
+    mov     rdx, [rcx + G_STRIDE + G_KV_Q8_VA]
     ret
 .mgkb_fp4:
     mov     rax, [rel g_kv_fp4_va]
@@ -643,13 +1099,21 @@ mg_get_kv_bases:
 .mgkb_fp16:
     lea     rcx, [rel g_dev]
     mov     rax, [rcx + G_KV_VA]
+    cmp     dword [rel g_mg_mode_tp2], 0
+    jne     .mgkb_f16_tp2
     mov     rdx, [rel g_tp1_kv_va]
+    ret
+.mgkb_f16_tp2:
+    mov     rdx, [rcx + G_STRIDE + G_KV_VA]
     ret
 
 ; ----------------------------------------------------------------------------
 ; mg_vault_save(edi=slot_idx, esi=pos, edx=step, ecx=next_tok,
 ;               r8d=full_kv [0|1], r9=rng_ptr_or_0) -> rax = elapsed_ns or -1
-; Pushes GPU 0 -> GPU 1 via rank 0 dedicated NVC3B5 NVLink Copy Engine.
+;   - Flushes pending DFlash2 Mechanism-D delta via q38_df2_flush when
+;     df2_enabled != 0 && g_df2_prev_a != 0 so G_ST_VA is 100% materialized.
+;   - TP=1: pushes GPU 0 -> peer GPU 1 via rank 0 Async CE.
+;   - TP=2: fires rank 0 & rank 1 local HBM2 Async CEs concurrently (0% SM).
 ; ----------------------------------------------------------------------------
 mg_vault_save:
     cmp     dword [rel g_mg_vault_ready], 0
@@ -671,8 +1135,9 @@ mg_vault_save:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 40
-    ; [rsp+0]=t0_ns, [rsp+8]=pos, [rsp+12]=step, [rsp+16]=next_tok, [rsp+20]=full_kv, [rsp+24]=kv_bytes
+    sub     rsp, 56
+    ; [rsp+0]=t0_ns, [rsp+8]=pos, [rsp+12]=step, [rsp+16]=next_tok, [rsp+20]=full_kv,
+    ; [rsp+24]=kv_bytes, [rsp+32]=rng_s0, [rsp+40]=rng_s1, [rsp+48]=kv_va_r1
     mov     [rsp + 8], esi
     mov     [rsp + 12], edx
     mov     [rsp + 16], ecx
@@ -683,9 +1148,9 @@ mg_vault_save:
     shl     rax, 7
     lea     r12, [rel g_mg_slots]
     add     r12, rax                            ; r12 = MgSlot*
-    mov     r13, [r12 + MGS_SLOT_VA]            ; r13 = dst slot base VA on GPU 1
+    mov     r13, [r12 + MGS_SLOT_VA]            ; r13 = slot VA (TP=1 peer; TP=2 rank 0)
 
-    ; Snapshot RNG state if supplied
+    ; Snapshot RNG state onto stack (commit atomically only after DMA succeeds)
     xor     eax, eax
     xor     edx, edx
     test    r9, r9
@@ -693,13 +1158,26 @@ mg_vault_save:
     mov     rax, [r9 + 0]
     mov     rdx, [r9 + 8]
 .mvs_no_rng:
-    mov     [r12 + MGS_RNG_S0], rax
-    mov     [r12 + MGS_RNG_S1], rdx
+    mov     [rsp + 32], rax
+    mov     [rsp + 40], rdx
+
+    ; Flush pending DFlash2 lazy GDN delta so G_ST_VA is 100% consistent before DMA
+    cmp     dword [rel df2_enabled], 0
+    je      .mvs_no_df2_fl
+    cmp     dword [rel g_df2_prev_a], 0
+    je      .mvs_no_df2_fl
+    call    q38_df2_flush
+    test    rax, rax
+    js      .mvs_dma_err
+.mvs_no_df2_fl:
 
     call    sys_clock_ns
     mov     [rsp + 0], rax
 
-    ; Build single batched NVC3B5 pushbuffer on rank 0 Async CE (GPU 0 -> GPU 1 write)
+    cmp     dword [rel g_mg_mode_tp2], 0
+    jne     .mvs_tp2
+
+    ; --- TP=1: single batched NVC3B5 pushbuffer on rank 0 Async CE (GPU 0 -> GPU 1 write) ---
     xor     edi, edi
     call    ace_ctx_ptr
     mov     r14, [rax + ACE_PB_VA]
@@ -725,7 +1203,7 @@ mg_vault_save:
 
     ; Optional active-prefix KV [0..pos) via 2D NVC3B5 pitch DMA
     cmp     dword [rsp + 20], 0
-    je      .mvs_flush
+    je      .mvs_flush_tp1
     call    mg_get_kv_bases                     ; rax=kv0, rdx=kv1
     mov     rbp, rdx                            ; stash kv1
     mov     rdi, rbx
@@ -746,7 +1224,7 @@ mg_vault_save:
     mov     rbx, rax
     add     [rsp + 24], rdx
 
-.mvs_flush:
+.mvs_flush_tp1:
     inc     qword [rel g_mg_ce_seq0]
     mov     rdi, rbx
     lea     rsi, [r14 + MG_ACE_SEM_OFF]
@@ -767,11 +1245,119 @@ mg_vault_save:
     call    gpu_wait_u64
     test    rax, rax
     js      .mvs_dma_err
+    jmp     .mvs_commit
 
+    ; --- TP=2: concurrent rank 0 + rank 1 local HBM2 Async CE saves ---
+.mvs_tp2:
+    xor     ebp, ebp                            ; kv_va_r0 (if full_kv)
+    cmp     dword [rsp + 20], 0
+    je      .mvs_tp2_r0
+    call    mg_get_kv_bases                     ; rax = kv_r0, rdx = kv_r1
+    mov     rbp, rax
+    mov     [rsp + 48], rdx
+.mvs_tp2_r0:
+    ; Build & submit rank 0 Async CE pushbuffer (local HBM2 D2D on GPU 0)
+    xor     edi, edi
+    call    ace_ctx_ptr
+    mov     r14, [rax + ACE_PB_VA]
+    lea     r15, [r14 + MG_ACE_PB_OFF]
+    mov     rbx, r15
+
+    lea     rax, [rel g_dev]
+    mov     rdi, rbx
+    mov     rsi, [rax + G_ST_VA]
+    mov     rdx, r13                            ; rank 0 vault slot VA
+    mov     ecx, MG_HALF_GDN_DMA
+    call    ace_pb_emit_dma_1d_bare
+    mov     rbx, rax
+
+    cmp     dword [rsp + 20], 0
+    je      .mvs_tp2_r0_fl
+    mov     rdi, rbx
+    mov     rsi, rbp                            ; rank 0 live KV base
+    lea     rdx, [r13 + MG_HALF_GDN_STRIDE]     ; rank 0 vault KV base
+    mov     ecx, [rsp + 8]                      ; pos
+    call    mg_emit_kv_half_2d                  ; rax=pb, rdx=kv_bytes_r0
+    mov     rbx, rax
+    mov     [rsp + 24], rdx
+.mvs_tp2_r0_fl:
+    inc     qword [rel g_mg_ce_seq0]
+    mov     rdi, rbx
+    lea     rsi, [r14 + MG_ACE_SEM_OFF]
+    mov     edx, [rel g_mg_ce_seq0]
+    call    ace_pb_emit_flush_rel_overwrite
+    mov     rbx, rax
+    sfence
+
+    sub     rbx, r15
+    shr     rbx, 2
+    xor     edi, edi                            ; submit rank 0 immediately
+    mov     rsi, r15
+    mov     edx, ebx
+    call    ace_submit
+
+    ; Build & submit rank 1 Async CE pushbuffer concurrently (local HBM2 D2D on GPU 1)
+    mov     edi, 1
+    call    ace_ctx_ptr
+    mov     rbp, [rax + ACE_PB_VA]
+    lea     r15, [rbp + MG_ACE_PB_OFF]
+    mov     rbx, r15
+    mov     r13, [r12 + MGS_SLOT_VA1]           ; rank 1 vault slot VA
+
+    lea     rax, [rel g_dev]
+    mov     rdi, rbx
+    mov     rsi, [rax + G_STRIDE + G_ST_VA]
+    mov     rdx, r13
+    mov     ecx, MG_HALF_GDN_DMA
+    call    ace_pb_emit_dma_1d_bare
+    mov     rbx, rax
+
+    cmp     dword [rsp + 20], 0
+    je      .mvs_tp2_r1_fl
+    mov     rdi, rbx
+    mov     rsi, [rsp + 48]                     ; rank 1 live KV base
+    lea     rdx, [r13 + MG_HALF_GDN_STRIDE]     ; rank 1 vault KV base
+    mov     ecx, [rsp + 8]                      ; pos
+    call    mg_emit_kv_half_2d                  ; rax=pb, rdx=kv_bytes_r1
+    mov     rbx, rax
+    add     [rsp + 24], rdx                     ; aggregate KV bytes across both ranks
+.mvs_tp2_r1_fl:
+    inc     qword [rel g_mg_ce_seq1]
+    mov     rdi, rbx
+    lea     rsi, [rbp + MG_ACE_SEM_OFF]
+    mov     edx, [rel g_mg_ce_seq1]
+    call    ace_pb_emit_flush_rel_overwrite
+    mov     rbx, rax
+    sfence
+
+    sub     rbx, r15
+    shr     rbx, 2
+    mov     edi, 1                              ; submit rank 1 concurrently
+    mov     rsi, r15
+    mov     edx, ebx
+    call    ace_submit
+
+    ; Wait on BOTH rank 0 and rank 1 completion semaphores
+    lea     rdi, [r14 + MG_ACE_SEM_OFF]
+    mov     rsi, [rel g_mg_ce_seq0]
+    call    gpu_wait_u64
+    test    rax, rax
+    js      .mvs_dma_err
+    lea     rdi, [rbp + MG_ACE_SEM_OFF]
+    mov     rsi, [rel g_mg_ce_seq1]
+    call    gpu_wait_u64
+    test    rax, rax
+    js      .mvs_dma_err
+
+.mvs_commit:
     call    sys_clock_ns
     sub     rax, [rsp + 0]
 
     ; Commit metadata atomically only after DMA completion succeeds
+    mov     rcx, [rsp + 32]
+    mov     [r12 + MGS_RNG_S0], rcx
+    mov     rcx, [rsp + 40]
+    mov     [r12 + MGS_RNG_S1], rcx
     mov     ecx, 1
     cmp     dword [rsp + 20], 0
     je      .mvs_v1
@@ -793,7 +1379,7 @@ mg_vault_save:
     mov     [r12 + MGS_KV_BYTES], rcx
     mov     [r12 + MGS_SAVE_NS], rax
 
-    add     rsp, 40
+    add     rsp, 56
     pop     r15
     pop     r14
     pop     r13
@@ -805,7 +1391,7 @@ mg_vault_save:
     lea     rdi, [rel msg_mg_err_dma]
     call    sys_write_str
     mov     rax, -1
-    add     rsp, 40
+    add     rsp, 56
     pop     r15
     pop     r14
     pop     r13
@@ -820,8 +1406,11 @@ mg_vault_save:
 ; ----------------------------------------------------------------------------
 ; mg_vault_restore(edi=slot_idx, esi=restore_kv [0|1], rdx=rng_out_or_0)
 ;   -> rax = elapsed_ns or -1
-; Pushes GPU 1 -> GPU 0 via rank 1 dedicated NVC3B5 NVLink Copy Engine (native
-; NVLink write!), then invalidates GPU 0 L1D cache (NVC3C0 0x1698 = 0x10).
+;   - TP=1: pushes GPU 1 -> GPU 0 via rank 1 Async CE, then flushes rank 0 L1D.
+;   - TP=2: fires rank 0 & rank 1 local HBM2 Async CEs concurrently, waits on
+;           both semaphores, and flushes L1D on BOTH rank 0 and rank 1.
+;   - Restores g_conv_parity, DFlash2 delta state (when enabled), and rng_s0/s1;
+;     caller reads restored pos / step / next_tok from mg_vault_get_slot().
 ; ----------------------------------------------------------------------------
 mg_vault_restore:
     cmp     dword [rel g_mg_vault_ready], 0
@@ -847,17 +1436,20 @@ mg_vault_restore:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 24
-    ; [rsp+0]=t0_ns, [rsp+8]=restore_kv, [rsp+16]=rng_out
+    sub     rsp, 40
+    ; [rsp+0]=t0_ns, [rsp+8]=restore_kv, [rsp+16]=rng_out, [rsp+24]=kv_va_r1
     mov     r12, rcx                            ; MgSlot*
-    mov     r13, [r12 + MGS_SLOT_VA]            ; src slot base VA on GPU 1
+    mov     r13, [r12 + MGS_SLOT_VA]            ; src slot VA (TP=1 peer; TP=2 rank 0)
     mov     [rsp + 8], esi
     mov     [rsp + 16], rdx
 
     call    sys_clock_ns
     mov     [rsp + 0], rax
 
-    ; Use rank 1 Async CE (peer GPU writes straight into serving GPU HBM2 over NVLink!)
+    cmp     dword [rel g_mg_mode_tp2], 0
+    jne     .mvr_tp2
+
+    ; --- TP=1: rank 1 Async CE (peer GPU writes straight into serving GPU HBM2 over NVLink) ---
     mov     edi, 1
     call    ace_ctx_ptr
     mov     r14, [rax + ACE_PB_VA]
@@ -883,7 +1475,7 @@ mg_vault_restore:
 
     ; Optional active-prefix KV restore [0..slot.pos)
     cmp     dword [rsp + 8], 0
-    je      .mvr_flush
+    je      .mvr_flush_tp1
     call    mg_get_kv_bases                     ; rax=kv0, rdx=kv1
     mov     rbp, rdx
     mov     rdi, rbx
@@ -902,7 +1494,7 @@ mg_vault_restore:
     call    mg_emit_kv_half_2d
     mov     rbx, rax
 
-.mvr_flush:
+.mvr_flush_tp1:
     inc     qword [rel g_mg_ce_seq1]
     mov     rdi, rbx
     lea     rsi, [r14 + MG_ACE_SEM_OFF]
@@ -928,10 +1520,137 @@ mg_vault_restore:
     call    mg_inv_gpu0_l1d
     test    rax, rax
     js      .mvr_dma_err
+    jmp     .mvr_restore_meta
 
-    ; Restore GDN ping-pong parity and optional RNG state
+    ; --- TP=2: concurrent rank 0 + rank 1 local HBM2 restores + dual-rank L1D flush ---
+.mvr_tp2:
+    xor     ebp, ebp                            ; kv_va_r0 (if restore_kv)
+    cmp     dword [rsp + 8], 0
+    je      .mvr_tp2_r0
+    call    mg_get_kv_bases                     ; rax = kv_r0, rdx = kv_r1
+    mov     rbp, rax
+    mov     [rsp + 24], rdx
+.mvr_tp2_r0:
+    ; Build & submit rank 0 Async CE restore PB
+    xor     edi, edi
+    call    ace_ctx_ptr
+    mov     r14, [rax + ACE_PB_VA]
+    lea     r15, [r14 + MG_ACE_PB_OFF]
+    mov     rbx, r15
+
+    lea     rax, [rel g_dev]
+    mov     rdi, rbx
+    mov     rsi, r13                            ; rank 0 vault slot VA
+    mov     rdx, [rax + G_ST_VA]
+    mov     ecx, MG_HALF_GDN_DMA
+    call    ace_pb_emit_dma_1d_bare
+    mov     rbx, rax
+
+    cmp     dword [rsp + 8], 0
+    je      .mvr_tp2_r0_fl
+    mov     rdi, rbx
+    lea     rsi, [r13 + MG_HALF_GDN_STRIDE]     ; rank 0 vault KV base
+    mov     rdx, rbp                            ; rank 0 live KV base
+    mov     ecx, [r12 + MGS_POS]
+    call    mg_emit_kv_half_2d
+    mov     rbx, rax
+.mvr_tp2_r0_fl:
+    inc     qword [rel g_mg_ce_seq0]
+    mov     rdi, rbx
+    lea     rsi, [r14 + MG_ACE_SEM_OFF]
+    mov     edx, [rel g_mg_ce_seq0]
+    call    ace_pb_emit_flush_rel_overwrite
+    mov     rbx, rax
+    sfence
+
+    sub     rbx, r15
+    shr     rbx, 2
+    xor     edi, edi                            ; submit rank 0 restore immediately
+    mov     rsi, r15
+    mov     edx, ebx
+    call    ace_submit
+
+    ; Build & submit rank 1 Async CE restore PB concurrently
+    mov     edi, 1
+    call    ace_ctx_ptr
+    mov     rbp, [rax + ACE_PB_VA]
+    lea     r15, [rbp + MG_ACE_PB_OFF]
+    mov     rbx, r15
+    mov     r13, [r12 + MGS_SLOT_VA1]
+
+    lea     rax, [rel g_dev]
+    mov     rdi, rbx
+    mov     rsi, r13                            ; rank 1 vault slot VA
+    mov     rdx, [rax + G_STRIDE + G_ST_VA]
+    mov     ecx, MG_HALF_GDN_DMA
+    call    ace_pb_emit_dma_1d_bare
+    mov     rbx, rax
+
+    cmp     dword [rsp + 8], 0
+    je      .mvr_tp2_r1_fl
+    mov     rdi, rbx
+    lea     rsi, [r13 + MG_HALF_GDN_STRIDE]     ; rank 1 vault KV base
+    mov     rdx, [rsp + 24]                     ; rank 1 live KV base
+    mov     ecx, [r12 + MGS_POS]
+    call    mg_emit_kv_half_2d
+    mov     rbx, rax
+.mvr_tp2_r1_fl:
+    inc     qword [rel g_mg_ce_seq1]
+    mov     rdi, rbx
+    lea     rsi, [rbp + MG_ACE_SEM_OFF]
+    mov     edx, [rel g_mg_ce_seq1]
+    call    ace_pb_emit_flush_rel_overwrite
+    mov     rbx, rax
+    sfence
+
+    sub     rbx, r15
+    shr     rbx, 2
+    mov     edi, 1                              ; submit rank 1 restore concurrently
+    mov     rsi, r15
+    mov     edx, ebx
+    call    ace_submit
+
+    ; Wait BOTH rank 0 and rank 1 completion semaphores
+    lea     rdi, [r14 + MG_ACE_SEM_OFF]
+    mov     rsi, [rel g_mg_ce_seq0]
+    call    gpu_wait_u64
+    test    rax, rax
+    js      .mvr_dma_err
+    lea     rdi, [rbp + MG_ACE_SEM_OFF]
+    mov     rsi, [rel g_mg_ce_seq1]
+    call    gpu_wait_u64
+    test    rax, rax
+    js      .mvr_dma_err
+
+    ; Invalidate L1D shader global data caches on BOTH rank 0 AND rank 1
+    xor     edi, edi
+    call    mg_inv_rank_l1d
+    test    rax, rax
+    js      .mvr_dma_err
+    mov     edi, 1
+    call    mg_inv_rank_l1d
+    test    rax, rax
+    js      .mvr_dma_err
+
+.mvr_restore_meta:
+    ; Restore GDN ping-pong parity, clamp FP16 KV watermark, reset DFlash2 pending tail, restore RNG
     mov     eax, [r12 + MGS_CONV_PARITY]
     mov     [rel g_conv_parity], eax
+    mov     eax, [r12 + MGS_POS]
+    cmp     [rel g_kv_fp16_valid_end], eax
+    jbe     .mvr_wm_ok
+    mov     [rel g_kv_fp16_valid_end], eax
+.mvr_wm_ok:
+    cmp     dword [rel df2_enabled], 0
+    je      .mvr_no_df2_rst
+    mov     dword [rel g_df2_prev_a], 0
+    mov     dword [rel g_df2_log_slot], 0
+    mov     dword [rel g_df2_n_ctx], 0
+    mov     eax, [r12 + MGS_POS]
+    mov     [rel g_df2_ctx_len], eax
+    mov     eax, [r12 + MGS_NEXT_TOK]
+    mov     [rel g_df2_anchor_tok], eax
+.mvr_no_df2_rst:
     mov     rdx, [rsp + 16]
     test    rdx, rdx
     jz      .mvr_no_rng
@@ -945,7 +1664,7 @@ mg_vault_restore:
     sub     rax, [rsp + 0]
     mov     [r12 + MGS_RESTORE_NS], rax
 
-    add     rsp, 24
+    add     rsp, 40
     pop     r15
     pop     r14
     pop     r13
@@ -957,7 +1676,7 @@ mg_vault_restore:
     lea     rdi, [rel msg_mg_err_dma]
     call    sys_write_str
     mov     rax, -1
-    add     rsp, 24
+    add     rsp, 40
     pop     r15
     pop     r14
     pop     r13
@@ -998,7 +1717,7 @@ mg_print_bw_1dp:
 
 ; ----------------------------------------------------------------------------
 ; q38_run_bench_nvlink_vault() -> eax = 0 on PASS, -1 on FAIL
-; Live TP=1 silicon verification:
+; Live TP=1 (peer GPU) & TP=2 (rank-parallel local HBM2) silicon verification:
 ;   1. GDN_ONLY commit/corrupt/restore + 16-token greedy replay SHA-256 check
 ;   2. FULL_VAULT commit/corrupt(GDN+KV)/restore + 16-token SHA-256 check (if --nvlink-vault-full)
 ;   3. High-pos 2D DMA bandwidth sweep at pos=512 and pos=4096 (if --nvlink-vault-full)
@@ -1015,6 +1734,10 @@ q38_run_bench_nvlink_vault:
     ; [rsp+16]=save_ns, [rsp+24]=rst_ns, [rsp+32]=rng_buf(16B)
 
     lea     rdi, [rel msg_mgb_hdr]
+    cmp     dword [rel g_mg_mode_tp2], 0
+    je      .mgb_pr_hdr
+    lea     rdi, [rel msg_mgb_hdr_tp2]
+.mgb_pr_hdr:
     call    sys_write_str
 
     cmp     dword [rel g_max_seq], 40
@@ -1108,7 +1831,7 @@ q38_run_bench_nvlink_vault:
     lea     rdx, [rel g_mg_bench_sha_ref]
     call    vis_sha256
 
-    ; Deliberately corrupt G_ST_VA + g_tp1_st_va + flip g_conv_parity + clobber rng
+    ; Deliberately corrupt GDN states on BOTH halves + flip g_conv_parity + clobber rng
     xor     edi, edi
     call    gpu_set_active
     lea     rax, [rel g_dev]
@@ -1116,15 +1839,29 @@ q38_run_bench_nvlink_vault:
     mov     rsi, [rel g_zero_stage]
     mov     rdx, (16 << 20)
     call    gpu_dma_copy
+    cmp     dword [rel g_mg_mode_tp2], 0
+    jne     .mgb_corrupt_r1
     mov     rdi, [rel g_tp1_st_va]
     mov     rsi, [rel g_zero_stage]
     mov     rdx, (16 << 20)
     call    gpu_dma_copy
+    jmp     .mgb_corrupt_meta
+.mgb_corrupt_r1:
+    mov     edi, 1
+    call    gpu_set_active
+    lea     rax, [rel g_dev]
+    mov     rdi, [rax + G_STRIDE + G_ST_VA]
+    mov     rsi, [rel g_zero_stage]
+    mov     rdx, (16 << 20)
+    call    gpu_dma_copy
+    xor     edi, edi
+    call    gpu_set_active
+.mgb_corrupt_meta:
     xor     dword [rel g_conv_parity], 1
     mov     qword [rsp + 32], 0
     mov     qword [rsp + 40], 0
 
-    ; Restore slot 0 (GDN_ONLY) from peer GPU over NVLink
+    ; Restore slot 0 (GDN_ONLY) from vault (peer GPU in TP=1, rank-parallel local HBM2 in TP=2)
     xor     edi, edi
     xor     esi, esi
     lea     rdx, [rsp + 32]
@@ -1133,7 +1870,18 @@ q38_run_bench_nvlink_vault:
     js      .mgb_fail
     mov     [rsp + 24], rax                     ; gdn restore_ns
 
-    ; Verify RNG state restored bit-exact
+    ; Verify slot metadata (pos, step, next_tok) and RNG state restored bit-exact
+    xor     edi, edi
+    call    mg_vault_get_slot
+    test    rax, rax
+    jz      .mgb_fail
+    cmp     dword [rax + MGS_POS], 20
+    jne     .mgb_fail
+    cmp     dword [rax + MGS_STEP], 4
+    jne     .mgb_fail
+    mov     ecx, [rsp + 4]
+    cmp     dword [rax + MGS_NEXT_TOK], ecx
+    jne     .mgb_fail
     mov     rax, 0x123456789ABCDEF0
     cmp     [rsp + 32], rax
     jne     .mgb_fail
@@ -1240,14 +1988,24 @@ q38_run_bench_nvlink_vault:
     call    q38_engine_reset
     call    mg_get_kv_bases                     ; rax=kv0, rdx=kv1
     mov     r14, rdx
-    mov     rdi, rax
+    mov     r15, rax
+    xor     edi, edi
+    call    gpu_set_active                      ; q38_engine_reset leaves active=1 in TP=2!
+    mov     rdi, r15
     mov     rsi, [rel g_zero_stage]
     mov     rdx, (20 * 512)
     call    gpu_dma_copy
+    cmp     dword [rel g_mg_mode_tp2], 0
+    je      .mgb_ckv1_go
+    mov     edi, 1
+    call    gpu_set_active
+.mgb_ckv1_go:
     mov     rdi, r14
     mov     rsi, [rel g_zero_stage]
     mov     rdx, (20 * 512)
     call    gpu_dma_copy
+    xor     edi, edi
+    call    gpu_set_active
 
     mov     edi, 1
     mov     esi, 1                              ; restore_kv = 1
