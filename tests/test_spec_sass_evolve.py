@@ -333,13 +333,28 @@ class TestSpecSassEvolveContract(unittest.TestCase):
         self.assertIn("NVC3C0_SET_REPORT_SEMAPHORE_A", t_body)
         self.assertIn("g_sse_ts_fallback_cnt", t_body)
 
-        # Exact ABBA launch order: gold(r14), cand(r15), cand(r15), gold(r14)
+        # Exact ABBA launch & per-pair compare order:
+        # [gold(r14), cand(r15), cmp, cand(r15), gold(r14), cmp] x 6 rounds = 12 checks
         ev_body = _extract_fn_body(self.text, "sse_eval_abba")
         abba_m = re.search(r"\.sea_abba_lp:(.*?)jl\s+\.sea_abba_lp", ev_body, re.S)
         self.assertIsNotNone(abba_m)
-        order = re.findall(r"mov\s+rdi,\s*(r1[45])\s*\n\s*call\s+sse_launch_gpu1_timed", abba_m.group(1))
+        abba_body = abba_m.group(1)
+        order = re.findall(r"mov\s+rdi,\s*(r1[45])\s*\n\s*call\s+sse_launch_gpu1_timed", abba_body)
         self.assertEqual(order, ["r14", "r15", "r15", "r14"])
-        self.assertIn("ssj_gpu1_run_cmp_sync", ev_body)
+        events = []
+        for m in re.finditer(
+            r"(?:mov\s+rdi,\s*(r1[45])\s*\n\s*call\s+sse_launch_gpu1_timed|call\s+(ssj_gpu1_run_cmp_sync))",
+            abba_body,
+        ):
+            if m.group(1) == "r14":
+                events.append("gold")
+            elif m.group(1) == "r15":
+                events.append("cand")
+            else:
+                events.append("cmp")
+        self.assertEqual(events, ["gold", "cand", "cmp", "cand", "gold", "cmp"])
+        self.assertEqual(len(re.findall(r"jnz\s+\.sea_cmp_fail\b", abba_body)), 2)
+        self.assertIn(".sea_cmp_fail:", ev_body)
         self.assertIn("ssj_ban_add", ev_body)
 
         # Strict 3x A/A noise floor gate in sse_should_promote
@@ -481,6 +496,428 @@ extern ssj_should_sample, ssj_submit_shadow_qmd, ssj_gpu1_run_cmp_sync
             )
             self.assertEqual(r.returncode, 0, f"nasm -Werror failed:\n{r.stderr}")
             self.assertTrue(obj.is_file() and obj.stat().st_size > 0)
+
+    @unittest.skipUnless(
+        sys.platform.startswith("linux")
+        and shutil.which("nasm") is not None
+        and shutil.which("ld") is not None,
+        "Linux nasm + ld required for native x86-64 sse_eval_abba regression harness",
+    )
+    def test_11_abba_per_pair_cmp_fail_fast_regression(self):
+        harness = f"""bits 64
+default rel
+%define SSW_MAX_KERNELS 14
+%define SSW_SLOT_BYTES 0x10000
+%define SSW_QMD_PROG_ADDR_OFF 192
+%define SSW_VA49_MASK 0x0001FFFFFFFFFFFF
+%define SSWK_HOST_PTR 0
+%define SSWK_N_SLOTS 44
+%define SSWK_N_QMDS 52
+%define SSWK_LOOP_START 56
+%define SSWK_LOOP_END 60
+%define GPU_ALLOC_SYSMEM 1
+%define GPU_ALLOC_CPU 2
+%define GPU_ALLOC_LOW_VA 8
+%define GPU_ALLOC_WC 16
+%define GPFIFO_MASK 0x0ffff
+%define USERD_GPPUT 140
+%define USERMODE_DOORBELL_OFF 0x90
+%define GPU_MMIO_PTR 88
+%define NVM_HDR(subc, mthd, cnt) ((2 << 28) | ((cnt) << 16) | ((subc) << 13) | ((mthd) >> 2))
+%define NVC3C0_INV_SHADER_CACHES_NO_WFI 0x1698
+%define NVC3C0_INV_ALL_CACHES_VAL 0x00001011
+%define NVC3C0_INVALIDATE_SKED_CACHES 0x0298
+%define NVC3C0_WAIT_FOR_IDLE 0x0110
+%define NVC3C0_SEND_PCAS_A 0x02b4
+%define NVC3C0_SEND_SIGNALING_PCAS_B 0x02bc
+%define NVC3C0_PCAS_INVALIDATE_SCHEDULE 3
+%define NVC36F_SEM_ADDR_LO 0x005c
+%define NVC36F_SEM_EXEC_REL64 0x01100001
+%define NVC36F_NON_STALL_INTR 0x0020
+%define QMD_DW4_REL0_EN 0x400
+%define QMD_DW4_DEP_LINK 0x6000
+%define QMD_DW5_INVALIDATE 0x20000000
+%define QMD_DW5_INV_CONST 0x80000000
+%define QMD_DW33_CBUF0_INV 0x00040000
+%define QMD_DEP0_PTR_OFF 60
+%define QMD_REL0_ADDR_LO_OFF 92
+%define QMD_REL0_ADDR_HI_OFF 96
+%define QMD_REL0_PAYLOAD_OFF 100
+%define QMD_REL0_STRUCT_4W 0
+
+%include "{INC.name}"
+
+section .bss
+alignb 256
+mock_qmd_slab:      resb 4096
+alignb 256
+mock_ctrl_slab:     resb 4096
+alignb 256
+mock_cand_slot:     resb 65536
+alignb 256
+mock_gpfifo:        resb 0x81000
+alignb 64
+mock_mmio:          resb 256
+alignb 64
+mock_src_qmd:       resb 1024
+alignb 64
+mock_cand_code:     resb 256
+alignb 64
+mock_sha32:         resb 32
+alignb 64
+mock_desc:          resb SSE_ED_SIZE
+alignb 64
+mock_out_res:       resb SSE_AR_SIZE
+alignb 64
+mock_in_cfg:        resb 8
+alignb 64
+mock_report:        resb 144
+
+; Dummy external globals required by spec_sass_evolve.inc
+alignb 64
+g_gpu1:             resb 256
+g_gpu_poisoned:     resd 1
+g_peer_enabled:     resd 1
+g_mg_vault_ready:   resd 1
+g_nvl_vault_slots:  resd 1
+g_nvl_vault_full:   resd 1
+g_ssj_prog_va:      resq 1
+g_ssj_stage_va:     resq 1
+g_ssj_ctrl_va:      resq 1
+g_ssj_fault_flag:   resd 1
+g_ssj_pending:      resd 1
+g_ssj_force_next:   resd 1
+g_ssj_last_bad_cnt: resd 1
+g_ssj_last_nan_cnt: resd 1
+g_ssj_last_first_idx: resd 1
+g_ssj_last_xor_acc: resd 1
+g_dev:              resb 256
+g_tp1_scratch_va:   resq 1
+sass_kernels_start: resb 64
+
+; Mock runtime counters
+mock_fail_idx:      resd 1
+mock_fail_rc:       resd 1
+mock_cmp_calls:     resd 1
+mock_gold_launches: resd 1
+mock_cand_launches: resd 1
+mock_ban_calls:     resd 1
+mock_step_mismatch: resd 1
+mock_clock:         resq 1
+mock_cmp_steps:     resd 16
+
+section .text
+global _start
+_start:
+    ; Read 2-byte config from stdin: [fail_call_1based, fail_rc_i8]
+    xor     eax, eax
+    xor     edi, edi
+    lea     rsi, [rel mock_in_cfg]
+    mov     edx, 2
+    syscall
+    movzx   eax, byte [rel mock_in_cfg + 0]
+    mov     [rel mock_fail_idx], eax
+    movsx   eax, byte [rel mock_in_cfg + 1]
+    mov     [rel mock_fail_rc], eax
+
+    ; Wire mock GPU 1 & evolver control slabs
+    lea     rax, [rel mock_gpfifo]
+    mov     [rel g_gpu1 + GPU_GPFIFO_VA], rax
+    lea     rax, [rel mock_mmio]
+    mov     [rel g_gpu1 + GPU_MMIO_PTR], rax
+    mov     dword [rel g_gpu1 + GPU_TOKEN_COMP], 1
+
+    mov     dword [rel g_sse_ready], 1
+    mov     dword [rel g_gpu_poisoned], 0
+    lea     rax, [rel mock_cand_slot]
+    mov     [rel g_sse_cand_va], rax
+    lea     rax, [rel mock_qmd_slab]
+    mov     [rel g_sse_qmd_va], rax
+    lea     rax, [rel mock_ctrl_slab]
+    mov     [rel g_sse_ctrl_va], rax
+    mov     qword [rel g_ssj_stage_va], 0
+    mov     qword [rel mock_clock], 100000
+
+    ; Populate SSE_EVAL_DESC
+    lea     rbx, [rel mock_desc]
+    mov     dword [rbx + SSE_ED_KID], SSW_KID_I3_SWIGLU
+    mov     dword [rbx + SSE_ED_N_SLOTS], 4
+    mov     qword [rbx + SSE_ED_GOLD_PROG_VA], 0x10000
+    lea     rax, [rel mock_src_qmd]
+    mov     [rbx + SSE_ED_SRC_QMD], rax
+    mov     qword [rbx + SSE_ED_Y_GOLD_VA], 0x200000
+    mov     qword [rbx + SSE_ED_Y_CAND_VA], 0x100000
+    mov     dword [rbx + SSE_ED_N_U32], 5120
+    mov     dword [rbx + SSE_ED_IS_FP16], 0
+
+    ; Call real sse_eval_abba
+    mov     rdi, rbx
+    lea     rsi, [rel mock_cand_code]
+    lea     rdx, [rel mock_sha32]
+    lea     rcx, [rel mock_out_res]
+    call    sse_eval_abba
+
+    ; Pack 144-byte report to stdout
+    lea     r8, [rel mock_report]
+    mov     [r8 + 0], eax
+    mov     ecx, [rel mock_cmp_calls]
+    mov     [r8 + 4], ecx
+    mov     ecx, [rel mock_gold_launches]
+    mov     [r8 + 8], ecx
+    mov     ecx, [rel mock_cand_launches]
+    mov     [r8 + 12], ecx
+    mov     ecx, [rel mock_ban_calls]
+    mov     [r8 + 16], ecx
+    mov     ecx, [rel mock_step_mismatch]
+    mov     [r8 + 20], ecx
+    mov     ecx, [rel g_sse_cur_eval_kid]
+    mov     [r8 + 24], ecx
+    mov     dword [r8 + 28], 0
+    mov     rcx, [rel g_sse_eval_count]
+    mov     [r8 + 32], rcx
+    mov     rcx, [rel g_sse_reject_ulp]
+    mov     [r8 + 40], rcx
+    lea     rsi, [rel mock_out_res]
+    lea     rdi, [r8 + 48]
+    mov     ecx, (SSE_AR_SIZE >> 3)
+    rep     movsq
+    lea     rsi, [rel mock_cmp_steps]
+    lea     rdi, [r8 + 96]
+    mov     ecx, 12
+    rep     movsd
+
+    mov     eax, SYS_write
+    mov     edi, 1
+    lea     rsi, [rel mock_report]
+    mov     edx, 144
+    syscall
+
+    mov     eax, SYS_exit
+    xor     edi, edi
+    syscall
+
+; Mock gpu_wait_u64: inspect submitted QMD slot (gold vs cand) and supply 4W hw timestamps
+gpu_wait_u64:
+    mov     r8, [rel g_sse_ctrl_va]
+    mov     eax, [r8 + SSE_CTRL_PB_OFF + 12*4]  ; qmd_va >> 8 from SEND_PCAS_A
+    lea     rcx, [rel mock_qmd_slab]
+    shr     rcx, 8
+    cmp     eax, ecx
+    je      .mw_gold
+    lea     rcx, [rel mock_qmd_slab + SSE_QMD_CAND_OFF]
+    shr     rcx, 8
+    cmp     eax, ecx
+    je      .mw_cand
+    inc     dword [rel mock_step_mismatch]
+    mov     rax, -1
+    ret
+.mw_gold:
+    inc     dword [rel mock_gold_launches]
+    mov     qword [r8 + SSE_CTRL_TS_START_OFF + 8], 1000
+    mov     qword [r8 + SSE_CTRL_TS_END_OFF + 8], 11000   ; 10000 ns
+    xor     eax, eax
+    ret
+.mw_cand:
+    inc     dword [rel mock_cand_launches]
+    mov     qword [r8 + SSE_CTRL_TS_START_OFF + 8], 1000
+    mov     qword [r8 + SSE_CTRL_TS_END_OFF + 8], 10000   ; 9000 ns (+1000 bps)
+    xor     eax, eax
+    ret
+
+; Mock ssj_gpu1_run_cmp_sync: verify arguments + equal gold/cand launch counts!
+ssj_gpu1_run_cmp_sync:
+    cmp     rdi, 0x100000
+    jne     .mc_bad
+    cmp     rsi, 0x200000
+    jne     .mc_bad
+    cmp     edx, 5120
+    jne     .mc_bad
+    test    ecx, ecx
+    jnz     .mc_bad
+    mov     r8d, [rel mock_gold_launches]
+    mov     r9d, [rel mock_cand_launches]
+    cmp     r8d, r9d
+    jne     .mc_bad
+    jmp     .mc_rec
+.mc_bad:
+    inc     dword [rel mock_step_mismatch]
+.mc_rec:
+    mov     eax, [rel mock_cmp_calls]
+    cmp     eax, 12
+    jae     .mc_inc
+    lea     r10, [rel mock_cmp_steps]
+    mov     r8d, [rel mock_gold_launches]
+    mov     [r10 + rax*4], r8d
+.mc_inc:
+    inc     eax
+    mov     [rel mock_cmp_calls], eax
+    mov     edx, [rel mock_fail_idx]
+    test    edx, edx
+    jz      .mc_pass
+    cmp     eax, edx
+    jne     .mc_pass
+    mov     eax, [rel mock_fail_rc]
+    ret
+.mc_pass:
+    xor     eax, eax
+    ret
+
+ssj_ban_add:
+    inc     dword [rel mock_ban_calls]
+    ret
+
+ssj_ban_contains:
+    xor     eax, eax
+    ret
+
+sys_clock_ns:
+    mov     rax, [rel mock_clock]
+    add     qword [rel mock_clock], 500
+    ret
+
+; Unused stubs required for static link
+gpu_set_active:
+gpu_alloc:
+gpu_submit_compute:
+ace_pb_emit_dma_1d_bare:
+ace_pb_emit_flush_rel_overwrite:
+ace_submit:
+sys_write_str:
+sys_print_u64:
+sys_print_hex64:
+sys_openat_wr:
+sys_write_all:
+sys_close:
+vis_sha256:
+ssw_get_kernel:
+ssw_qmd_list_ptr:
+ssw_upload_and_swap:
+ssw_revert_golden:
+ssw_revert_all_golden:
+ssw_bench_prompt:
+ssw_run_16_decode:
+ssw_inflate_stalls_legal:
+q38_engine_reset:
+q38_forward_batch:
+mg_vault_save:
+mg_vault_restore:
+mg_vault_get_slot:
+ssv_verify_pair:
+ssm_rng_seed:
+ssm_rng_next:
+ssm_mutate_candidate:
+ssm_inject_fault_m5:
+ssj_poll_verdict:
+ssj_wait_verdict:
+ssj_should_sample:
+ssj_submit_shadow_qmd:
+    xor     eax, eax
+    ret
+"""
+        with tempfile.TemporaryDirectory() as td:
+            src = pathlib.Path(td) / "abba_harness.asm"
+            obj = pathlib.Path(td) / "abba_harness.o"
+            exe = pathlib.Path(td) / "abba_harness"
+            src.write_text(harness, encoding="utf-8")
+            r_asm = subprocess.run(
+                ["nasm", "-Werror", "-f", "elf64", f"-I{INC.parent}", "-o", str(obj), str(src)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(r_asm.returncode, 0, f"nasm -Werror failed:\n{r_asm.stderr}")
+            r_ld = subprocess.run(
+                ["ld", "--oformat=elf64-x86-64", "-s", "-o", str(exe), str(obj)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(r_ld.returncode, 0, f"ld failed:\n{r_ld.stderr}")
+
+            def run_scenario(fail_idx: int, fail_rc: int):
+                payload = struct.pack("<Bb", fail_idx, fail_rc)
+                proc = subprocess.run([str(exe)], input=payload, capture_output=True, timeout=10)
+                self.assertEqual(proc.returncode, 0, f"harness crashed: {proc.stderr!r}")
+                self.assertEqual(len(proc.stdout), 144)
+                hdr = struct.unpack("<iIIIIiiIQQ", proc.stdout[:48])
+                ar = struct.unpack("<QQiIiIQQ", proc.stdout[48:96])
+                steps = struct.unpack("<12I", proc.stdout[96:144])
+                return {
+                    "rc": hdr[0],
+                    "cmp_calls": hdr[1],
+                    "gold_launches": hdr[2],
+                    "cand_launches": hdr[3],
+                    "ban_calls": hdr[4],
+                    "step_mismatch": hdr[5],
+                    "cur_eval_kid": hdr[6],
+                    "eval_count": hdr[8],
+                    "reject_ulp": hdr[9],
+                    "gold_med_ns": ar[0],
+                    "cand_med_ns": ar[1],
+                    "gain_bps": ar[2],
+                    "aa_noise_bps": ar[3],
+                    "cmp_rc": ar[4],
+                    "promoted": ar[5],
+                    "total_ns": ar[6],
+                    "cmp_steps": steps,
+                }
+
+            # 1. Clean run: 12 per-pair checks with equal gold/cand step counts at every check
+            s_clean = run_scenario(0, 0)
+            self.assertEqual(s_clean["rc"], 0)
+            self.assertEqual(s_clean["cmp_calls"], 12)
+            self.assertEqual(s_clean["gold_launches"], 13)
+            self.assertEqual(s_clean["cand_launches"], 13)
+            self.assertEqual(s_clean["step_mismatch"], 0)
+            self.assertEqual(s_clean["cmp_steps"], tuple(range(2, 14)))
+            self.assertEqual(s_clean["cmp_rc"], 0)
+            self.assertEqual(s_clean["promoted"], 1)
+            self.assertEqual(s_clean["gain_bps"], 1000)
+            self.assertEqual(s_clean["aa_noise_bps"], 0)
+            self.assertEqual(s_clean["ban_calls"], 0)
+            self.assertEqual(s_clean["reject_ulp"], 0)
+            self.assertEqual(s_clean["eval_count"], 1)
+            self.assertEqual(s_clean["cur_eval_kid"], -1)
+
+            # 2. Regression: nonfinite/mismatch fault on round 0 (A1, B1) (call #1) fails fast
+            #    even though later rounds (including round 5 B2) would return clean!
+            s_r0 = run_scenario(1, 2)
+            self.assertEqual(s_r0["rc"], 0)
+            self.assertEqual(s_r0["cmp_calls"], 1)
+            self.assertEqual(s_r0["gold_launches"], 2)
+            self.assertEqual(s_r0["cand_launches"], 2)
+            self.assertEqual(s_r0["step_mismatch"], 0)
+            self.assertEqual(s_r0["cmp_steps"][0], 2)
+            self.assertEqual(s_r0["cmp_rc"], 2)
+            self.assertEqual(s_r0["promoted"], 0)
+            self.assertEqual(s_r0["gold_med_ns"], 0)
+            self.assertEqual(s_r0["ban_calls"], 1)
+            self.assertEqual(s_r0["reject_ulp"], 1)
+            self.assertEqual(s_r0["eval_count"], 1)
+            self.assertEqual(s_r0["cur_eval_kid"], -1)
+
+            # 3. Mid-run fault on round 3 (B2, A2) (call #8) fails fast before round 4..5
+            s_r3 = run_scenario(8, 1)
+            self.assertEqual(s_r3["rc"], 0)
+            self.assertEqual(s_r3["cmp_calls"], 8)
+            self.assertEqual(s_r3["gold_launches"], 9)
+            self.assertEqual(s_r3["cand_launches"], 9)
+            self.assertEqual(s_r3["step_mismatch"], 0)
+            self.assertEqual(s_r3["cmp_steps"][:8], tuple(range(2, 10)))
+            self.assertEqual(s_r3["cmp_rc"], 1)
+            self.assertEqual(s_r3["promoted"], 0)
+            self.assertEqual(s_r3["ban_calls"], 1)
+            self.assertEqual(s_r3["reject_ulp"], 1)
+
+            # 4. Negative hardware/timeout cmp error aborts with rc=-1 without banning candidate
+            s_err = run_scenario(3, -1)
+            self.assertEqual(s_err["rc"], -1)
+            self.assertEqual(s_err["cmp_calls"], 3)
+            self.assertEqual(s_err["gold_launches"], 4)
+            self.assertEqual(s_err["cand_launches"], 4)
+            self.assertEqual(s_err["step_mismatch"], 0)
+            self.assertEqual(s_err["ban_calls"], 0)
+            self.assertEqual(s_err["cur_eval_kid"], -1)
 
 
 if __name__ == "__main__":

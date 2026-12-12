@@ -70,13 +70,13 @@ def ref_compare_u32(a, b, is_fp16: int):
         word_nan = 0
         if is_fp16:
             for w in (va, vb):
-                if (w & 0x7FFF) > 0x7C00:
+                if (w & 0x7FFF) >= 0x7C00:
                     word_nan += 1
-                if ((w >> 16) & 0x7FFF) > 0x7C00:
+                if ((w >> 16) & 0x7FFF) >= 0x7C00:
                     word_nan += 1
         else:
             for w in (va, vb):
-                if (w & 0x7FFFFFFF) > 0x7F800000:
+                if (w & 0x7FFFFFFF) >= 0x7F800000:
                     word_nan += 1
         if diff:
             bad += 1
@@ -290,10 +290,44 @@ class TestSpecSassJudge(unittest.TestCase):
             ("single_exact_fp32", [0x3F800000], [0x3F800000], 0),
             ("single_1ulp_diff", [0x3F800000], [0x3F800001], 0),
             ("signed_zero_strict", [0x00000000], [0x80000000], 0),
-            ("fp32_infinities_clean", [0x7F800000, 0xFF800000], [0x7F800000, 0xFF800000], 0),
+            # FP32 nonfinite (+Inf/-Inf) rejection in matching, golden-only, and candidate-only slots
+            ("fp32_matching_pos_inf_rejected", [0x7F800000], [0x7F800000], 0),
+            ("fp32_matching_neg_inf_rejected", [0xFF800000], [0xFF800000], 0),
+            ("fp32_matching_both_inf_rejected", [0x7F800000, 0xFF800000], [0x7F800000, 0xFF800000], 0),
+            ("fp32_golden_only_inf_rejected", [0x3F800000, 0x3F800000], [0x7F800000, 0xFF800000], 0),
+            ("fp32_cand_only_inf_rejected", [0x7F800000, 0xFF800000], [0x3F800000, 0x3F800000], 0),
+            (
+                "fp32_max_finite_zeros_subnormals_clean",
+                [0x7F7FFFFF, 0xFF7FFFFF, 0x00000000, 0x80000000, 0x00000001, 0x007FFFFF, 0x807FFFFF],
+                [0x7F7FFFFF, 0xFF7FFFFF, 0x00000000, 0x80000000, 0x00000001, 0x007FFFFF, 0x807FFFFF],
+                0,
+            ),
             ("fp32_matching_nan_caught", [0x7FC00000, 0x3F800000], [0x7FC00000, 0x3F800000], 0),
             ("fp32_snan_mismatch", [0x3F800000, 0x7F800001], [0x3F800000, 0xFFFFFFFF], 0),
-            ("fp16_infinities_clean", [0xFC007C00, 0x7BFF0000], [0xFC007C00, 0x7BFF0000], 1),
+            # FP16 nonfinite (+Inf/-Inf) rejection in matching, golden-only, and candidate-only (lo & hi lanes)
+            ("fp16_matching_pos_inf_lo_rejected", [0x3C007C00], [0x3C007C00], 1),
+            ("fp16_matching_pos_inf_hi_rejected", [0x7C003C00], [0x7C003C00], 1),
+            ("fp16_matching_neg_inf_lo_rejected", [0x3C00FC00], [0x3C00FC00], 1),
+            ("fp16_matching_neg_inf_hi_rejected", [0xFC003C00], [0xFC003C00], 1),
+            ("fp16_matching_both_inf_rejected", [0xFC007C00, 0x7BFF0000], [0xFC007C00, 0x7BFF0000], 1),
+            (
+                "fp16_golden_only_inf_lo_hi_rejected",
+                [0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00],
+                [0x3C007C00, 0x7C003C00, 0x3C00FC00, 0xFC003C00],
+                1,
+            ),
+            (
+                "fp16_cand_only_inf_lo_hi_rejected",
+                [0x3C007C00, 0x7C003C00, 0x3C00FC00, 0xFC003C00],
+                [0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00],
+                1,
+            ),
+            (
+                "fp16_max_finite_zeros_subnormals_clean",
+                [0x7BFF7BFF, 0xFBFFFBFF, 0x80000000, 0x03FF0001, 0x83FF8001],
+                [0x7BFF7BFF, 0xFBFFFBFF, 0x80000000, 0x03FF0001, 0x83FF8001],
+                1,
+            ),
             (
                 "fp16_lo_hi_nan_caught",
                 [0x3C007C01, 0xFE003C00, 0x7E007E00],
@@ -322,7 +356,16 @@ class TestSpecSassJudge(unittest.TestCase):
 
         for name, a, b, is_fp16 in cases:
             with self.subTest(case=name):
-                self.assertEqual(run_case(a, b, is_fp16), ref_compare_u32(a, b, is_fp16))
+                got = run_case(a, b, is_fp16)
+                exp = ref_compare_u32(a, b, is_fp16)
+                self.assertEqual(got, exp)
+                if name.endswith("_rejected"):
+                    self.assertGreater(got[1], 0, f"{name}: nonfinite count must be > 0")
+                    self.assertNotEqual(got[2], 0xFFFFFFFF, f"{name}: first_idx must record fault")
+                    if "_matching_" in name:
+                        self.assertEqual(got[0], 0, f"{name}: matching bit pattern has bad==0")
+                elif name.endswith("_clean"):
+                    self.assertEqual(got, (0, 0, 0xFFFFFFFF, 0), f"{name}: finite values must stay clean")
 
         # 64-bit VA carry across 4 GiB boundary (49-bit Volta UVA)
         a_hi = [0x3F800000 + i for i in range(16)]

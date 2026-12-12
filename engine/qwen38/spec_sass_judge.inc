@@ -4,7 +4,7 @@
 ;
 ; Zero libc. Zero CUDA. Zero libcuda.so. Zero Python.
 ;
-; Executes asynchronous, strict 0-ULP bitwise (+ IEEE-754 FP16/FP32 NaN)
+; Executes asynchronous, strict 0-ULP bitwise (+ IEEE-754 FP16/FP32 NaN/+-Inf)
 ; shadow verification on idle peer GPU 1 over NVLink 2.0 (0 MiB duplicate
 ; weights on GPU 1 via GPU_ALLOC_PEER unified virtual addressing, 0% SM tax
 ; on serving GPU 0 via dedicated NVC3B5 NON_PIPELINED FLUSH_SYS copy engine).
@@ -39,7 +39,7 @@
 ;     0x400 B QMDv02_02 SMEM floor, 0 B above floor) + single thread-0
 ;     STG.E.128.STRONG.SYS + MEMBAR.ALL.SYS. Avoids PCIe AtomicOps hazards
 ;     when writing directly to host-mapped sysmem verdict_16b and produces
-;     exact bad_count, nan_count, min first_idx (0xFFFFFFFF if clean), and
+;     exact bad_count, nan_count (NaN/+-Inf), min first_idx (0xFFFFFFFF if clean), and
 ;     bitwise xor_acc across all 256 threads.
 ; ============================================================================
 %ifndef SPEC_SASS_JUDGE_INC
@@ -112,8 +112,8 @@ extern gpu_submit_copy
 
 ; --- 16-byte verdict struct offsets ---
 %define SSJV_BAD_COUNT              0                                ; u32 count of i where a[i] != b[i]
-%define SSJV_NAN_COUNT              4                                ; u32 total NaN values across a and b
-%define SSJV_FIRST_IDX              8                                ; u32 min bad/NaN index (0xFFFFFFFF=clean)
+%define SSJV_NAN_COUNT              4                                ; u32 total nonfinite (NaN/+-Inf) values across a and b
+%define SSJV_FIRST_IDX              8                                ; u32 min bad/nonfinite index (0xFFFFFFFF=clean)
 %define SSJV_XOR_ACC                12                               ; u32 XOR of (a[i] ^ b[i])
 
 ; --- Volta compute class >48 KiB SMEM opt-in method ---
@@ -203,15 +203,15 @@ msg_ssj_flt_pos:    db ", pos=", 0
 msg_ssj_flt_end:    db ")", 10, 0
 
 ; ============================================================================
-; ssj_k_cmp_u32_sm70 - 1-CTA (256-thread, 8-warp) Volta SM70 bitwise + NaN
-; comparator micro-kernel (128 slots = 2048 B, 28 GPRs, 128 B SMEM).
+; ssj_k_cmp_u32_sm70 - 1-CTA (256-thread, 8-warp) Volta SM70 bitwise + nonfinite
+; (NaN/+-Inf) comparator micro-kernel (128 slots = 2048 B, 28 GPRs, 128 B SMEM).
 ;
 ; cbuf0 arguments:
 ;   c[0x0][0x160] : ptr_a       (u64, 4-byte aligned, y_cand)
 ;   c[0x0][0x168] : ptr_b       (u64, 4-byte aligned, y_gold)
 ;   c[0x0][0x170] : out_verdict (u64, 16-byte aligned -> {bad, nan, first, xor})
 ;   c[0x0][0x178] : n_u32       (u32, number of 32-bit words)
-;   c[0x0][0x17c] : is_fp16     (u32, 0=FP32 NaN check, 1=FP16 packed NaN check)
+;   c[0x0][0x17c] : is_fp16     (u32, 0=FP32 nonfinite check, 1=FP16 packed nonfinite check)
 ;
 ; Verified cleanly against Volta SM70 codec, scoreboard hazard audit (0
 ; findings), CFG RAW/WAR auditor (0 errs, 0 wars), and 32-lane SIMT emulator.
@@ -244,8 +244,8 @@ ssj_k_cmp_u32_sm70:
     dq 0x0000008000000947, 0x000fe80003800000 ; /*0170*/ @P0 BRA 0x200 | stall=4
     dq 0x7fffffff10137812, 0x000fe200078ec0ff ; /*0180*/ LOP3.LUT R19, R16, 0x7fffffff, RZ, 0xc0, !PT | stall=1
     dq 0x7fffffff11147812, 0x000fe800078ec0ff ; /*0190*/ LOP3.LUT R20, R17, 0x7fffffff, RZ, 0xc0, !PT | stall=4
-    dq 0x7f8000001300780c, 0x000fe20003f64070 ; /*01a0*/ ISETP.GT.U32.AND P3, PT, R19, 0x7f800000, PT | stall=1
-    dq 0x7f8000001400780c, 0x000fec0003f84070 ; /*01b0*/ ISETP.GT.U32.AND P4, PT, R20, 0x7f800000, PT | stall=6
+    dq 0x7f8000001300780c, 0x000fe20003f66070 ; /*01a0*/ ISETP.GE.U32.AND P3, PT, R19, 0x7f800000, PT | stall=1
+    dq 0x7f8000001400780c, 0x000fec0003f86070 ; /*01b0*/ ISETP.GE.U32.AND P4, PT, R20, 0x7f800000, PT | stall=6
     dq 0x000000001b157807, 0x000fe20001800000 ; /*01c0*/ SEL R21, R27, 0x0, P3 | stall=1
     dq 0x000000001b1a7807, 0x000fe80002000000 ; /*01d0*/ SEL R26, R27, 0x0, P4 | stall=4
     dq 0x0000001a151a7210, 0x000fe80007ffe0ff ; /*01e0*/ IADD3 R26, R21, R26, RZ | stall=4
@@ -254,10 +254,10 @@ ssj_k_cmp_u32_sm70:
     dq 0x7fff000010147812, 0x000fe200078ec0ff ; /*0210*/ LOP3.LUT R20, R16, 0x7fff0000, RZ, 0xc0, !PT | stall=1
     dq 0x00007fff11157812, 0x000fe200078ec0ff ; /*0220*/ LOP3.LUT R21, R17, 0x7fff, RZ, 0xc0, !PT | stall=1
     dq 0x7fff0000111a7812, 0x000fe800078ec0ff ; /*0230*/ LOP3.LUT R26, R17, 0x7fff0000, RZ, 0xc0, !PT | stall=4
-    dq 0x00007c001300780c, 0x000fe20003f64070 ; /*0240*/ ISETP.GT.U32.AND P3, PT, R19, 0x7c00, PT | stall=1
-    dq 0x7c0000001400780c, 0x000fe20003f84070 ; /*0250*/ ISETP.GT.U32.AND P4, PT, R20, 0x7c000000, PT | stall=1
-    dq 0x00007c001500780c, 0x000fe20003fa4070 ; /*0260*/ ISETP.GT.U32.AND P5, PT, R21, 0x7c00, PT | stall=1
-    dq 0x7c0000001a00780c, 0x000fec0003fc4070 ; /*0270*/ ISETP.GT.U32.AND P6, PT, R26, 0x7c000000, PT | stall=6
+    dq 0x00007c001300780c, 0x000fe20003f66070 ; /*0240*/ ISETP.GE.U32.AND P3, PT, R19, 0x7c00, PT | stall=1
+    dq 0x7c0000001400780c, 0x000fe20003f86070 ; /*0250*/ ISETP.GE.U32.AND P4, PT, R20, 0x7c000000, PT | stall=1
+    dq 0x00007c001500780c, 0x000fe20003fa6070 ; /*0260*/ ISETP.GE.U32.AND P5, PT, R21, 0x7c00, PT | stall=1
+    dq 0x7c0000001a00780c, 0x000fec0003fc6070 ; /*0270*/ ISETP.GE.U32.AND P6, PT, R26, 0x7c000000, PT | stall=6
     dq 0x000000001b137807, 0x000fe20001800000 ; /*0280*/ SEL R19, R27, 0x0, P3 | stall=1
     dq 0x000000001b147807, 0x000fe20002000000 ; /*0290*/ SEL R20, R27, 0x0, P4 | stall=1
     dq 0x000000001b157807, 0x000fe20002800000 ; /*02a0*/ SEL R21, R27, 0x0, P5 | stall=1
@@ -1674,7 +1674,7 @@ ssj_handle_fault:
 
 ; ----------------------------------------------------------------------------
 ; ssj_gpu1_run_cmp_sync(rdi=va_a, rsi=va_b, edx=n_u32, ecx=is_fp16) -> eax
-;   0  = strict 0-ULP exact match and zero NaNs
+;   0  = strict 0-ULP exact match and zero nonfinite (NaN/+-Inf) values
 ;   >0 = bad_count + nan_count (saturated at 0x7FFFFFFF)
 ;   -1 = timeout, poisoned, uninitialized, or invalid null VA
 ;
