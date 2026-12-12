@@ -73,6 +73,45 @@
 %ifndef CTRL_PB_DF2_MS_OFF
 %define CTRL_PB_DF2_MS_OFF          0x0600
 %endif
+%ifndef CTRL_PBT_DF2_T16_VAL_OFF
+%define CTRL_PBT_DF2_T16_VAL_OFF    0xC800
+%endif
+%ifndef CTRL_PBT_DF2_T16_ID_OFF
+%define CTRL_PBT_DF2_T16_ID_OFF     0xCC00
+%endif
+%ifndef VOCAB_SIZE
+%define VOCAB_SIZE                  248320
+%endif
+
+; Per-slot probabilistic sampling block constants & arg structs (0 B GPU VRAM!)
+%define JSPEC_PRES_BYTES            31040               ; 3880 * 8 B (248,320 bits)
+%define JSPEC_DRAFT_SLOT_ELEMS      140                 ; 7 * 20 elements/slot
+%define JSPEC_DRAFT_SLOT_BYTES      560                 ; 7 * 20 * 4 B/slot
+
+%define JSDA_T16_VAL                0                   ; const f32* [n_steps, 16]
+%define JSDA_T16_ID                 8                   ; const u32* [n_steps, 16]
+%define JSDA_CFG                    16                  ; const Pr7SamplerCfg*
+%define JSDA_RNG                    24                  ; Pr7RngState*
+%define JSDA_PRES                   32                  ; Pr7PresenceSet*
+%define JSDA_OUT_VIDS               40                  ; u32* [1 + n_steps]
+%define JSDA_OUT_PROBS              48                  ; f32* [n_steps, 20]
+%define JSDA_OUT_IDS                56                  ; u32* [n_steps, 20]
+%define JSDA_N_STEPS                64                  ; u32 (1..7)
+%define JSDA_ANCHOR                 68                  ; u32
+%define JSDA_SIZE                   72
+
+%define JSVA_VERIFY_IDS             0                   ; const u32* [r_s]
+%define JSVA_DRAFT_PROBS            8                   ; const f32* [(r_s-1)*20]
+%define JSVA_DRAFT_IDS              16                  ; const u32* [(r_s-1)*20]
+%define JSVA_TARGET_VALS            24                  ; const f32* [r_s*20]
+%define JSVA_TARGET_IDS             32                  ; const u32* [r_s*20]
+%define JSVA_CFG                    40                  ; const Pr7SamplerCfg*
+%define JSVA_RNG                    48                  ; Pr7RngState*
+%define JSVA_PRES                   56                  ; Pr7PresenceSet*
+%define JSVA_OUT_COMMITTED          64                  ; u32* [r_s]
+%define JSVA_R_S                    72                  ; u32 (1..8)
+%define JSVA_MARK_COMMIT            76                  ; u32 (0/1)
+%define JSVA_SIZE                   80
 
 ; Reusable G_ACT_VA scratch offsets during Phase A draft (0 overlap with live buffers!)
 %define DF2MS_RES_F32_OFF           ACT_X_OFF
@@ -127,6 +166,10 @@ global jspec_slot_ring_offset, jspec_slot_mechd_offset
 global jspec_check_vram_admission, jspec_pack_slot_plan
 global jspec_greedy_accept_u32, jspec_commit_slot_meta
 global jspec_scan_qmd_ring_refs, jspec_df2_active_sk
+global jspec_merge_t20_pair, jspec_remap_u32_lut
+%ifdef SAMPLER_X86_INC
+global jspec_sample_draft_block, jspec_verify_reject_slot
+%endif
 
 %ifndef JSPEC_PURE_ONLY
 global g_bench_jspec, g_jspec_inited, g_jspec_max_slots, g_jspec_build_mode
@@ -137,6 +180,8 @@ global q38_jspec_get_slot_pos, q38_jspec_drain_all_taps, q38_jspec_deactivate_sl
 global q38_jspec_zero_slot_ring, q38_jspec_copy_ring_from_slot0
 global q38_jspec_finish_stage0_slot, q38_jspec_init_ragged_slot
 global q38_jspec_prefill_ragged_chunk
+global q38_jspec_config_slot_sampler, q38_jspec_stage0_prep_sampler
+global q38_jspec_stage0_finish_sampler, q38_jspec_note_slot_token
 extern gg_encode_prompt, gpu_free
 %endif
 
@@ -458,6 +503,418 @@ jspec_df2_active_sk:
     shr     eax, 4
     ret
 
+; jspec_merge_t20_pair(rdi = const f32 *val_a, rsi = const u32 *id_a,
+;                      rdx = const f32 *val_b, rcx = const u32 *id_b,
+;                      r8  = f32 *out_val,     r9  = u32 *out_id) -> eax = out_id[0]
+;   Exact NaN-safe 20+20 -> Top-20 merger using strict total order (val DESC, id ASC).
+;   Matches k_pr7_top20_merge_sm70 & greedy argmax tie-break identically!
+jspec_merge_t20_pair:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    test    r8, r8
+    jz      .jmt_null
+    test    r9, r9
+    jz      .jmt_null
+    mov     r12, rdi
+    mov     r13, rsi
+    mov     r14, rdx
+    mov     r15, rcx
+
+    mov     eax, 0xFF800000
+    mov     edx, 0xFFFFFFFF
+    xor     ecx, ecx
+.jmt_init:
+    mov     [r8 + rcx*4], eax
+    mov     [r9 + rcx*4], edx
+    inc     ecx
+    cmp     ecx, 20
+    jb      .jmt_init
+
+    xor     ebp, ebp                        ; pass 0 = A, pass 1 = B
+.jmt_pass:
+    mov     rdi, r12
+    mov     rsi, r13
+    test    ebp, ebp
+    jz      .jmt_src_ok
+    mov     rdi, r14
+    mov     rsi, r15
+.jmt_src_ok:
+    test    rdi, rdi
+    jz      .jmt_pass_nx
+    test    rsi, rsi
+    jz      .jmt_pass_nx
+
+    xor     ebx, ebx
+.jmt_cand_lp:
+    cmp     ebx, 20
+    jae     .jmt_pass_nx
+    mov     edx, [rsi + rbx*4]
+    cmp     edx, 0xFFFFFFFF
+    je      .jmt_cand_nx
+    movss   xmm0, [rdi + rbx*4]
+    ucomiss xmm0, xmm0
+    jp      .jmt_cand_nx
+
+    cmp     dword [r9 + 19*4], 0xFFFFFFFF
+    je      .jmt_ins_start
+    movss   xmm1, [r8 + 19*4]
+    ucomiss xmm0, xmm1
+    jb      .jmt_cand_nx
+    ja      .jmt_ins_start
+    cmp     edx, [r9 + 19*4]
+    jae     .jmt_cand_nx
+
+.jmt_ins_start:
+    mov     ecx, 19
+.jmt_ins_lp:
+    test    ecx, ecx
+    jz      .jmt_place
+    lea     eax, [ecx - 1]
+    cmp     dword [r9 + rax*4], 0xFFFFFFFF
+    je      .jmt_shift
+    movss   xmm1, [r8 + rax*4]
+    ucomiss xmm0, xmm1
+    ja      .jmt_shift
+    jb      .jmt_place
+    cmp     edx, [r9 + rax*4]
+    jae     .jmt_place
+.jmt_shift:
+    mov     r10d, [r8 + rax*4]
+    mov     [r8 + rcx*4], r10d
+    mov     r11d, [r9 + rax*4]
+    mov     [r9 + rcx*4], r11d
+    mov     ecx, eax
+    jmp     .jmt_ins_lp
+.jmt_place:
+    movss   [r8 + rcx*4], xmm0
+    mov     [r9 + rcx*4], edx
+.jmt_cand_nx:
+    inc     ebx
+    jmp     .jmt_cand_lp
+
+.jmt_pass_nx:
+    inc     ebp
+    cmp     ebp, 2
+    jb      .jmt_pass
+
+    mov     eax, [r9]
+    jmp     .jmt_ret
+.jmt_null:
+    mov     eax, 0xFFFFFFFF
+.jmt_ret:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; jspec_remap_u32_lut(rdi = u32 *ids, esi = count, rdx = const u32 *perm_lut_or_null)
+;   In-place canonical perm_lut remap with VOCAB_SIZE OOB guard (0xFFFFFFFF preserved).
+jspec_remap_u32_lut:
+    test    rdi, rdi
+    jz      .jrl_ret
+    test    rdx, rdx
+    jz      .jrl_ret
+    xor     ecx, ecx
+.jrl_lp:
+    cmp     ecx, esi
+    jae     .jrl_ret
+    mov     eax, [rdi + rcx*4]
+    cmp     eax, VOCAB_SIZE
+    jae     .jrl_nx
+    mov     eax, [rdx + rax*4]
+    mov     [rdi + rcx*4], eax
+.jrl_nx:
+    inc     ecx
+    jmp     .jrl_lp
+.jrl_ret:
+    ret
+
+%ifdef SAMPLER_X86_INC
+; jspec_sample_draft_block(rdi = const JSpecDraftArgs *a)
+;   Samples n_steps (1..7) draft tokens from merged canonical Top-16 logits/IDs,
+;   records draft_probs/draft_ids (padded 16..19 = {0.0f, 0xFFFFFFFF}), and
+;   tentatively marks/restores presence bits without leaking rejected drafts.
+jspec_sample_draft_block:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    ; Frame: 6*8 + 8 + 40 = 96 B (16B aligned).
+    ;   [rsp+0]     outgoing 7th arg (out_probs) for pr7_sample_top20
+    ;   [rsp+8..15] u8 orig_pres[8]
+    ;   [rsp+16]    u32 n_steps
+    sub     rsp, 40
+    test    rdi, rdi
+    jz      .jsdb_ret
+    mov     r12, rdi
+    mov     r13, [r12 + JSDA_OUT_VIDS]
+    test    r13, r13
+    jz      .jsdb_ret
+    mov     eax, [r12 + JSDA_ANCHOR]
+    mov     [r13], eax
+    mov     eax, [r12 + JSDA_N_STEPS]
+    test    eax, eax
+    jle     .jsdb_ret
+    cmp     eax, 7
+    ja      .jsdb_ret
+    mov     [rsp + 16], eax
+
+    xor     ebx, ebx
+.jsdb_lp:
+    cmp     ebx, [rsp + 16]
+    jge     .jsdb_restore
+    mov     r14d, ebx
+    shl     r14d, 6                         ; j * 16 * 4
+    mov     r15d, ebx
+    imul    r15d, 80                        ; j * 20 * 4
+    mov     rax, [r12 + JSDA_OUT_PROBS]
+    add     rax, r15
+    mov     [rsp + 0], rax                  ; 7th arg out_probs
+    mov     rdi, [r12 + JSDA_T16_VAL]
+    add     rdi, r14
+    mov     rsi, [r12 + JSDA_T16_ID]
+    add     rsi, r14
+    mov     edx, 16
+    mov     rcx, [r12 + JSDA_CFG]
+    mov     r8,  [r12 + JSDA_RNG]
+    mov     r9,  [r12 + JSDA_PRES]
+    call    pr7_sample_top20
+    mov     ebp, eax
+    mov     [r13 + rbx*4 + 4], ebp
+
+    ; Copy 16 IDs -> out_ids[j*20..+15] and pad slots 16..19 with {0.0f, 0xFFFFFFFF}
+    cld
+    mov     rsi, [r12 + JSDA_T16_ID]
+    add     rsi, r14
+    mov     rdi, [r12 + JSDA_OUT_IDS]
+    add     rdi, r15
+    mov     ecx, 16
+    rep     movsd
+    mov     dword [rdi + 0],  0xFFFFFFFF
+    mov     dword [rdi + 4],  0xFFFFFFFF
+    mov     dword [rdi + 8],  0xFFFFFFFF
+    mov     dword [rdi + 12], 0xFFFFFFFF
+    mov     rdi, [r12 + JSDA_OUT_PROBS]
+    add     rdi, r15
+    xor     eax, eax
+    mov     [rdi + 64], eax
+    mov     [rdi + 68], eax
+    mov     [rdi + 72], eax
+    mov     [rdi + 76], eax
+
+    ; Tentatively mark sampled draft token in pres (saving prior bit for reverse restore)
+    mov     rdi, [r12 + JSDA_PRES]
+    test    rdi, rdi
+    jz      .jsdb_nx
+    mov     esi, ebp
+    call    pr7_presence_has
+    mov     [rsp + 8 + rbx], al
+    mov     rdi, [r12 + JSDA_PRES]
+    mov     esi, ebp
+    call    pr7_presence_mark
+.jsdb_nx:
+    inc     ebx
+    jmp     .jsdb_lp
+
+.jsdb_restore:
+    mov     r8, [r12 + JSDA_PRES]
+    test    r8, r8
+    jz      .jsdb_ret
+    mov     ebx, [rsp + 16]
+.jsdb_rlp:
+    dec     ebx
+    js      .jsdb_ret
+    cmp     byte [rsp + 8 + rbx], 0
+    jne     .jsdb_rlp
+    mov     eax, [r13 + rbx*4 + 4]
+    cmp     eax, PR7_VOCAB_MAX
+    jae     .jsdb_rlp
+    mov     ecx, eax
+    shr     eax, 6
+    and     ecx, 63
+    btr     [r8 + rax*8], rcx
+    jmp     .jsdb_rlp
+
+.jsdb_ret:
+    add     rsp, 40
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; jspec_verify_reject_slot(rdi = const JSpecVerifyArgs *a) -> eax = a_s (1..r_s) or -1
+;   Materializes target_probs[0..r_s-1][0..19] with tentative presence bits, restores
+;   tentative bits cleanly, executes lossless pr7_df2_reject_sample, and optionally
+;   marks ONLY the a_s committed tokens in pres!
+jspec_verify_reject_slot:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    ; Frame: 6*8 + 8 + 760 = 816 B (16B aligned).
+    ;   [rsp+0]      outgoing 7th arg (out_probs) for pr7_sample_top20
+    ;   [rsp+8..15]  u8 orig_pres[8]
+    ;   [rsp+16..95] Pr7Df2RejectArgs (80 B)
+    ;   [rsp+96..735] f32 target_probs[8 * 20] (640 B)
+    ;   [rsp+736]    u32 r_s
+    ;   [rsp+740]    u32 a_s
+    sub     rsp, 760
+    test    rdi, rdi
+    jz      .jsvr_err
+    mov     r12, rdi
+    mov     eax, [r12 + JSVA_R_S]
+    cmp     eax, 1
+    jb      .jsvr_err
+    cmp     eax, 8
+    ja      .jsvr_err
+    mov     [rsp + 736], eax
+    cmp     qword [r12 + JSVA_TARGET_VALS], 0
+    je      .jsvr_err
+    cmp     qword [r12 + JSVA_TARGET_IDS], 0
+    je      .jsvr_err
+    cmp     qword [r12 + JSVA_CFG], 0
+    je      .jsvr_err
+    cmp     qword [r12 + JSVA_OUT_COMMITTED], 0
+    je      .jsvr_err
+
+    ; 1. Materialize exact target_probs[0..r_s-1][0..19] with matching tentative presence bits
+    xor     ebx, ebx
+.jsvr_plp:
+    cmp     ebx, [rsp + 736]
+    jge     .jsvr_prestore
+    test    ebx, ebx
+    jz      .jsvr_no_mark
+    mov     r8, [r12 + JSVA_PRES]
+    test    r8, r8
+    jz      .jsvr_no_mark
+    mov     r9, [r12 + JSVA_VERIFY_IDS]
+    mov     ebp, [r9 + rbx*4]
+    mov     rdi, r8
+    mov     esi, ebp
+    call    pr7_presence_has
+    mov     [rsp + 8 + rbx - 1], al
+    mov     rdi, [r12 + JSVA_PRES]
+    mov     esi, ebp
+    call    pr7_presence_mark
+.jsvr_no_mark:
+    mov     r15d, ebx
+    imul    r15d, 80
+    lea     rax, [rsp + 96 + r15]
+    mov     [rsp + 0], rax                  ; 7th arg out_probs
+    mov     rdi, [r12 + JSVA_TARGET_VALS]
+    add     rdi, r15
+    mov     rsi, [r12 + JSVA_TARGET_IDS]
+    add     rsi, r15
+    mov     edx, 20
+    mov     rcx, [r12 + JSVA_CFG]
+    xor     r8d, r8d                        ; rng = NULL (compute probs only, 0 RNG draws!)
+    mov     r9,  [r12 + JSVA_PRES]
+    call    pr7_sample_top20
+    inc     ebx
+    jmp     .jsvr_plp
+
+.jsvr_prestore:
+    mov     r8, [r12 + JSVA_PRES]
+    test    r8, r8
+    jz      .jsvr_reject
+    mov     r9, [r12 + JSVA_VERIFY_IDS]
+    mov     ebx, [rsp + 736]
+    dec     ebx
+.jsvr_rlp:
+    dec     ebx
+    js      .jsvr_reject
+    cmp     byte [rsp + 8 + rbx], 0
+    jne     .jsvr_rlp
+    mov     eax, [r9 + rbx*4 + 4]
+    cmp     eax, PR7_VOCAB_MAX
+    jae     .jsvr_rlp
+    mov     ecx, eax
+    shr     eax, 6
+    and     ecx, 63
+    btr     [r8 + rax*8], rcx
+    jmp     .jsvr_rlp
+
+.jsvr_reject:
+    mov     rax, [r12 + JSVA_VERIFY_IDS]
+    mov     [rsp + 16 + DF2R_VERIFY_IDS], rax
+    mov     rax, [r12 + JSVA_DRAFT_PROBS]
+    mov     [rsp + 16 + DF2R_DRAFT_PROBS], rax
+    mov     rax, [r12 + JSVA_DRAFT_IDS]
+    mov     [rsp + 16 + DF2R_DRAFT_IDS], rax
+    lea     rax, [rsp + 96]
+    mov     [rsp + 16 + DF2R_TARGET_PROBS], rax
+    mov     rax, [r12 + JSVA_TARGET_IDS]
+    mov     [rsp + 16 + DF2R_TARGET_IDS], rax
+    mov     rax, [r12 + JSVA_RNG]
+    mov     [rsp + 16 + DF2R_RNG], rax
+    mov     rax, [r12 + JSVA_OUT_COMMITTED]
+    mov     [rsp + 16 + DF2R_OUT_COMMITTED], rax
+    mov     eax, [rsp + 736]
+    mov     [rsp + 16 + DF2R_B], eax
+    mov     dword [rsp + 16 + DF2R_K], 20
+    mov     rcx, [r12 + JSVA_CFG]
+    movss   xmm0, [rcx + SCFG_TEMPERATURE]
+    xorps   xmm1, xmm1
+    mov     eax, 1
+    ucomiss xmm0, xmm1
+    jbe     .jsvr_gset
+    xor     eax, eax
+.jsvr_gset:
+    mov     [rsp + 16 + DF2R_GREEDY_FLAG], eax
+    mov     dword [rsp + 16 + DF2R_PAD], 0
+    mov     qword [rsp + 16 + DF2R_RESERVED], 0
+    lea     rdi, [rsp + 16]
+    call    pr7_df2_reject_sample
+    test    eax, eax
+    jle     .jsvr_err
+    mov     [rsp + 740], eax
+
+    ; Mark ONLY the a_s committed tokens in pres when requested
+    cmp     dword [r12 + JSVA_MARK_COMMIT], 0
+    je      .jsvr_ok
+    cmp     qword [r12 + JSVA_PRES], 0
+    je      .jsvr_ok
+    xor     ebx, ebx
+.jsvr_mk_lp:
+    cmp     ebx, [rsp + 740]
+    jge     .jsvr_ok
+    mov     rax, [r12 + JSVA_OUT_COMMITTED]
+    mov     esi, [rax + rbx*4]
+    mov     rdi, [r12 + JSVA_PRES]
+    call    pr7_presence_mark
+    inc     ebx
+    jmp     .jsvr_mk_lp
+
+.jsvr_ok:
+    mov     eax, [rsp + 740]
+    jmp     .jsvr_ret
+.jsvr_err:
+    mov     eax, -1
+.jsvr_ret:
+    add     rsp, 760
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+%endif ; SAMPLER_X86_INC
+
 %ifndef JSPEC_PURE_ONLY
 
 section .rodata
@@ -572,6 +1029,18 @@ g_df2_ms_p2a_ring_qmd:  resq 2
 g_df2_ms_swa_s1_qmd:    resq (2 * 5)        ; [rank * 5 + layer]
 alignb 64
 g_df2_ms_stage:         resb PBT_DF2_MS_META_BYTES ; 26 KiB CPU-cached staging blasted to BAR1 WC
+alignb 64
+g_jspec_samp_active:    resd JSPEC_MAX_SLOTS       ; 0 = greedy fast path, 1 = per-slot sampling active
+alignb 64
+g_jspec_samp_cfg:       resb (JSPEC_MAX_SLOTS * 32) ; 4 x 32 B Pr7SamplerCfg
+alignb 64
+g_jspec_samp_rng:       resb (JSPEC_MAX_SLOTS * 16) ; 4 x 16 B Pr7RngState
+alignb 64
+g_jspec_draft_probs:    resd (JSPEC_MAX_SLOTS * JSPEC_DRAFT_SLOT_ELEMS) ; 4 x 7 x 20 f32 = 2240 B
+alignb 64
+g_jspec_draft_ids:      resd (JSPEC_MAX_SLOTS * JSPEC_DRAFT_SLOT_ELEMS) ; 4 x 7 x 20 u32 = 2240 B
+alignb 64
+g_jspec_samp_pres:      resb (JSPEC_MAX_SLOTS * JSPEC_PRES_BYTES)       ; 4 x 31,040 B = 124,160 B host RAM (0 B VRAM!)
 
 section .text
 
@@ -982,12 +1451,14 @@ q38_jspec_init:
     cmp     r12d, 2
     jl      .jsi_al_lp
 
-    ; Zero metadata table
+    ; Zero metadata table & per-slot sampler flags
     cld
     lea     rdi, [rel g_jspec_meta]
     xor     eax, eax
     mov     rcx, (JSPEC_MAX_SLOTS * JSPEC_META_SIZE) / 8
     rep     stosq
+    mov     qword [rel g_jspec_samp_active + 0], 0
+    mov     qword [rel g_jspec_samp_active + 8], 0
     mov     [rel g_jspec_max_slots], r13d
     mov     qword [rel g_df2_ms_cache_key], 0
     mov     dword [rel g_df2_ms_last_bctx], 0
@@ -1098,6 +1569,8 @@ q38_jspec_shutdown:
 .jss_done:
     mov     dword [rel g_jspec_inited], 0
     mov     dword [rel g_jspec_max_slots], 0
+    mov     qword [rel g_jspec_samp_active + 0], 0
+    mov     qword [rel g_jspec_samp_active + 8], 0
     mov     qword [rel g_jspec_slab_bytes], 0
     mov     qword [rel g_df2_ms_cache_key], 0
     mov     dword [rel g_df2_ms_last_bctx], 0
@@ -1378,7 +1851,7 @@ q38_jspec_step:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 120                        ; 6*8 + 8 + 120 = 176 (16B aligned)
+    sub     rsp, 232                        ; 6*8 + 8 + 232 = 288 (16B aligned)
 
     cmp     dword [rel g_jspec_inited], 0
     je      .jst_err
@@ -1394,6 +1867,24 @@ q38_jspec_step:
     test    eax, eax
     js      .jst_err
     mov     [rsp + 20], eax                 ; b_tot
+
+    ; Determine whether ANY active slot in this batch requires probabilistic sampling / presence_penalty
+    xor     ecx, ecx                        ; any_samp = 0
+    xor     ebx, ebx
+    mov     r8, [rsp + 0]
+    lea     r9, [rel g_jspec_samp_active]
+.jst_chk_samp:
+    cmp     ebx, [rsp + 16]
+    jae     .jst_chk_samp_dn
+    mov     eax, [r8 + rbx*4]
+    or      ecx, [r9 + rax*4]
+    inc     ebx
+    jmp     .jst_chk_samp
+.jst_chk_samp_dn:
+    xor     eax, eax
+    test    ecx, ecx
+    setnz   al
+    mov     [rsp + 68], eax                 ; any_samp (0 = all-greedy fast path, 1 = Top-20 merge)
 
     ; Phase A: DFlash2 draft across active slots (reads previous step taps)
     call    sys_clock_ns
@@ -1503,6 +1994,9 @@ q38_jspec_step:
     test    rax, rax
     js      .jst_err_unbind
 
+    lea     rcx, [rel g_jspec_samp_active]
+    cmp     dword [rcx + r12*4], 0
+    jne     .jst_full_samp_drf
     cld
     mov     rsi, [rel g_dev + G_CTRL_VA]
     add     rsi, CTRL_DF2_VERIFY_OFF
@@ -1510,6 +2004,64 @@ q38_jspec_step:
     lea     rdi, [rdi + r14*4]
     mov     ecx, r13d
     rep     movsd
+    jmp     .jst_full_clr_ctx
+
+.jst_full_samp_drf:
+    ; Single-slot serial fallback with sampling: DMA GPU 0 merged Top-16 -> CTRL_DF2_T16_{VAL,ID}_OFF
+    xor     edi, edi
+    call    gpu_set_active
+    mov     rdi, [rel g_dev + G_CTRL_VA]
+    add     rdi, CTRL_DF2_T16_VAL_OFF
+    mov     rsi, [rel g_dev + G_ACT_VA]
+    add     rsi, DF2_LOGITS_OFF
+    mov     edx, 448
+    call    gpu_dma_copy
+    mov     rdi, [rel g_dev + G_CTRL_VA]
+    add     rdi, CTRL_DF2_T16_ID_OFF
+    mov     rsi, [rel g_dev + G_ACT_VA]
+    add     rsi, (DF2_LOGITS_OFF + 0x1000)
+    mov     edx, 448
+    call    gpu_dma_copy
+    lfence
+    mov     rax, [rel g_dev + G_CTRL_VA]
+    lea     rcx, [rax + CTRL_DF2_T16_VAL_OFF]
+    mov     [rsp + 72 + JSDA_T16_VAL], rcx
+    lea     rcx, [rax + CTRL_DF2_T16_ID_OFF]
+    mov     [rsp + 72 + JSDA_T16_ID], rcx
+    mov     eax, r12d
+    shl     eax, 5
+    lea     rcx, [rel g_jspec_samp_cfg]
+    add     rcx, rax
+    mov     [rsp + 72 + JSDA_CFG], rcx
+    mov     eax, r12d
+    shl     eax, 4
+    lea     rcx, [rel g_jspec_samp_rng]
+    add     rcx, rax
+    mov     [rsp + 72 + JSDA_RNG], rcx
+    mov     rax, r12
+    imul    rax, JSPEC_PRES_BYTES
+    lea     rcx, [rel g_jspec_samp_pres]
+    add     rcx, rax
+    mov     [rsp + 72 + JSDA_PRES], rcx
+    lea     rcx, [rel g_jspec_packed_toks]
+    lea     rcx, [rcx + r14*4]
+    mov     [rsp + 72 + JSDA_OUT_VIDS], rcx
+    mov     rax, r12
+    imul    rax, JSPEC_DRAFT_SLOT_BYTES
+    lea     rcx, [rel g_jspec_draft_probs]
+    add     rcx, rax
+    mov     [rsp + 72 + JSDA_OUT_PROBS], rcx
+    lea     rcx, [rel g_jspec_draft_ids]
+    add     rcx, rax
+    mov     [rsp + 72 + JSDA_OUT_IDS], rcx
+    lea     eax, [r13d - 1]
+    mov     [rsp + 72 + JSDA_N_STEPS], eax
+    mov     eax, [r15 + JSPEC_META_ANCHOR]
+    mov     [rsp + 72 + JSDA_ANCHOR], eax
+    lea     rdi, [rsp + 72]
+    call    jspec_sample_draft_block
+
+.jst_full_clr_ctx:
     mov     dword [r15 + JSPEC_META_N_CTX], 0
 
 .jst_drf_nx:
@@ -1556,6 +2108,8 @@ q38_jspec_step:
     mov     [rsp + 40], rax
 
     ; Phase B: Single joint BN=16 speculative verify pass (reads 27B weights ONCE)
+    mov     eax, [rsp + 68]
+    mov     [rel g_pbt_want_t20], eax
     mov     dword [rel g_jspec_build_mode], 1
     mov     rdi, [rsp + 0]
     lea     rsi, [rel g_jspec_packed_toks]
@@ -1564,6 +2118,7 @@ q38_jspec_step:
     lea     r8,  [rel g_jspec_target_toks]
     call    q38_batch_forward_ragged
     mov     dword [rel g_jspec_build_mode], 0
+    mov     dword [rel g_pbt_want_t20], 0
     test    eax, eax
     js      .jst_err
 
@@ -1571,7 +2126,7 @@ q38_jspec_step:
     sub     rax, [rsp + 40]
     add     [rel g_jspec_verify_ns], rax
 
-    ; Phase C: Independent per-slot greedy acceptance + post-verify commit
+    ; Phase C: Independent per-slot greedy OR probabilistic rejection acceptance + commit
     mov     dword [rsp + 64], 0
     xor     ebx, ebx
 .jst_acc_lp:
@@ -1583,6 +2138,17 @@ q38_jspec_step:
     mov     r13d, [rax + rbx*4]             ; r_s
     mov     r14d, [rsp + 48 + rbx*4]        ; row_off
 
+    ; Compute out_dst = out_acc_toks + ebx * 8 * 4 B -> r15
+    mov     r15, [rsp + 24]
+    mov     eax, ebx
+    shl     eax, 5
+    add     r15, rax
+
+    lea     rcx, [rel g_jspec_samp_active]
+    cmp     dword [rcx + r12*4], 0
+    jne     .jst_acc_samp
+
+    ; Greedy slot fast path (100% bit-exact!)
     lea     rdi, [rel g_jspec_packed_toks]
     lea     rdi, [rdi + r14*4]
     lea     rsi, [rel g_jspec_target_toks]
@@ -1592,17 +2158,62 @@ q38_jspec_step:
     call    jspec_greedy_accept_u32
     mov     ebp, eax                        ; a_s (1..r_s)
 
-    mov     rax, [rsp + 32]
-    mov     [rax + rbx*4], ebp
     cld
     lea     rsi, [rel g_jspec_target_toks]
     lea     rsi, [rsi + r14*4]
-    mov     rdi, [rsp + 24]
-    mov     eax, ebx
-    shl     eax, 5                          ; i * 8 * 4 B
-    add     rdi, rax
+    mov     rdi, r15
     mov     ecx, ebp
     rep     movsd
+    jmp     .jst_acc_commit
+
+.jst_acc_samp:
+    ; Sampled slot lossless Leviathan/Chen rejection sampling (+ presence_penalty)
+    lea     rax, [rel g_jspec_packed_toks]
+    lea     rax, [rax + r14*4]
+    mov     [rsp + 144 + JSVA_VERIFY_IDS], rax
+    mov     rax, r12
+    imul    rax, JSPEC_DRAFT_SLOT_BYTES
+    lea     rcx, [rel g_jspec_draft_probs]
+    add     rcx, rax
+    mov     [rsp + 144 + JSVA_DRAFT_PROBS], rcx
+    lea     rcx, [rel g_jspec_draft_ids]
+    add     rcx, rax
+    mov     [rsp + 144 + JSVA_DRAFT_IDS], rcx
+    mov     eax, r14d
+    imul    eax, 80                         ; row_off * 20 * 4 B
+    lea     rcx, [rel g_pbt_merged_t20_val]
+    add     rcx, rax
+    mov     [rsp + 144 + JSVA_TARGET_VALS], rcx
+    lea     rcx, [rel g_pbt_merged_t20_id]
+    add     rcx, rax
+    mov     [rsp + 144 + JSVA_TARGET_IDS], rcx
+    mov     eax, r12d
+    shl     eax, 5
+    lea     rcx, [rel g_jspec_samp_cfg]
+    add     rcx, rax
+    mov     [rsp + 144 + JSVA_CFG], rcx
+    mov     eax, r12d
+    shl     eax, 4
+    lea     rcx, [rel g_jspec_samp_rng]
+    add     rcx, rax
+    mov     [rsp + 144 + JSVA_RNG], rcx
+    mov     rax, r12
+    imul    rax, JSPEC_PRES_BYTES
+    lea     rcx, [rel g_jspec_samp_pres]
+    add     rcx, rax
+    mov     [rsp + 144 + JSVA_PRES], rcx
+    mov     [rsp + 144 + JSVA_OUT_COMMITTED], r15
+    mov     [rsp + 144 + JSVA_R_S], r13d
+    mov     dword [rsp + 144 + JSVA_MARK_COMMIT], 1
+    lea     rdi, [rsp + 144]
+    call    jspec_verify_reject_slot
+    test    eax, eax
+    jle     .jst_err
+    mov     ebp, eax                        ; a_s (1..r_s)
+
+.jst_acc_commit:
+    mov     rax, [rsp + 32]
+    mov     [rax + rbx*4], ebp
 
     mov     eax, r12d
     shl     eax, 5
@@ -1611,9 +2222,8 @@ q38_jspec_step:
     lea     rsi, [rel g_pbt_slot_pos]
     lea     rsi, [rsi + r12*4]
     mov     edx, ebp
-    lea     rax, [rel g_jspec_target_toks]
-    lea     ecx, [r14d + ebp - 1]
-    mov     ecx, [rax + rcx*4]              ; new anchor = target_toks[row_off + a_s - 1]
+    lea     eax, [ebp - 1]
+    mov     ecx, [r15 + rax*4]              ; new anchor = out_acc_toks[i][a_s - 1]
     mov     r8d, r14d
     call    jspec_commit_slot_meta
 
@@ -1634,7 +2244,7 @@ q38_jspec_step:
 .jst_err:
     mov     eax, -1
 .jst_ret:
-    add     rsp, 120
+    add     rsp, 232
     pop     r15
     pop     r14
     pop     r13
@@ -2039,6 +2649,7 @@ q38_run_bench_joint_spec:
     imul    eax, [rsp + 4]
     mov     [rel g_pbt_cache_btot], eax
     mov     dword [rel g_pbt_cache_jspec], 1
+    mov     dword [rel g_pbt_cache_t20], 0
     mov     dword [rel g_pbt_cache_valid], 1
 
     ; 4. Timed joint speculative decode loop until all U slots reach n_gen
@@ -2675,7 +3286,8 @@ jspec_df2_ms_emit_vfp6_gemm:
     pop     rbx
     ret
 
-; jspec_df2_ms_build_graph(edi = u_draft, esi = has_ctx, edx = n_mask, ecx = m_base) -> eax = 0 / -1
+; jspec_df2_ms_build_graph(edi = u_draft, esi = has_ctx, edx = n_mask, ecx = m_base,
+;                          r8d = any_samp) -> eax = 0 / -1
 ;   Builds BOTH ranks' batched multi-slot DFlash2 draft graphs into PBT_DF2_MS_QMD_OFF.
 jspec_df2_ms_build_graph:
     push    rbx
@@ -2689,6 +3301,7 @@ jspec_df2_ms_build_graph:
     mov     [rsp + 4],  esi                 ; has_ctx (0/1)
     mov     [rsp + 8],  edx                 ; n_mask  (1..16)
     mov     [rsp + 12], ecx                 ; m_base  (16384 / 32768 / 124160)
+    mov     [rsp + 20], r8d                 ; any_samp (0/1 -> mirror GPU 0 Top-16 to G_CTRL_VA)
     shl     edi, 3
     mov     [rsp + 16], edi                 ; B_blk = 8 * u_draft (16 / 24 / 32)
     mov     dword [rel g_df2_ms_ovf], 0
@@ -3578,9 +4191,19 @@ jspec_df2_ms_build_graph:
 .jmb_ord_ok:
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + DF2MS_UNARY_OFF]
+    lea     r11, [rcx + DF2MS_CAND_ID_OFF]
+    test    r13d, r13d
+    jnz     .jmb_t16_out_ok
+    cmp     dword [rsp + 20], 0
+    je      .jmb_t16_out_ok
+    ; Sampled/mixed batch on GPU 0: write merged Top-16 directly to host-coherent G_CTRL_VA (0 extra DMA!)
+    mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
+    mov     rcx, [r12 + G_CTRL_VA]
+    lea     r8, [rcx + CTRL_PBT_DF2_T16_VAL_OFF]
+    lea     r11, [rcx + CTRL_PBT_DF2_T16_ID_OFF]
+.jmb_t16_out_ok:
     mov     [rdx + 0x160], r8
-    lea     r8, [rcx + DF2MS_CAND_ID_OFF]
-    mov     [rdx + 0x168], r8
+    mov     [rdx + 0x168], r11
     lea     r8, [r9  + PEER_DF2_Q19_T16_VAL_OFF]
     mov     [rdx + 0x170], r8
     lea     r8, [r9  + PEER_DF2_Q19_T16_ID_OFF]
@@ -3655,9 +4278,15 @@ jspec_df2_ms_build_graph:
     mov     [rdx + 0x160], r8               ; [u_draft * 8] u32 (<= 128 B <= 256 B free)
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + DF2MS_UNARY_OFF]
+    lea     r9, [rcx + DF2MS_CAND_ID_OFF]
+    cmp     dword [rsp + 20], 0
+    je      .jmb_sw_src_ok
+    mov     r10, [r12 + G_CTRL_VA]
+    lea     r8, [r10 + CTRL_PBT_DF2_T16_VAL_OFF]
+    lea     r9, [r10 + CTRL_PBT_DF2_T16_ID_OFF]
+.jmb_sw_src_ok:
     mov     [rdx + 0x168], r8
-    lea     r8, [rcx + DF2MS_CAND_ID_OFF]
-    mov     [rdx + 0x170], r8
+    mov     [rdx + 0x170], r9
     lea     r8, [rcx + ACT_SK_OFF]
     mov     [rdx + 0x178], r8               ; [DF2_SELH_SK, n_mask, 256] f32
     mov     r8, [rel df2_gpu_sel_pred]
@@ -3741,7 +4370,7 @@ jspec_try_batched_draft:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 136                        ; 6*8 + 8 + 136 = 192 (16B aligned)
+    sub     rsp, 216                        ; 6*8 + 8 + 216 = 272 (16B aligned)
     ; Stack layout:
     ;   [rsp+0]   slot_ids ptr      [rsp+8]   r_per_slot ptr
     ;   [rsp+16]  row_offs ptr      [rsp+24]  n_active (u32)
@@ -3751,6 +4380,8 @@ jspec_try_batched_draft:
     ;   [rsp+52]  has_lut (u32)     [rsp+56]  draft_sids[4] (16 B)
     ;   [rsp+72]  draft_rs[4] (16 B)[rsp+88]  draft_roffs[4] (16 B)
     ;   [rsp+104] ctx_sids[16] (16 B u8)
+    ;   [rsp+120] any_samp (u32)    [rsp+124] cur_mask_off (u32)
+    ;   [rsp+128..199] JSpecDraftArgs (72 B)
     mov     [rsp + 0],  rdi
     mov     [rsp + 8],  rsi
     mov     [rsp + 16], rcx
@@ -3796,6 +4427,7 @@ jspec_try_batched_draft:
     xor     r11d, r11d                      ; b_ctx
     xor     r12d, r12d                      ; max_ctx_len
     xor     r13d, r13d                      ; ingested_mask
+    mov     dword [rsp + 120], 0            ; any_samp = 0
     xor     ebx, ebx
 .jtb_scan:
     cmp     ebx, [rsp + 24]
@@ -3826,6 +4458,11 @@ jspec_try_batched_draft:
     mov     rax, [rsp + 16]
     mov     eax, [rax + rbx*4]
     mov     [rsp + 88 + r9*4], eax          ; draft_roffs[u]
+    lea     rax, [rel g_jspec_samp_active]
+    cmp     dword [rax + rbp*4], 0
+    je      .jtb_sc_nosamp
+    mov     dword [rsp + 120], 1
+.jtb_sc_nosamp:
     lea     eax, [r14d - 1]
     add     r10d, eax
     mov     eax, [r15 + JSPEC_META_CTX_LEN]
@@ -3892,6 +4529,10 @@ jspec_try_batched_draft:
     je      .jtb_ck_no1b
     or      eax, (1 << 6)
 .jtb_ck_no1b:
+    cmp     dword [rsp + 120], 0
+    je      .jtb_ck_nosamp
+    or      eax, (1 << 7)
+.jtb_ck_nosamp:
     mov     ecx, [rsp + 32]
     shl     ecx, 8
     or      eax, ecx
@@ -3908,6 +4549,7 @@ jspec_try_batched_draft:
     ; esi already = has_ctx
     mov     edx, [rsp + 32]
     mov     ecx, [rsp + 40]
+    mov     r8d, [rsp + 120]                ; any_samp
     call    jspec_df2_ms_build_graph
     test    eax, eax
     js      .jtb_fb                         ; fail-closed fallback on overflow
@@ -4199,27 +4841,88 @@ jspec_try_batched_draft:
 .jtb_w1_ok:
     lfence
 
-    ; Copy drafted verify_ids[u*8 .. u*8+r_u-1] -> g_jspec_packed_toks[row_off_u]
-    cld
-    mov     r8, [rel g_dev + G_CTRL_VA]
-    add     r8, CTRL_DF2_VERIFY_OFF
-    lea     r9, [rel g_jspec_packed_toks]
+    ; Populate g_jspec_packed_toks[row_off_u] per drafted slot:
+    ;   greedy slot  -> exact copy from CTRL_DF2_VERIFY_OFF[u*8 .. +r_u-1]
+    ;   sampled slot -> pr7_sample_top20 per step from CTRL_PBT_DF2_T16_{VAL,ID}_OFF
+    mov     dword [rsp + 124], 0            ; cur_mask_off = 0
     xor     ebx, ebx
 .jtb_cp_lp:
     cmp     ebx, [rsp + 28]
     jae     .jtb_r1_lp_init
+    mov     r12d, [rsp + 56 + rbx*4]        ; sid
+    mov     r13d, [rsp + 72 + rbx*4]        ; r_u
+    mov     r14d, [rsp + 88 + rbx*4]        ; row_off_u
+    lea     rax, [rel g_jspec_samp_active]
+    cmp     dword [rax + r12*4], 0
+    jne     .jtb_cp_samp
+
+    cld
+    mov     r8, [rel g_dev + G_CTRL_VA]
+    add     r8, CTRL_DF2_VERIFY_OFF
     mov     eax, ebx
     shl     eax, 5                          ; u * 8 * 4 B
     lea     rsi, [r8 + rax]
-    mov     eax, [rsp + 88 + rbx*4]         ; draft_roffs[u]
-    lea     rdi, [r9 + rax*4]
-    mov     ecx, [rsp + 72 + rbx*4]         ; draft_rs[u]
+    lea     r9, [rel g_jspec_packed_toks]
+    lea     rdi, [r9 + r14*4]
+    mov     ecx, r13d
     rep     movsd
+    jmp     .jtb_cp_nx
+
+.jtb_cp_samp:
+    mov     r15d, [rsp + 124]
+    shl     r15d, 6                         ; cur_mask_off * 16 * 4 B
+    mov     rax, [rel g_dev + G_CTRL_VA]
+    lea     rcx, [rax + CTRL_PBT_DF2_T16_VAL_OFF]
+    add     rcx, r15
+    mov     [rsp + 128 + JSDA_T16_VAL], rcx
+    lea     rcx, [rax + CTRL_PBT_DF2_T16_ID_OFF]
+    add     rcx, r15
+    mov     [rsp + 128 + JSDA_T16_ID], rcx
+    mov     eax, r12d
+    shl     eax, 5
+    lea     rcx, [rel g_jspec_samp_cfg]
+    add     rcx, rax
+    mov     [rsp + 128 + JSDA_CFG], rcx
+    mov     eax, r12d
+    shl     eax, 4
+    lea     rcx, [rel g_jspec_samp_rng]
+    add     rcx, rax
+    mov     [rsp + 128 + JSDA_RNG], rcx
+    mov     rax, r12
+    imul    rax, JSPEC_PRES_BYTES
+    lea     rcx, [rel g_jspec_samp_pres]
+    add     rcx, rax
+    mov     [rsp + 128 + JSDA_PRES], rcx
+    lea     rcx, [rel g_jspec_packed_toks]
+    lea     rcx, [rcx + r14*4]
+    mov     [rsp + 128 + JSDA_OUT_VIDS], rcx
+    mov     rax, r12
+    imul    rax, JSPEC_DRAFT_SLOT_BYTES
+    lea     rcx, [rel g_jspec_draft_probs]
+    add     rcx, rax
+    mov     [rsp + 128 + JSDA_OUT_PROBS], rcx
+    lea     rcx, [rel g_jspec_draft_ids]
+    add     rcx, rax
+    mov     [rsp + 128 + JSDA_OUT_IDS], rcx
+    lea     eax, [r13d - 1]
+    mov     [rsp + 128 + JSDA_N_STEPS], eax
+    mov     eax, r12d
+    shl     eax, 5
+    lea     rcx, [rel g_jspec_meta]
+    mov     eax, [rcx + rax + JSPEC_META_ANCHOR]
+    mov     [rsp + 128 + JSDA_ANCHOR], eax
+    lea     rdi, [rsp + 128]
+    call    jspec_sample_draft_block
+
+.jtb_cp_nx:
+    lea     eax, [r13d - 1]
+    add     [rsp + 124], eax
     inc     ebx
     jmp     .jtb_cp_lp
 
 .jtb_r1_lp_init:
     ; Fill anchor token for any active slot with r_s == 1
+    lea     r9, [rel g_jspec_packed_toks]
     xor     ebx, ebx
 .jtb_r1_lp:
     cmp     ebx, [rsp + 24]
@@ -4264,7 +4967,7 @@ jspec_try_batched_draft:
 .jtb_err:
     mov     eax, -1
 .jtb_ret:
-    add     rsp, 136
+    add     rsp, 216
     pop     r15
     pop     r14
     pop     r13
@@ -4380,6 +5083,29 @@ q38_jspec_deactivate_slot:
     mov     [r12 + 8], rax
     mov     [r12 + 16], rax
     mov     [r12 + 24], rax
+    lea     rcx, [rel g_jspec_samp_active]
+    mov     edx, [rcx + rbx*4]
+    mov     dword [rcx + rbx*4], 0
+    mov     ecx, ebx
+    shl     ecx, 5
+    lea     rdi, [rel g_jspec_samp_cfg]
+    mov     [rdi + rcx + 0], rax
+    mov     [rdi + rcx + 8], rax
+    mov     [rdi + rcx + 16], rax
+    mov     [rdi + rcx + 24], rax
+    mov     ecx, ebx
+    shl     ecx, 4
+    lea     rdi, [rel g_jspec_samp_rng]
+    mov     [rdi + rcx + 0], rax
+    mov     [rdi + rcx + 8], rax
+    test    edx, edx
+    jz      .jdas_done
+    mov     rax, rbx
+    imul    rax, JSPEC_PRES_BYTES
+    lea     rdi, [rel g_jspec_samp_pres]
+    add     rdi, rax
+    call    pr7_presence_reset
+.jdas_done:
     mov     eax, r13d
     pop     r13
     pop     r12
@@ -4575,8 +5301,10 @@ q38_jspec_init_ragged_slot:
     ret
 
 ; q38_jspec_prefill_ragged_chunk(edi = slot_id, rsi = toks_ptr, edx = chunk_len_1_to_8,
-;                                ecx = ingest_ring) -> eax = last_next_tok / -1
+;                                ecx = ingest_ring, r8d = is_final_chunk) -> eax = last_next_tok / -1
 ;   Advances slot_id in-place by chunk_len (1..8) tokens without disturbing Slot 0.
+;   When is_final_chunk != 0 and slot_id has sampling active, runs Top-20 merge tail
+;   and samples Token 1 via pr7_sample_top20 using slot_id's exact config/RNG/presence.
 ;   Caller must have drained other active slots' pending taps via q38_jspec_drain_all_taps().
 q38_jspec_prefill_ragged_chunk:
     push    rbx
@@ -4585,7 +5313,15 @@ q38_jspec_prefill_ragged_chunk:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 56                         ; 6*8 + 8 + 56 = 112 (16B aligned)
+    ; Frame: 6*8 + 8 + 72 = 128 B (16B aligned).
+    ;   [rsp+0]      outgoing 7th arg (out_probs=NULL) for pr7_sample_top20
+    ;   [rsp+8]      u32 slot_id
+    ;   [rsp+12]     u32 chunk_len
+    ;   [rsp+16]     u32 old_pos
+    ;   [rsp+20]     u32 last_next_tok
+    ;   [rsp+24]     u32 want_samp
+    ;   [rsp+32..63] u32 tmp_toks[8]
+    sub     rsp, 72
     cmp     dword [rel g_jspec_inited], 0
     je      .jprc_err
     cmp     edi, [rel g_jspec_max_slots]
@@ -4601,26 +5337,68 @@ q38_jspec_prefill_ragged_chunk:
     mov     r13, rsi                        ; toks_ptr
     mov     r14d, edx                       ; chunk_len (1..8)
     mov     r15d, ecx                       ; ingest_ring
-    mov     [rsp + 0], r12d
-    mov     [rsp + 4], r14d
+    mov     [rsp + 8], r12d
+    mov     [rsp + 12], r14d
     lea     rax, [rel g_pbt_slot_pos]
     mov     ebp, [rax + r12*4]              ; old_pos
-    mov     [rsp + 8], ebp
+    mov     [rsp + 16], ebp
 
+    xor     eax, eax
+    test    r8d, r8d
+    jz      .jprc_ws_st
+    lea     r9, [rel g_jspec_samp_active]
+    cmp     dword [r9 + r12*4], 0
+    je      .jprc_ws_st
+    mov     eax, 1
+.jprc_ws_st:
+    mov     [rsp + 24], eax
+    mov     [rel g_pbt_want_t20], eax
     mov     dword [rel g_jspec_build_mode], 1
-    lea     rdi, [rsp + 0]
+    lea     rdi, [rsp + 8]
     mov     rsi, r13
-    lea     rdx, [rsp + 4]
+    lea     rdx, [rsp + 12]
     mov     ecx, 1
-    lea     r8,  [rsp + 16]
+    lea     r8,  [rsp + 32]
     call    q38_batch_forward_ragged
     mov     dword [rel g_jspec_build_mode], 0
+    mov     dword [rel g_pbt_want_t20], 0
     test    eax, eax
     js      .jprc_err
 
+    cmp     dword [rsp + 24], 0
+    jne     .jprc_samp_t1
     lea     eax, [r14d - 1]
-    mov     ebx, [rsp + 16 + rax*4]         ; last_next_tok
-    mov     [rsp + 12], ebx
+    mov     ebx, [rsp + 32 + rax*4]         ; greedy last_next_tok
+    jmp     .jprc_t1_ok
+
+.jprc_samp_t1:
+    lea     eax, [r14d - 1]
+    imul    eax, eax, 80                    ; (chunk_len - 1) * 20 * 4 B
+    lea     rdi, [rel g_pbt_merged_t20_val]
+    add     rdi, rax
+    lea     rsi, [rel g_pbt_merged_t20_id]
+    add     rsi, rax
+    mov     edx, 20
+    mov     ecx, r12d
+    shl     ecx, 5
+    lea     r10, [rel g_jspec_samp_cfg]
+    lea     rcx, [r10 + rcx]
+    mov     r8d, r12d
+    shl     r8d, 4
+    lea     r10, [rel g_jspec_samp_rng]
+    lea     r8,  [r10 + r8]
+    mov     r9, r12
+    imul    r9, JSPEC_PRES_BYTES
+    lea     r10, [rel g_jspec_samp_pres]
+    add     r9, r10
+    mov     qword [rsp + 0], 0              ; 7th arg out_probs = NULL
+    call    pr7_sample_top20
+    test    eax, eax
+    js      .jprc_err
+    mov     ebx, eax
+
+.jprc_t1_ok:
+    mov     [rsp + 20], ebx
 
     mov     eax, r12d
     shl     eax, 5
@@ -4640,7 +5418,7 @@ q38_jspec_prefill_ragged_chunk:
     call    q38_jspec_bind_df2_slot
     xor     edi, edi
     mov     esi, r14d
-    mov     edx, [rsp + 8]
+    mov     edx, [rsp + 16]
     call    q38_df2_ingest_tap_slice
     mov     rbx, rax
     xor     edi, edi
@@ -4653,18 +5431,153 @@ q38_jspec_prefill_ragged_chunk:
     shl     eax, 5
     lea     rcx, [rel g_jspec_meta]
     mov     dword [rcx + rax + JSPEC_META_N_CTX], 0
-    mov     eax, [rsp + 12]
+    mov     eax, [rsp + 20]
     jmp     .jprc_ret
 .jprc_err:
     mov     eax, -1
 .jprc_ret:
-    add     rsp, 56
+    add     rsp, 72
     pop     r15
     pop     r14
     pop     r13
     pop     r12
     pop     rbp
     pop     rbx
+    ret
+
+; q38_jspec_config_slot_sampler(edi = slot_id, rsi = const Pr7SamplerCfg *cfg, edx = wants_samp)
+;   Binds per-slot sampling configuration, seeds independent slot RNG, and zeroes
+;   slot presence bitset (no-op on 31 KiB bitset when wants_samp == 0!).
+q38_jspec_config_slot_sampler:
+    push    rbx
+    push    r12
+    push    r13                             ; 3*8 + 8 = 32 (16B aligned)
+    cmp     edi, JSPEC_MAX_SLOTS
+    jae     .jcss_ret
+    mov     ebx, edi
+    mov     r12, rsi
+    xor     r13d, r13d
+    test    edx, edx
+    setnz   r13b
+    lea     rax, [rel g_jspec_samp_active]
+    mov     [rax + rbx*4], r13d
+    test    r12, r12
+    jz      .jcss_chk_on
+    mov     ecx, ebx
+    shl     ecx, 5
+    lea     rdi, [rel g_jspec_samp_cfg]
+    add     rdi, rcx
+    mov     rax, [r12 + 0]
+    mov     [rdi + 0], rax
+    mov     rax, [r12 + 8]
+    mov     [rdi + 8], rax
+    mov     rax, [r12 + 16]
+    mov     [rdi + 16], rax
+    mov     rax, [r12 + 24]
+    mov     [rdi + 24], rax
+.jcss_chk_on:
+    test    r13d, r13d
+    jz      .jcss_ret
+    mov     eax, ebx
+    shl     eax, 4
+    lea     rdi, [rel g_jspec_samp_rng]
+    add     rdi, rax
+    xor     esi, esi
+    test    r12, r12
+    jz      .jcss_do_seed
+    mov     rsi, [r12 + SCFG_SEED]
+.jcss_do_seed:
+    call    pr7_rng_seed
+    mov     rax, rbx
+    imul    rax, JSPEC_PRES_BYTES
+    lea     rdi, [rel g_jspec_samp_pres]
+    add     rdi, rax
+    call    pr7_presence_reset
+.jcss_ret:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; q38_jspec_stage0_prep_sampler(edi = slot_id) -> eax (0 = greedy, 1 = sampling armed)
+;   Prepares global g_sampling_active / g_sampler_cfg / g_req_rng / g_presence_bitset
+;   for the final STAGE0 prefill chunk producing Token 1 via q38_forward_batch.
+q38_jspec_stage0_prep_sampler:
+    push    rbx                             ; 1*8 + 8 = 16 (16B aligned)
+    cmp     edi, JSPEC_MAX_SLOTS
+    jae     .jsp_off
+    mov     ebx, edi
+    lea     rax, [rel g_jspec_samp_active]
+    cmp     dword [rax + rbx*4], 0
+    je      .jsp_off
+    mov     ecx, ebx
+    shl     ecx, 5
+    lea     rsi, [rel g_jspec_samp_cfg]
+    add     rsi, rcx
+    lea     rdi, [rel g_sampler_cfg]
+    mov     rax, [rsi + 0]
+    mov     [rdi + 0], rax
+    mov     rax, [rsi + 8]
+    mov     [rdi + 8], rax
+    mov     rax, [rsi + 16]
+    mov     [rdi + 16], rax
+    mov     rax, [rsi + 24]
+    mov     [rdi + 24], rax
+    mov     ecx, ebx
+    shl     ecx, 4
+    lea     rsi, [rel g_jspec_samp_rng]
+    add     rsi, rcx
+    mov     rax, [rsi + 0]
+    mov     [rel g_req_rng + 0], rax
+    mov     rax, [rsi + 8]
+    mov     [rel g_req_rng + 8], rax
+    lea     rdi, [rel g_presence_bitset]
+    call    pr7_presence_reset
+    mov     dword [rel g_sampling_active], 1
+    mov     eax, 1
+    pop     rbx
+    ret
+.jsp_off:
+    mov     dword [rel g_sampling_active], 0
+    xor     eax, eax
+    pop     rbx
+    ret
+
+; q38_jspec_stage0_finish_sampler(edi = slot_id)
+;   Disables global g_sampling_active and saves updated g_req_rng back to slot_id.
+q38_jspec_stage0_finish_sampler:
+    mov     dword [rel g_sampling_active], 0
+    cmp     edi, JSPEC_MAX_SLOTS
+    jae     .jsf_ret
+    lea     rax, [rel g_jspec_samp_active]
+    cmp     dword [rax + rdi*4], 0
+    je      .jsf_ret
+    mov     ecx, edi
+    shl     ecx, 4
+    lea     rdx, [rel g_jspec_samp_rng]
+    mov     rax, [rel g_req_rng + 0]
+    mov     [rdx + rcx + 0], rax
+    mov     rax, [rel g_req_rng + 8]
+    mov     [rdx + rcx + 8], rax
+.jsf_ret:
+    ret
+
+; q38_jspec_note_slot_token(edi = slot_id, esi = tok_id)
+;   Marks one committed output token (e.g. Token 1 after prefill) in slot_id's presence bitset.
+q38_jspec_note_slot_token:
+    sub     rsp, 8                          ; 8 + 8 = 16 (16B aligned)
+    cmp     edi, JSPEC_MAX_SLOTS
+    jae     .jnt_ret
+    lea     rax, [rel g_jspec_samp_active]
+    cmp     dword [rax + rdi*4], 0
+    je      .jnt_ret
+    mov     eax, edi
+    imul    rax, JSPEC_PRES_BYTES
+    lea     rdi, [rel g_jspec_samp_pres]
+    add     rdi, rax
+    call    pr7_presence_mark
+.jnt_ret:
+    add     rsp, 8
     ret
 
 %endif ; !JSPEC_PURE_ONLY

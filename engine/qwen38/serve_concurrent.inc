@@ -10,12 +10,13 @@
 ;
 ;   Key properties:
 ;     - Default --serve-slots 1 never enters this file (100% unchanged path).
-;     - Greedy text-only requests (temperature == 0, presence_penalty == 0,
-;       no image_url) execute concurrently across up to U GPU slots.
-;     - Non-greedy (temperature > 0, incl. omitted default 0.7f),
-;       presence_penalty != 0, and multimodal image_url requests drain active
-;       greedy slots and run on the exact lossless single-slot handler
-;       (serve_handle_one_request) with starvation-free alternation.
+;     - Both greedy (temperature == 0, presence_penalty == 0) AND sampled
+;       (temperature > 0, top_p, top_k, presence_penalty != 0, seed) text-only
+;       requests execute concurrently across up to U GPU slots (with exact
+;       untouched greedy fast path when all active slots in a wave are greedy!).
+;     - Multimodal image_url requests drain active slots and run on the exact
+;       lossless single-slot handler (serve_handle_one_request) with
+;       starvation-free alternation.
 ;     - Proportional-fair quantum scheduler balances chunked prefill against
 ;       joint speculative decode with hard wait-streak ceilings (no starvation
 ;       of new arrivals OR active SSE streams).
@@ -97,11 +98,26 @@
 %define HREQ_PROMPT_LEN             24
 %define HREQ_MAX_TOKENS             44
 %define HREQ_TEMPERATURE            48
+%define HREQ_TOP_P                  52
+%define HREQ_TOP_K                  56
+%define HREQ_SEED                   64
 %define HREQ_REQ_ID_NUM             132
 %define HREQ_RAW_BODY_PTR           136
 %define HREQ_RAW_BODY_LEN           144
 %define HREQ_PRESENCE_PENALTY       152
 %define HREQ_SIZE                   160
+%endif
+%ifndef HTTP_REQF_HAS_SEED
+%define HTTP_REQF_HAS_SEED          (1 << 3)
+%endif
+%ifndef SCFG_SIZE
+%define SCFG_TEMPERATURE            0
+%define SCFG_TOP_P                  4
+%define SCFG_TOP_K                  8
+%define SCFG_PRESENCE_PENALTY       12
+%define SCFG_SEED                   16
+%define SCFG_FLAGS                  24
+%define SCFG_SIZE                   32
 %endif
 %ifndef PFX_INVALID_ID
 %define PFX_INVALID_ID              0xFFFFFFFF
@@ -203,7 +219,7 @@
 %define SCX_SIZE                    6912
 
 global srv_parse_serve_slots_strict, srv_jspec_width_for_active
-global srv_req_needs_isolation
+global srv_req_needs_isolation, srv_req_wants_sampling
 global srv_ce_gate_init, srv_ce_gate_should_yield, srv_ce_gate_note_offload_wait
 global srv_ce_gate_admit_peer, srv_ce_gate_admit_offload
 global srv_pf_weight_scaled
@@ -214,6 +230,9 @@ global srv_conc_iso_push, srv_conc_iso_pop
 global srv_sched_select_action, srv_conc_format_health_json
 
 section .rodata
+align 4
+sc_f32_neg2:        dd 0xc0000000
+sc_f32_pos2:        dd 0x40000000
 align 8
 sc_h_j1:            db '{"status":"ok","active_slots":', 0
 sc_h_j2:            db ',"max_slots":', 0
@@ -270,30 +289,76 @@ srv_jspec_width_for_active:
 
 ; i32 srv_req_needs_isolation(const HttpParsedReq *req [rdi], u32 is_multimodal [esi])
 ;   -> eax = 1 if request MUST drain & execute on lossless single-slot handler,
-;            0 if eligible for concurrent greedy joint speculative verify.
-;   Matches serve_runtime.inc sampling activation identically:
-;     isolated iff is_multimodal != 0
-;               OR temperature > 0.0f
-;               OR (!isnan(presence_penalty) && presence_penalty != 0.0f).
+;            0 if eligible for concurrent multi-slot joint speculative verify.
+;   Both greedy (T=0) and sampled (T>0, top_p, top_k, presence_penalty, seed)
+;   text-only requests execute concurrently; ONLY multimodal image_url (or NULL)
+;   drains to isolated single-slot.
 srv_req_needs_isolation:
     test    esi, esi
     jnz     .srni_yes
     test    rdi, rdi
     jz      .srni_yes
-    xorps   xmm1, xmm1
-    movss   xmm0, [rdi + HREQ_TEMPERATURE]
-    ucomiss xmm0, xmm1
-    ja      .srni_yes
-    movss   xmm2, [rdi + HREQ_PRESENCE_PENALTY]
-    ucomiss xmm2, xmm2
-    jp      .srni_no                        ; NaN presence_penalty treated as 0.0f
-    ucomiss xmm2, xmm1
-    jne     .srni_yes
-.srni_no:
     xor     eax, eax
     ret
 .srni_yes:
     mov     eax, 1
+    ret
+
+; i32 srv_req_wants_sampling(const HttpParsedReq *req [rdi], Pr7SamplerCfg *out_cfg_or_null [rsi],
+;                            u64 fallback_seed [rdx]) -> eax = 1 if sampling active else 0
+;   Matches serve_runtime.inc sampling activation & OpenAI presence_penalty clamping
+;   ([-2.0f, +2.0f], NaN -> 0.0f) identically!
+srv_req_wants_sampling:
+    test    rdi, rdi
+    jz      .srws_zero
+    movss   xmm0, [rdi + HREQ_TEMPERATURE]
+    movss   xmm1, [rdi + HREQ_TOP_P]
+    mov     ecx, [rdi + HREQ_TOP_K]
+    movss   xmm2, [rdi + HREQ_PRESENCE_PENALTY]
+    ucomiss xmm2, xmm2
+    jp      .srws_pp_z
+    maxss   xmm2, [rel sc_f32_neg2]
+    minss   xmm2, [rel sc_f32_pos2]
+    jmp     .srws_pp_ok
+.srws_pp_z:
+    xorps   xmm2, xmm2
+.srws_pp_ok:
+    xor     eax, eax
+    xorps   xmm3, xmm3
+    ucomiss xmm0, xmm3
+    ja      .srws_on
+    ucomiss xmm2, xmm3
+    jp      .srws_chk_out
+    je      .srws_chk_out
+.srws_on:
+    mov     eax, 1
+.srws_chk_out:
+    test    rsi, rsi
+    jz      .srws_ret
+    movss   [rsi + SCFG_TEMPERATURE], xmm0
+    movss   [rsi + SCFG_TOP_P], xmm1
+    mov     [rsi + SCFG_TOP_K], ecx
+    movss   [rsi + SCFG_PRESENCE_PENALTY], xmm2
+    mov     dword [rsi + SCFG_FLAGS], 0
+    mov     dword [rsi + 28], 0
+    test    eax, eax
+    jz      .srws_seed_z
+    test    dword [rdi + HREQ_FLAGS], HTTP_REQF_HAS_SEED
+    jz      .srws_seed_fb
+    mov     r8, [rdi + HREQ_SEED]
+    mov     [rsi + SCFG_SEED], r8
+    ret
+.srws_seed_fb:
+    mov     r8d, [rdi + HREQ_REQ_ID_NUM]
+    xor     r8, rdx
+    mov     [rsi + SCFG_SEED], r8
+    ret
+.srws_seed_z:
+    mov     qword [rsi + SCFG_SEED], 0
+    ret
+.srws_zero:
+    xor     eax, eax
+.srws_ret:
     ret
 
 ; ============================================================================
@@ -1159,6 +1224,8 @@ extern q38_jspec_get_slot_pos, q38_jspec_drain_all_taps, q38_jspec_deactivate_sl
 extern q38_jspec_zero_slot_ring, q38_jspec_copy_ring_from_slot0
 extern q38_jspec_finish_stage0_slot, q38_jspec_init_ragged_slot
 extern q38_jspec_prefill_ragged_chunk
+extern q38_jspec_config_slot_sampler, q38_jspec_stage0_prep_sampler
+extern q38_jspec_stage0_finish_sampler, q38_jspec_note_slot_token
 extern df2_supp_reset, df2_supp_note_tokens
 %endif
 
@@ -1638,7 +1705,7 @@ _sc_bind_slot_req:
     push    r12
     push    r13
     push    r14
-    sub     rsp, 16                         ; 5*8 + 8 + 16 = 64 (16B aligned)
+    sub     rsp, 48                         ; 5*8 + 8 + 48 = 96 (16B aligned; [16..47]=Pr7SamplerCfg)
     mov     r12, rdi                        ; ctx
     mov     ebx, esi                        ; slot_id
     mov     r13, rdx                        ; req*
@@ -1735,6 +1802,16 @@ _sc_bind_slot_req:
     call    sys_clock_ns
     mov     [rbp + SSL_ARRIVAL_NS], rax
 
+    ; Configure per-slot sampler (T=0 & pp=0 -> greedy fast path; T>0 or pp!=0 -> seeded RNG + clean presence set)
+    mov     rdi, r13
+    lea     rsi, [rsp + 16]
+    mov     rdx, rax
+    call    srv_req_wants_sampling
+    mov     edi, ebx
+    lea     rsi, [rsp + 16]
+    mov     edx, eax
+    call    q38_jspec_config_slot_sampler
+
     ; Reset FR-Spec supplemental table when transitioning idle -> active, note tokens
     cmp     dword [r12 + SCX_NEED_SUPP_RST], 0
     je      .scbs_note_toks
@@ -1752,7 +1829,7 @@ _sc_bind_slot_req:
     jbe     .scbs_ret
     mov     [r12 + SCX_STAT_PEAK_ACTIVE], rax
 .scbs_ret:
-    add     rsp, 16
+    add     rsp, 48
     pop     r14
     pop     r13
     pop     r12
@@ -2238,21 +2315,35 @@ _sc_exec_prefill:
     mov     eax, 8
 .scpf_s0_fwd:
     mov     [rsp + 20], eax                 ; ck
-    mov     dword [rel g_sampling_active], 0
-%ifdef HAVE_PF_SKIP_TAIL
     xor     ecx, ecx
     lea     edx, [ebx + eax]
     cmp     edx, r13d
     setl    cl
+    mov     [rsp + 28], ecx                 ; is_intermediate (1 = skip tail, 0 = final chunk)
+%ifdef HAVE_PF_SKIP_TAIL
     mov     [rel g_pf_skip_tail], ecx
 %endif
+    test    ecx, ecx
+    jz      .scpf_s0_final_sm
+    mov     dword [rel g_sampling_active], 0
+    jmp     .scpf_s0_call
+.scpf_s0_final_sm:
+    mov     edi, [rsp + 0]
+    call    q38_jspec_stage0_prep_sampler
+.scpf_s0_call:
     lea     rdi, [r14 + rbx*4]
-    mov     esi, eax
+    mov     esi, [rsp + 20]
     mov     edx, ebx
     call    q38_forward_batch
-    test    eax, eax
+    mov     r15d, eax
+    cmp     dword [rsp + 28], 0
+    jne     .scpf_s0_chk_err
+    mov     edi, [rsp + 0]
+    call    q38_jspec_stage0_finish_sampler
+.scpf_s0_chk_err:
+    test    r15d, r15d
     js      .scpf_gpu_err
-    mov     [rbp + SSL_ANCHOR_TOK], eax
+    mov     [rbp + SSL_ANCHOR_TOK], r15d
 
     ; Ingest final <= W=2048 prompt tokens into slot's private 5L DFlash2 KV ring
     cmp     dword [rbp + SSL_DF2_RING_OK], 0
@@ -2354,6 +2445,10 @@ _sc_exec_prefill:
     jle     .scpf_rag_call
     mov     ecx, 1
 .scpf_rag_call:
+    xor     r8d, r8d
+    lea     edx, [ebx + eax]
+    cmp     edx, r13d
+    setge   r8b                             ; is_final_chunk (1 on final prompt chunk -> sample Tok 1)
     mov     edi, [rsp + 0]
     lea     rsi, [r14 + rbx*4]
     mov     edx, eax
@@ -2440,6 +2535,9 @@ _sc_exec_prefill:
     jmp     .scpf_post_t1
 .scpf_emit_t1:
     mov     dword [rbp + SSL_N_GEN], 1
+    mov     edi, [rsp + 0]
+    mov     esi, [rbp + SSL_ANCHOR_TOK]
+    call    q38_jspec_note_slot_token
     mov     rdi, rbp
     mov     esi, [rbp + SSL_ANCHOR_TOK]
     call    _sc_emit_token
@@ -2803,8 +2901,8 @@ _sc_exec_decode:
     ret
 
 ; Internal: _sc_exec_isolated(rdi = SrvConcCtx*)
-;   Runs one drained non-greedy (T > 0 / presence_penalty != 0) or multimodal request
-;   via the exact lossless existing single-slot handler (serve_handle_one_request).
+;   Runs one drained multimodal image_url request via the exact lossless existing
+;   single-slot handler (serve_handle_one_request).
 _sc_exec_isolated:
     push    r12                             ; 1*8 + 8 = 16 (16B aligned)
     mov     r12, rdi
