@@ -9938,3 +9938,4 @@ section .text
 %include "spec_sass_mutate.inc"
 %include "spec_sass_judge.inc"
 %include "spec_sass_evolve.inc"
+%include "hw_sdc_runtime.inc"

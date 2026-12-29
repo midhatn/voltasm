@@ -32,6 +32,7 @@ extern g_kv_q8, g_kv_fp16_force, g_max_seq, g_rope_fp64, g_kv_fp16_valid_end
 extern g_kv_fp16q, g_kv_fp4_nope, g_kv_k8v4, g_bench_pr7, q38_run_bench_pr7
 extern g_no_b1_qmd_trim
 extern g_tp1_mode, g_n_ranks, g_gpu_index
+extern g_check_hw_enabled, g_check_hw_sec, g_check_hw_gb, g_check_hw_gb_explicit, hw_sdc_run_cli
 extern g_nvl_vault_slots, g_nvl_vault_full, g_bench_nvl_vault, q38_run_bench_nvlink_vault
 extern g_spec_swap_enabled, g_bench_spec_swap, q38_run_bench_spec_swap
 extern g_spec_sass_enabled, g_spec_sass_bench, g_spec_sass_tune_path, g_spec_sass_fault_step
@@ -81,7 +82,7 @@ extern q38_dump_gdn_state
 %endif
 
 section .rodata
-m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [--single-card] [--gpu N] [--nvlink-vault [1..64]] [--nvlink-vault-full] [--bench-nvlink-vault] [--spec-swap] [--bench-spec-swap] [--spec-sass] [--spec-sass-tune out.spatch] [--spec-sass-fault-step N] [--spec-sass-judge-rate K] [--spec-sass-min-gain BPS] [--spec-sass-duty PCT] [--spec-sass-strict-sse] [--bench-spec-sass] [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--serve-slots 1..4] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-k8v4|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--attn-dlsa [path.safetensors]] [--attn-dlsa-min-seq N] [--attn-dlsa-key-fmt fp16|int8] [--dlsa-sal-scale F] [--no-b1-qmd-trim] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|1bit|1bit-512|1bit-1k|off] [--sam] [--spec auto|sam] [--ev-tau|--no-ev-tau] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100]", 10, 0
+m_usage:    db "Usage: voltasm [-m] <model.gguf|diamond_dir> [--single-card] [--gpu N] [--nvlink-vault [1..64]] [--nvlink-vault-full] [--bench-nvlink-vault] [--spec-swap] [--bench-spec-swap] [--spec-sass] [--spec-sass-tune out.spatch] [--spec-sass-fault-step N] [--spec-sass-judge-rate K] [--spec-sass-min-gain BPS] [--spec-sass-duty PCT] [--spec-sass-strict-sse] [--bench-spec-sass] [-p prompt] [-n N] [--temp F] [--top-p F] [--top-k N] [--presence-penalty F] [--seed N] [--serve [host:port]] [--serve-slots 1..4] [--prefix-cache [MiB]] [--pc-evict-only] [--pc-min-tokens N] [--host-reserve-mib N] [--batch-max N] [--hgca] [--hgca-threads N] [--tp-asym auto|off] [--loop-adapter path.dloop|dir] [--loop-t 1..4] [--loop-cd off|hidden|logits] [--loop-omega F] [--loop-echolock on|off] [--loop-riccati on|off] [--loop-chase on|off] [--bench-loop] [--image path.ppm] [--mmproj path.gguf] [--dump-vision-emb path.bin] [--raw] [--tokens] [--dflash2 df2.gguf|dir] [--df2-retrieve [32k|16k|off]] [--kv-q8|--kv-k8v4|--kv-fp16q|--kv-fp4-nope|--kv-fp16] [--kv-v-center path.safetensors|--no-kv-v-center] [--attn-dlsa [path.safetensors]] [--attn-dlsa-min-seq N] [--attn-dlsa-key-fmt fp16|int8] [--dlsa-sal-scale F] [--no-b1-qmd-trim] [--max-seq N] [--rope-fp64] [--embed-host|--no-embed-host] [--frspec 32k|64k|1bit|1bit-512|1bit-1k|off] [--sam] [--spec auto|sam] [--ev-tau|--no-ev-tau] [--api-key secret] [--model-id name] [--prefill-think|--no-prefill-think] [--bench-pp B] [--bench-batch] [--bench-joint-spec [2..4]] [--bench-hgca] [--bench-v100] [--check-hw [sec] | --bench-sdc [sec]] [--check-hw-gb 1..14]", 10, 0
 m_fl_help:  db "--help", 0
 m_fl_h:     db "-h", 0
 m_def_p:    db "The capital of France is", 0
@@ -197,6 +198,12 @@ m_fl_bv100: db "--bench-v100", 0
 m_fl_bpr7:  db "--bench-pr7", 0
 m_fl_scard: db "--single-card", 0
 m_fl_gpu:   db "--gpu", 0
+m_fl_chkhw: db "--check-hw", 0
+m_fl_bsdc:  db "--bench-sdc", 0
+m_fl_chwgb: db "--check-hw-gb", 0
+m_err_chw_sec: db "[ERR] --check-hw / --bench-sdc: expected positive integer seconds in 1..86400", 10, 0
+m_err_chw_gb:  db "[ERR] --check-hw-gb: expected integer GiB in 1..14", 10, 0
+m_err_chw_req: db "[ERR] --check-hw-gb requires --check-hw or --bench-sdc", 10, 0
 m_fl_nvlv:  db "--nvlink-vault", 0
 m_fl_nvlvf: db "--nvlink-vault-full", 0
 m_fl_bnvlv: db "--bench-nvlink-vault", 0
@@ -381,6 +388,10 @@ _start:
     mov     dword [rel g_n_ranks], 2
     mov     dword [rel g_gpu_index], 0
     mov     dword [rel cfg_gpu_explicit], 0
+    mov     dword [rel g_check_hw_enabled], 0
+    mov     dword [rel g_check_hw_sec], 60
+    mov     dword [rel g_check_hw_gb], 12
+    mov     dword [rel g_check_hw_gb_explicit], 0
     mov     dword [rel g_nvl_vault_slots], 0
     mov     dword [rel g_nvl_vault_full], 0
     mov     dword [rel g_bench_nvl_vault], 0
@@ -1871,11 +1882,69 @@ _start:
     lea     rsi, [rel m_fl_bssass]
     call    str_eq
     test    rax, rax
-    jz      .chk_dump_fl
+    jz      .chk_hw_sdc_fl
     mov     dword [rel g_spec_sass_bench], 1
     mov     dword [rel g_spec_swap_enabled], 1
     mov     dword [rel g_ssj_enabled], 1
     jmp     .arg_next
+.chk_hw_sdc_fl:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_chkhw]
+    call    str_eq
+    test    rax, rax
+    jnz     .do_check_hw
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_bsdc]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_hw_gb_fl
+.do_check_hw:
+    mov     dword [rel g_check_hw_enabled], 1
+    mov     dword [rel g_check_hw_sec], 60
+    lea     rax, [rbx + 1]
+    cmp     rax, r12
+    jge     .arg_next
+    mov     rdi, [r13 + rax*8]
+    cmp     byte [rdi], '-'
+    je      .arg_next
+    call    main_parse_u64_strict
+    test    edx, edx
+    jz      .bad_chw_sec
+    cmp     rax, 1
+    jb      .bad_chw_sec
+    cmp     rax, 86400
+    ja      .bad_chw_sec
+    mov     [rel g_check_hw_sec], eax
+    inc     rbx
+    jmp     .arg_next
+.bad_chw_sec:
+    lea     rdi, [rel m_err_chw_sec]
+    call    sys_write_str
+    jmp     .die
+.chk_hw_gb_fl:
+    mov     rdi, r14
+    lea     rsi, [rel m_fl_chwgb]
+    call    str_eq
+    test    rax, rax
+    jz      .chk_dump_fl
+    inc     rbx
+    cmp     rbx, r12
+    jge     .bad_chw_gb
+    mov     rdi, [r13 + rbx*8]
+    call    main_parse_u64_strict
+    test    edx, edx
+    jz      .bad_chw_gb
+    cmp     rax, 1
+    jb      .bad_chw_gb
+    cmp     rax, 14
+    ja      .bad_chw_gb
+    mov     [rel g_check_hw_gb], eax
+    mov     dword [rel g_check_hw_gb_explicit], 1
+    jmp     .arg_next
+.bad_chw_gb:
+    lea     rdi, [rel m_err_chw_gb]
+    call    sys_write_str
+    jmp     .die
 .chk_dump_fl:
 %ifdef DUMP_DF2_TAPS
     mov     rdi, r14
@@ -1922,6 +1991,22 @@ _start:
     call    sys_write_str
     jmp     .die
 .gpu_req_ok:
+    ; Standalone pure-ASM hardware SDC & thermal soak (--check-hw / --bench-sdc, zero model needed!)
+    cmp     dword [rel g_check_hw_gb_explicit], 0
+    je      .chw_gb_req_ok
+    cmp     dword [rel g_check_hw_enabled], 0
+    jne     .chw_gb_req_ok
+    lea     rdi, [rel m_err_chw_req]
+    call    sys_write_str
+    jmp     .die
+.chw_gb_req_ok:
+    cmp     dword [rel g_check_hw_enabled], 0
+    je      .chw_mode_done
+    call    hw_sdc_run_cli
+    test    rax, rax
+    js      .die
+    jmp     .exit_ok
+.chw_mode_done:
     ; Early fail-closed validation for --nvlink-vault / --nvlink-vault-full / --bench-nvlink-vault
     ; Supported in BOTH TP=1 (--single-card peer vault) and TP=2 (rank-parallel local HBM2 vault).
     cmp     dword [rel g_nvl_vault_full], 0
