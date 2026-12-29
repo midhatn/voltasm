@@ -42,17 +42,23 @@ NVIDIA CUDA `13.x` removed Volta (`SM70`) support from `nvdisasm`.
 
 ---
 
-## `K4` `[documented]` — Benchmark Hardware Disclosure (ECC-Off HBM2 Clocks)
+## `K4` `[documented]` — Benchmark Hardware Disclosure (ECC-Off HBM2 Clocks & Thermal SDC Guard)
 
-All Dual Tesla V100-SXM2-16GB throughput numbers in [`BENCHMARKS.md`](BENCHMARKS.md) were
-recorded with ECC disabled and HBM2 clocks at `1,147 / 1,174 MHz` (`2,322.2 GB/s` measured
-aggregate read-only bandwidth) under the standard `300 W` VBIOS TDP cap.
+Dual Tesla V100-SXM2-16GB throughput numbers in [`BENCHMARKS.md`](BENCHMARKS.md) were
+recorded with ECC disabled under the standard `300 W` VBIOS TDP cap: `v0.1` (`11b6756`) and
+PRs `#67`–`#72` used `1,147 / 1,174 MHz` HBM2 (`2,322.2 GB/s` aggregate read-only bandwidth), while
+sustained `65 s` thermal-soak testing later exposed a marginal single-pin (bit-52 `0->1`) HBM2
+overclock SDC on GPU 1 at `1,174 MHz` (`Mem Temp >= 59 °C`), which dropped to **`0 / 61,968 GiB`**
+at `1,120 MHz` (`GPU 0 @ 1,147 MHz`: `0 / 178,080 GiB` across 3 consecutive soaks). PRs `#74`,
+`#75`, and the final cumulative sweep were recorded at error-free **`1,147 / 1,120 MHz`**.
 
 - **Impact:** Stock V100-SXM2 systems with ECC enabled and `877 MHz` HBM2 clocks will see
   memory-bandwidth-bound decode throughput (`B=1` and `DFlash2`) scale proportionally with
   effective HBM2 bandwidth, while compute-bound `pp512` prefill remains primarily limited by
   the `300 W` TDP clock ceiling. Relative speedups vs `llama.cpp` and `ik_llama.cpp` were
-  measured on the exact same machine under identical clocks.
+  measured on the exact same machine under identical clocks. Any V100 system can verify HBM2,
+  NVLink P2P, and `HMMA.884` stability under sustained thermal load directly with zero-CUDA
+  `./voltasm --check-hw 65` (PR `#75`).
 
 ---
 
@@ -83,14 +89,14 @@ implemented, isolated, and evaluated via thermally-balanced 6-sample `ABBA` on D
 
 Running `toolchain/sass.py verify --arch SM70 build/kernels_all_q38.o` reports **`0` errors**,
 **`23` advisory warnings** (down from `97` after dead-kernel pruning passes), and
-**`721` register-bank notes** (down from `1,453`) across `204` kernels / `110,176`
-instruction slots.
+**`721` register-bank notes** (down from `1,453`) across `208` kernels / `111,088`
+instruction slots (`+0` warnings/notes added by PR `#72` and PR `#75`).
 
 - **Cause:** `toolchain/hazards.py` performs conservative static fixpoint analysis without
   tracking predicate correlations or cross-iteration loop-entry barrier invariants in deeply
   double-buffered unrolled K-loops, and uses a conservative `24`-cycle tensor issue-window
   estimate (`TENSOR_LATENCY = 24`).
-- **Verification:** All `204` kernels pass `audit_sass_sm70.py` (`0` errors),
+- **Verification:** All `208` kernels pass `audit_sass_sm70.py` (`0` errors),
   `check_raw_sm70.py` (`0` CFG fixed-latency RAW errors, `0` CFG MIO addr/src WAR errors),
   and real Dual-V100 lossless text + vision + continuous-batching parity + `156.9 MiB` bitwise-deterministic GDN state checks.
   Refining predicate-correlated double-buffer tracking in `toolchain/hazards.py` to separate
@@ -146,8 +152,9 @@ instruction slots.
   existing `k_pr7_top20_merge_sm70` (`0` new SASS, `0 B` extra VRAM); multimodal `image_url`
   requests drain active slots and execute on the exact lossless single-slot handler with
   starvation-free alternation; (2) `--serve-slots 2..4` requires `V100-FP6-Diamond` +
-  `--dflash2` + default `Q8_0_64` KV and fails closed at startup if combined with `--df2-retrieve`,
-  `--loop-adapter`, `--kv-fp16`, `--kv-fp4-nope`, or `--bench-joint-spec`; (3) `GET /health`
+  `--dflash2` + `Q8_0_64` or `K8V4` (`--kv-k8v4`, PR `#74`) KV and fails closed at startup if
+  combined with `--df2-retrieve`, `--loop-adapter`, `--kv-fp16`, `--kv-fp4-nope`, `--attn-dlsa`,
+  `--single-card`, or `--bench-joint-spec`; (3) `GET /health`
   remains `{"status":"ok"}` so `engine/qwen38/http_openai.inc` stays untouched (`< 16 KiB`
   `.text`); (4) `--bench-batch` remains the benchmark harness for plain `B=2..16` batching,
   Sarathi, `TETRIS`, and `ReplaySSM` (`U > 4` HTTP dispatch is not wired).
@@ -188,7 +195,7 @@ instruction slots.
 
 ---
 
-## `K11` `[documented]` — Non-512-Aligned Warm-URC Chunk Boundaries & Opt-In `v2` / `FP4-NoPE` Modes
+## `K11` `[documented]` — Non-512-Aligned Warm-URC Chunk Boundaries, Active KV/Loop Guards & `TP=1` Scope
 
 - **Chunk-Boundary FP16 Accumulation on Warm Prefix-Cache Hits:** When a cached `<|im_end|>`
   checkpoint lands on an exact `512`-token prefill boundary (e.g., `cached_tokens = 1536`),
@@ -197,14 +204,57 @@ instruction slots.
   `cached_tokens = 2762`), FP16 chunkwise WY accumulation order differs by `~1e-5` (1 ULP) vs
   unsplit cold prefill, which can occasionally flip a near-tie greedy logit deep in a generation
   while remaining `100%` bit-exact deterministic across repeated runs (`run1 == run2`).
-- **Backward Compatibility & `v0.8.1` Fail-Closed Guards (`diamond-vfp6-v2` & `--kv-fp4-nope`):**
-  - Default checkpoints remain `diamond-vfp6-v1` (zero change for existing checkpoints).
-  - **`diamond-vfp6-v2` rejected on normal inference (`v0.8.1`):** Checkpoints tagged `diamond-vfp6-v2`
-    (`0x4800` scale-shifted `INT8 g=64` via `tools/vfp6_v2_codec.py`) are **rejected fail-closed at
-    normal inference launch** (`engine/qwen38/main.asm`) to prevent silent `128×` scale mis-decode by
-    `v1` production kernels; `v2` unpack is currently exercised only via `--bench-v100`.
-  - **`--loop-adapter --kv-fp4-nope` rejected fail-closed (`v0.8.1`):** Asymmetric `Q8-RoPE + FP4-NoPE`
-    KV (`--kv-fp4-nope`, unlocking `--max-seq 524288` on `2× V100-16GB`) is supported across `B=1..8`,
+- **Diamond Format Support & Active Fail-Closed Guards (`engine/qwen38/main.asm`):**
+  - **`diamond-vfp6-v2` live inference (`[closed]` in PR `#48`, `7eea961`):** The earlier `v0.8.1`
+    fail-closed guard rejecting `diamond-vfp6-v2` (`0x4800/-9.0h`, `scale_shift=128`) on normal
+    inference is **resolved**. `./voltasm` auto-detects and runs native live inference across
+    `diamond-vfp6-v1`, flagship `diamond-vfp6-v2` (`MidhatN/Qwen3.8-27B-V100-FP6-Diamond` `main`),
+    and compact `diamond-vfp6-v3` (`INT3 g=128` hybrid, `MidhatN/Qwen3.8-27B-V100-Diamond-v3`)
+    with zero overhead on existing `v1` checkpoints.
+  - **`--loop-adapter --kv-fp4-nope` rejected fail-closed:** Asymmetric `Q8-RoPE + FP4-NoPE` KV
+    (`--kv-fp4-nope`, unlocking `--max-seq 524288` on `2× V100-16GB`) is supported across `B=1..8`,
     `DFlash2`, and Hybrid URC, but combining `--loop-adapter` with `--kv-fp4-nope` is **rejected
     fail-closed at launch**; looped inference requires `Q8_0_64` (`--kv-q8`) or FP16 (`--kv-fp16`) KV.
+  - **`--kv-k8v4` multi-slot & Hybrid URC `kv_mode=3` scope (post-PR `#74`, `17febf9`):** Asymmetric
+    `Q8_0_64 K + centered FP4-E2M1 V` (`-23.53%` KV VRAM, `832 B/tok/layer/GPU`) supports
+    single-stream `B=1..8`, `DFlash2`, `--single-card`, multi-slot `--serve-slots 2..4`,
+    `--batch-max >= 2`, `--bench-batch`, `--bench-joint-spec` (`-256 MiB/GPU` at `U=4, 16K`), and
+    `--prefix-cache` (DDR4 Hybrid URC `kv_mode=3`, `53,248 B/blk/layer`, `851,968 B/blk/rank`, `64`
+    DMAs, isolated namespace salt), with Stage-1 per-slot K8V4 attention trading `-3.0%` greedy /
+    `-11.3%` mixed `T8` `16K` throughput for `-256 MiB/GPU` VRAM savings; fails closed at startup if
+    combined with `--loop-adapter`, `--hgca`/`--bench-hgca`, `--df2-retrieve`, or conflicting KV
+    flags (`--kv-q8`, `--kv-fp16q`, `--kv-fp4-nope`, `--kv-fp16`).
+  - **`--single-card` (`TP=1`) scope (post-PR `#69`, `6f29453`):** Supports Diamond safetensors
+    checkpoints and Diamond safetensors `--dflash2` drafters (`220.59 tok/s` mean on `Diamond v3` +
+    `dflash2/` at `14,789 / 0 MiB`, `128/128` bit-exact), all KV modes, solo `--serve`,
+    `--nvlink-vault`, and `--spec-sass`; fails closed on GGUF checkpoints/drafters, `--df2-retrieve`,
+    `--serve-slots 2..4`, `--batch-max >= 2`, `--bench-batch`, `--bench-joint-spec`, `--loop-adapter`,
+    `--hgca`, `--tp-asym`, `--image`/`--mmproj`, `--attn-dlsa`, `--prefix-cache`, and combining
+    `--dflash2` with `--spec-sass`.
+
+---
+
+## `K12` `[closed]` — `SM70` Emulator `MUFU` Transcendental Approximation (Resolved in PR `#71`, `b43b10e`)
+
+Prior to PR `#71`, `toolchain/emu_sm70.py` implemented the bit-accurate V100 `(2, 23, 0)` `HMMA.884`
+numerical model (`F32.F32`, `F16.F16`, and `F32.F16`) and single-rounded IEEE-754 `DFMA`/`FFMA`/`HFMA2`
+(`0 / 19,200` mismatches on live Tesla V100-SXM2-16GB, PR `#68`), while the seven `MUFU` SFU
+transcendentals still used idealized Python `math.*` approximations (including a radians-vs-cycles
+discrepancy on `SIN`/`COS`), producing the following mismatch rates vs live Tesla V100 silicon across
+`8,192` inputs per op:
+
+- `RCP`: `15.26%` · `RSQ`: `17.99%` · `EX2`: `30.51%` · `LG2`: `33.97%` · `SQRT`: `16.10%` ·
+  `COS`: `82.54%` · `SIN`: `99.82%`.
+
+**Resolution (PR `#71`, `b43b10e`):** Replaced idealized `math.*` for all seven Volta `SM70` FP32
+`MUFU` instructions (`RCP`, `RSQ`, `SQRT`, `EX2`, `LG2`, `SIN`, `COS`) with hardware-extracted
+piecewise-quadratic SFU ROM models sharing Volta's 15-bit truncated partial-product squarer `S15(v)`
+(`128` segments for `RCP`; `64` segments for `RSQ`/`SQRT` `r0`/`r1`, `EX2`, `LG2`, `SIN`/`COS`),
+exact FTZ and special-value semantics, turns-domain 25-bit `SIN`/`COS` phase reduction with quadrant
+mirroring, and exact IEEE-754 rounding modes on `FMUL` (covering `FMUL.RZ` PTX `sin`/`cos`
+prescaling). Verified exhaustively against live Tesla V100-SXM2-16GB (`SM 7.0`) silicon:
+**`0 / 38,654,705,664`** mismatches across all `2^32` FP32 inputs × `9` paths (`0 / 4,294,967,296`
+each for `RCP`, `EX2`, `LG2`, `SIN_RAW`, `COS_RAW`, `SIN_PTX`, `COS_PTX`, `RSQ`, `SQRT`, `4.065 s`
+total), **`0 / 921,600`** direct Python `emu_sm70` stratified cross-check (`102,400`/op), and
+**`65,536`** 1-bit fault-injection mismatches detected (`tests/test_emu_mufu_sm70.py`).
 

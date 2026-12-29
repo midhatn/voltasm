@@ -4,7 +4,173 @@ All notable milestones in `voltasm` are documented here. Every release builds as
 zero-libc, zero-CUDA static ELF64 executable (`nasm` + `ld` only) and passes strict
 128-bit SM70 instruction round-trip and static CFG hazard verification.
 
-## Unreleased — `--kv-fp4-nope` Value Centering, GV100 Guards, Recipes Playbook & Descriptive Filenames
+## Unreleased — Post-`v0.1` Upgrades (`TP=1` `DFlash2`, Mixed Sampled `--serve-slots 2..4`, Bit-Accurate V100 `HMMA.884` & `MUFU` ROMs, `DFlash2` Host-DMA Overlap, `BN=16` 3-Way ATT Fusion, Offline Emulator C99 Accelerator, Multi-Slot `--kv-k8v4` + URC `kv_mode=3`, Pure-ASM `--check-hw` & Docs Audit)
+
+Builds on locked `v0.1` (`11b6756`) with `+4` audited SM70 SASS kernels (`208` kernels, `40` modules,
+`111,088` instruction slots, `1,777,408 B` kernel `.rodata` SHA-256
+`90ebb11f67796d2b10c239c3b9f2113d67ac05b9bc238aea3bf73711dcbb2755`, `2,257,408 B` stripped static
+ELF `./voltasm`, `609` disjoint tests = `167` `test-core` + `442` strict `-W error` `emu-ci`):
+
+### Added
+- **Zero-CUDA Pure-ASM `--check-hw` / `--bench-sdc` Hardware Thermal-Soak & SDC Diagnostic (`ee3ed4e`, PR `#75`):**
+  - Tail-appends `3` audited SM70 SASS kernels (`engine/kernels/kernels_hw_sdc_sm70.asm`, `+480` slots,
+    `+7,680 B` `.rodata`, `0` errors/warnings/notes/SMEM bank conflicts, preserving byte-identical
+    `205`-kernel prefix `795337d6...`): `k_sdc_hbm_fill_sm70` (64-bit `IMAD.WIDE.U32` + `STG.E.128`),
+    `k_sdc_hbm_verify_sm70` (`LDG.E.EF.128.SYS` local/NVLink + `ATOMG.E.ADD` first-writer latch
+    `{off, exp, got, xor}`), and `k_sdc_hmma_soak_sm70` (`HMMA.884.F32.F32` thermal & golden-digest
+    stress).
+  - Adds pure x86-64 NASM standalone runtime (`engine/qwen38/hw_sdc_runtime.inc`) requiring zero
+    `-m <model>` and zero CUDA (`--check-hw [sec]` / `--bench-sdc [sec]` in `1..86400`, default `60`;
+    `--check-hw-gb 1..14`, default `12` with auto-step-down), enforcing a mandatory fail-closed bit-52
+    (`0x0010000000000000`) HBM2 fault-injection self-test and `HMMA.884` golden digest
+    (`0x2d59a676acac99a8`) check across Dual-V100 (`TP=2` HBM2 + bidirectional NVLink P2P + `HMMA.884`)
+    and `--single-card [--gpu N]` (`TP=1`), plus `tests/test_hw_sdc_sm70.py` (`+11` `emu-ci` tests
+    including GV100 reserved-register headroom enforcement).
+  - Verified via CUDA `12.9.2` `nvdisasm` (`208/208` kernels, `0` errors) and live Dual-V100
+    (`1,147/1,120 MHz`, `rc=0`): `--check-hw 65` (`12.0 GiB/GPU`) verified **`GPU0=17,376.0 GiB`**,
+    **`GPU1=17,376.0 GiB`**, **`NVLink=1,448.0 GiB`**, **`HMMA=1,448 waves`**, **`errors=0`**;
+    single-card `5 s` GPU 0 (`1,632.0 GiB`, `136` waves) and GPU 1 `4 GiB` (`752.0 GiB`, `188` waves)
+    passed with `errors=0`.
+- **Stage-1 Multi-Slot `--kv-k8v4` Serving & DDR4 Hybrid URC `kv_mode=3` (`17febf9`, PR `#74`):**
+  - Unblocks `--kv-k8v4` (`832 B/tok/layer/GPU`, `-23.53%` KV VRAM vs `Q8_0_64`) across
+    `--serve-slots 2..4`, `--batch-max >= 2`, `--bench-batch`, `--bench-joint-spec`, and
+    `--prefix-cache` (URC `kv_mode=3`, `53,248 B/blk/layer`, `851,968 B/blk/rank`, `64` DMAs =
+    `2,336 B <= 12 KiB` PB, isolated namespace salt via `pfx_mix_kv_salt`) with `0` new SM70 SASS
+    kernels (byte-identical `.rodata`), keeping `--loop-adapter`, `--hgca`, `--df2-retrieve`, and
+    conflicting KV flags rejected fail-closed (`+4` tests across `test-core` & `emu-ci`).
+  - Verified live on Dual-V100 (`1,147/1,120 MHz`, **`9/9` suites PASS**): `T7` K8V4 `4K/16K/novc`
+    hit **`496.17` / `493.91` / `520.24 tok/s`** (all **`512/512 flush=4/4 PASS`**), `T8` `16K` saved
+    exact **`-256 MiB/GPU`** (`13,889/13,887` vs `14,145/14,143 MiB`; Stage-1 per-slot K8V4 attention
+    at `398.54` greedy / `321.53` mixed, Slot 0 bit-exact), `T9` K8V4 hit `724.54 tok/s` (`B=16`) /
+    `618.05` (Sarathi) / `20.62 ms` (`TETRIS`, `100%` bit-exact), and URC `kv_mode=3` hit **`5.29×`
+    TTFT** (`764.94 -> 144.73 ms`, `2,225/2,259` cached, `cold == warm` bit-exact `fb204d8f4245a417`,
+    User B `0` cached).
+- **Optional Portable C99 Offline `SM70` Emulator Accelerator & Parallel `make emu-ci` (`1ebfb73`, PR `#73`):**
+  - Adds strictly offline ISO C99 accelerator `toolchain/_emu_sm70_fast.c` (`make emu-c`,
+    `-std=c99 -O3 -shared -fPIC -Wall -Wextra -Werror -lm`, `0` C in `engine/`, `0 B` ELF/`.rodata`
+    delta) wired into `toolchain/emu_sm70.py` via `ctypes` with automatic pure-Python fallback
+    (`VOLTASM_EMU_PURE_PY=1`, missing `$(CC)`, or `Sm70Emulator`/`GlobalMemory` subclasses), plus
+    parallel `EMU_CI_JOBS` execution in `Makefile` (`-W error` per file) and `tests/test_emu_c_accel.py`
+    (`+9` differential bit-exact tests covering `HMMA.884`, all `7` `MUFU` ops, `DFMA`/`FFMA`/`HFMA2`,
+    traps, cooperative `_step_warp`, subclass hooks, and real ELF kernels; UBSan `0` UB).
+  - Cuts live GitHub Actions `ubuntu-24.04` CI wall time **`18.2×`** (`38m18s` on PR `#71` / `30m34s`
+    on PR `#72` → **`2m6s`** on PR `#73`) while achieving up to **`137.3×`** single-CTA kernel
+    emulation speedup (`216.20 ms -> 1.57 ms` on `k_gemm_f16_64x64_sm70`) and `26.5×–38.5×` on heavy
+    unit test suites with `100%` bit-exact parity.
+- **Fused 3-Way `V100-FP6` ATT `Q/K/V` `BN=16` Multi-Projection Kernel (`5eb213a`, PR `#72`):**
+  - Adds `k_gemv_bn16_vfp6_bm32_multi_sm70` (`+1` kernel, `+432` SM70 slots, `+6,912 B` `.rodata`,
+    `MaxR=R77`, `regs=80`, `smem=0x4000`, `0` hazards/notes/bank conflicts) and wires it into
+    `pbt_build_graph` across all `16` full-attention layers for `B_tot <= 16`, fusing `att_q (6144)` +
+    `att_k (512)` + `att_v (512)` into one `224`-CTA launch (`<= 240` CTAs/wave on `80` V100 SMs,
+    `-32` QMDs/step, `0 MiB/GPU` VRAM Δ, byte-identical `204`-kernel prefix `977916ef...`), plus
+    expanded `tests/test_bn16_fused.py` coverage (`+1` test) and `-DBN16_NO_MULTI` / `-DBN16_LEGACY`
+    fallbacks.
+  - Verified live via CUDA `12.9.2` `nvdisasm` (`205` kernels, `110,608` slots, `0` errors) and
+    interleaved Dual-V100 `ABBA` (`6c700ce` vs `c0029ac`, `0 MiB/GPU` VRAM Δ): `T7` verify
+    **`16.135 ms`** (`-2.36%`, `B1` `512/512 PASS` **`442.72 tok/s`** `+2.09%`; `B2` encountered
+    pre-existing shared-engine `Q8_0_64` `slot=2 idx=12` non-determinism tracked separately),
+    `T8a` greedy **`428.31 tok/s`** (`+0.66%`, `4/4` bit-exact), `T8b` mixed `351.80 tok/s` (`-0.02%`
+    vs matched `A1`, `4/4` bit-exact), `T9 B=8` **`502.05 tok/s`** (`+2.24%`), `T9 B=16` **`892.71 tok/s`**
+    (`17.925 ms`, `+2.00%`), `TETRIS` **`18.570 ms`** (`-2.34%`), and `T2`/`T3`/`S2` bit-exact
+    zero-regression.
+- **Bit-Exact Volta `SM70` `MUFU` SFU ROM Models & `FMUL` Rounding Modes (`b43b10e`, PR `#71`):**
+  - Replaces idealized `math.*` approximations for all `7` Volta `SM70` FP32 `MUFU` instructions
+    (`RCP`, `RSQ`, `SQRT`, `EX2`, `LG2`, `SIN`, `COS`) in `toolchain/emu_sm70.py` with hardware-extracted
+    piecewise-quadratic SFU ROM models sharing Volta's 15-bit truncated squarer `S15(v)` (`128` segments
+    for `RCP`; `64` segments for `RSQ`/`SQRT` `r0`/`r1`, `EX2`, `LG2`, `SIN`/`COS`), exact FTZ and
+    special-value semantics, turns-domain 25-bit `SIN`/`COS` phase reduction with quadrant mirroring,
+    and IEEE-754 rounding modes on `FMUL` (`FMUL.RZ` PTX prescaling), plus `tests/test_emu_mufu_sm70.py`
+    (`+9` tests in `EMU_CI_TESTS`, `0 B` ELF/SASS/VRAM Δ).
+  - Verified exhaustively against live Tesla V100-SXM2-16GB (`SM 7.0`) silicon: **`0 / 38,654,705,664`**
+    mismatches across all `2^32` FP32 inputs × `9` paths (`0 / 4,294,967,296` each for `RCP`, `EX2`,
+    `LG2`, `SIN_RAW`, `COS_RAW`, `SIN_PTX`, `COS_PTX`, `RSQ`, `SQRT`, `4.065 s` total), **`0 / 921,600`**
+    direct Python stratified cross-check (`102,400`/op), and **`65,536`** 1-bit fault-injection
+    mismatches detected (closing `K12`).
+- **`DFlash2` Host-DMA Overlap, Zero-D2H Top-16 Mirror, CPU `t20` Remap & Odd-`B` `ev_tau` (`c0029ac`, PR `#70`):**
+  - Overlaps dual-GPU Async CE H2D DMAs (and Far-KV RoPE piggyback) + BAR1 WC readbacks, mirrors GPU 0
+    Top-16 draft outputs directly to `G_CTRL_VA[0]` (eliminating serial `448 B` D2H copies), delta-caches
+    speculative QMD patches, moves `t20` `perm_lut` remap onto CPU (`-1` QMD/step on sampled decode),
+    and unlocks odd + even verify widths `B in {2..8}` in `ev_tau_select_b` with `0 B` SASS/VRAM Δ.
+  - Verified live via interleaved `ABBA` on Dual-V100 (`100%` bit-exact across `7/7` suites): `T8a`
+    greedy SSE **`426.98 tok/s`** (`+1.05%` vs `422.55`, mean TTFT `398.81 -> 390.12 ms`), `T8b` mixed
+    **`362.59 tok/s`** (`+0.25%`, TTFT `403.12 ms`), `T5` sampled **`218.62 tok/s`** (`+0.45%`,
+    `avg_B 6.62 -> 6.41`), `T6` `9.8K` **`215.39 tok/s`** (`+0.25%`, `DF2` QMDs `623 -> 622`), `T3`
+    **`301.20 tok/s`**, `T4` **`247.45 tok/s`**, `S2` **`220.36 tok/s`**.
+- **Zero-SASS Single-Card `TP=1` `DFlash2` Speculative Decoding (`6f29453`, PR `#69`):**
+  - Wires co-quantized Diamond safetensors 5-layer `DFlash2` + `--frspec 1bit` into `--single-card`
+    `TP=1` (`engine/qwen38/tp1_engine.inc`, `dflash2_runtime.inc`, `df2_safetensors.inc`, `main.asm`)
+    with `0` new SASS kernels and `0 MiB` peer-GPU footprint.
+  - Verified live on `1× Tesla V100-SXM2-16GB` (`Qwen3.8-27B-V100-Diamond-v3` + `dflash2/`):
+    **`220.59 tok/s`** mean (`221.20` peak, `tau=5.52`, `14,789 / 0 MiB`, **`4.33×`** over `50.91 tok/s`
+    `B=1`, **`128/128` bit-exact**); `TP=2` control suites (`T2` `77.66`, `T3` `301.03`, `T4` `247.44`)
+    show `0.00%` regression.
+- **Zero-SASS Sampled Decoding (`T > 0`) in `--serve-slots 2..4` (`406b058`, PR `#67`):**
+  - Unblocks concurrent text-only `temperature > 0`, `top_p`, `top_k`, `presence_penalty`, and `seed`
+    requests alongside greedy (`T = 0`) slots in `--serve-slots 2..4` using per-slot `Pr7RngState` +
+    seen-token bitsets (`~126.5 KiB` host `.bss`, `0 B` GPU VRAM, `0` new SASS) and existing
+    `k_pr7_top20_merge_sm70` while keeping the all-greedy fast path untouched.
+  - Verified live on Dual-V100 (`4 × 128` tok SSE, `13,599 / 13,597 MiB` VRAM): mixed `1× T=0 + 3× T=0.7, pp=0.5`
+    aggregate jumps **`194.58 -> 361.70 tok/s` (`+85.89%` / `1.86×`)**, mean TTFT drops **`1,175.31 -> 405.00 ms`
+    (`-65.54%`)**, tail TTFT drops **`2,210.61 -> 405.47 ms` (`-81.66%`)**, all-greedy holds `422.55 tok/s`
+    (`+0.72%`), and Slot 0 (`T=0`) matches all-greedy bit-exact (`5a7bdcf010353e89`).
+- **Bit-Accurate Volta `V100` `(2, 23, 0)` `HMMA.884` & Exact Single-Rounded `DFMA`/`FFMA`/`HFMA2` (`58e3b9f`, PR `#68`):**
+  - Upgrades `toolchain/emu_sm70.py` `HMMA.884` (`F32.F32`, `F16.F16`, and unlocked mixed `F32.F16`)
+    from idealized FP64 late-`c` RNE to the exact V100 `N_FMA=4` denormalized `(2, 23, 0)` accumulator
+    model (plus single-rounded IEEE-754 RNE `DFMA`/`FFMA`/`HFMA2` with `.SAT` and illegal `F16.F32`
+    rejection).
+  - Verified live on Tesla V100-SXM2-16GB: **`0 / 19,200`** mismatches (`0/6,400` each across `F32.F32`,
+    `F16.F16`, `F32.F16` vs `3,381/6,400` and `3,288/6,400` previously), `0/64` layout, `0/16` `-0.0`,
+    `0/10` 2-subnormal, and `0` `DFMA`/`FFMA`/`HFMA2` mismatches.
+- **Docs & Hygiene Audit (`docs/v0.1-upgrade-audit`):**
+  - Fixed stale `129,280-slot` help string in `Makefile` → `111,088-slot`, updated `K4` (ECC-off clock
+    & thermal SDC disclosure), `K7` (`208` kernels / `111,088` slots), `K9`/`K11` (`diamond-vfp6-v2`
+    resolved in PR `#48`, `--kv-k8v4` multi-slot + URC `kv_mode=3` in PR `#74`, `--single-card`
+    guards), and `K12` (`MUFU` closed in PR `#71`) in `docs/KNOWN_ISSUES.md`, added verified
+    `--single-card --dflash2 --frspec 1bit`, `--serve-slots 4` mixed sampled, `TP=2`
+    `--nvlink-vault 8`, `--kv-k8v4` multi-slot + URC `kv_mode=3`, and standalone `--check-hw` /
+    `--bench-sdc` recipes in `docs/RECIPES.md`, added locked `v0.1` → upgraded benchmark tables
+    covering all merged post-`v0.1` PRs (`#67`–`#75`) plus the final clock-normalized `1,147/1,120 MHz`
+    cumulative verification sweep (`ee3ed4e` vs `v0.1`: `T7` `+1.65%`, `T9 B=16` `+2.18%`, `TETRIS`
+    `-4.03%`, `S2` `220.74 tok/s` [`4.34×`], `T8b` `362.94 tok/s`, `K8V4` `-256 MiB/GPU` & `5.25×`
+    URC TTFT, `--check-hw 15` `0` errors) in `docs/BENCHMARKS.md`, and synced `README.md` ELF size
+    (`2,257,408 B`), kernel/module/slot counts (`208` / `40` / `111,088`), test counts (`609`),
+    `make emu-c`, and CLI flags.
+
+---
+
+## `v0.1` (`11b6756`) — Diamond `v2`/`v3`, Native FA2/`K8V4`/`D-LSA`/`FR-Spec 1-Bit`, Single-Card `TP=1`, Concurrent Serving & Mind-Git Vault
+
+Milestone locking `voltasm v0.1` (`11b6756`, `2,220,664 B` ELF, `39` kernel modules, `204` SM70
+kernels, `110,176` slots, `1,762,816 B` kernel `.rodata`, zero allowlist across all 3 static auditors):
+
+### Added & Improved (PRs `#16`–`#66`)
+- **Native Diamond `v2` (`0x4800/-9.0h`, PR `#48`) & Compact `v3` (`INT3 g=128` hybrid, PRs `#52`, `#55`, `#56`, `#57`):**
+  Zero-overhead auto-detected live inference across `v1`, flagship `v2`, and single-card `16 GiB` `v3`
+  with `--single-card [--gpu N]` (`TP=1`, `0`-ULP bit-exact vs `TP=2`, `50.91 tok/s` `B=1` in `12,994 / 0 MiB`).
+- **Native Long-Context FA2, `HMMA.884` Verify, `--kv-k8v4`, `--attn-dlsa` & `--frspec 1bit` (PRs `#26`, `#28`, `#30`, `#31`, `#34`, `#35`, `#47`, `#51`, `#53`, `#54`):**
+  Native chunked `Q8_0_64`/`FP4-NoPE` FA2 prefill (`2,720.8` / `2,214.3 tok/s` at `16K`/`32K`),
+  single-pass `HMMA.884` verify & GQA-4 SWA `DFlash2` attention, `--kv-k8v4` (`-23.53%` KV VRAM,
+  `-1,024 MiB/GPU` @ `256K` alloc), `--attn-dlsa` (`128K` `+30.0%` `B=1` / `+21.4%` `DF2`, `188/188` needles),
+  and lossless multilingual `--frspec 1bit` `lm_head` shortlist (`default 1k`, `+78 MiB/GPU`).
+- **Concurrent Multi-Slot `--serve-slots 2..4`, Batched Multi-Slot Kernels & `BN=16` Scaling (PRs `#17`–`#23`, `#27`, `#38`–`#45`, `#50`):**
+  Live concurrent `--serve-slots 2..4` HTTP/SSE (`419.55 tok/s` greedy, `433.88 tok/s` `--bench-joint-spec 4`),
+  batched multi-slot GDN/attention/draft kernels, pipelined `BN=16` GEMM lifting `B=16` continuous batching to
+  **`875.33 tok/s`** (`18.28 ms/step`, `+61.15%` vs `v0.6.0`) and Sarathi to **`704.60 tok/s`**,
+  in-flight prefill coalescing, `--df2-retrieve` Far-KV retrieval, `--ev-tau` dynamic draft width,
+  lossless `T > 0` `M8-SAM`, and async ping-pong `NVC3B5` safetensors loading.
+- **Mind-Git Rollback Vault (`--nvlink-vault`, PRs `#61`, `#66`) & Peer Speculative SASS (`--spec-sass`, PRs `#62`–`#65`):**
+  Zero-SM-tax `NVC3B5` rollback vault in both `TP=1` (peer GPU 1 NVLink `144 GB/s`) and `TP=2`
+  (rank-parallel local HBM2 `save=466 µs` [`349.7 GB/s`], `restore=474 µs` [`343.8 GB/s`], `16/16 EXACT`),
+  plus double-buffered SM70 arena hot-swap, pure-NASM SM70 legality verifier, M1–M5 mutator, peer shadow judge
+  (strict `0`-ULP + `NaN`/`±Inf` rejection on every ABBA pair), and `SYS_clone` evolver.
+- **Hardened Static Auditors & Kernel Pruning (PRs `#29`, `#32`, `#33`, `#37`, `#46`, `#49`, `#58`–`#60`):**
+  Pruned `32` unreachable kernels (`-53,872` slots), removed the legacy auditor allowlist completely,
+  enforced `FSEL`/`FMNMX`, `FP16x2 >= 9c`, MIO store-data, and barrier arm-window laws, added bounded
+  `SR_GLOBALTIMERLO` NVLink watchdogs, and added `docs/DIAMOND_V1_TO_V3_MANUAL.md` and `32K` agent compaction recipes.
+
+---
+
+## Pre-`v0.1` — `--kv-fp4-nope` Value Centering, GV100 Guards, Recipes Playbook & Descriptive Filenames
 
 ### Added (`--kv-fp4-nope` Per-Channel `V`-Mean Centering, GV100 Guards & `docs/RECIPES.md`)
 - **Zero-inner-loop-overhead per-channel `V`-mean centering for `--kv-fp4-nope` (`engine/kernels/kernels_v100_ext_sm70.asm`, `engine/kernels/kernels_diamond_vfp6_sm70.asm`, `engine/qwen38/safetensors_vfp6.asm`, `engine/qwen38/qwen38_engine.asm`, `engine/qwen38/main.asm`, `engine/qwen38/spec_ctrl_runtime.inc`, `engine/qwen38/serve_scale_runtime.inc`, `engine/qwen38/loop_engine.inc`):**
