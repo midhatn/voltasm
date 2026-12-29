@@ -17,7 +17,7 @@ extern g_ctx, gg_encode_prompt, tok_write_stdout, g_gpu_poisoned, g_nvl_abort_pt
 %define HAVE_NVL_ABORT_PTRS 1
 extern q38_gguf_load, q38_engine_init, q38_engine_reset, q38_forward_batch, g_pf_skip_tail
 %define HAVE_PF_SKIP_TAIL 1
-extern df2_gguf_load, q38_df2_ingest_tap_slice, q38_df2_begin_decode
+extern df2_gguf_load, df2_mode, q38_df2_ingest_tap_slice, q38_df2_begin_decode
 extern q38_df2_step, q38_df2_commit_meta, q38_df2_flush
 extern g_df2_steps, g_df2_acc_total, g_df2_draft_ns, g_df2_verify_ns
 extern st_vfp6_load_dir, g_vfp6_i8g64_v2, g_vfp6_meta_err, g_vfp6_v3
@@ -218,9 +218,10 @@ m_err_nvlvf_req: db "[ERR] --nvlink-vault-full requires --nvlink-vault", 10, 0
 m_err_bnvlv_req: db "[ERR] --bench-nvlink-vault requires --nvlink-vault", 10, 0
 m_err_gpu_val:   db "[ERR] --gpu: expected integer device index in 0..15", 10, 0
 m_err_gpu_need:  db "[ERR] --gpu requires --single-card", 10, 0
-m_err_tp1_df2:   db "[ERR] --single-card: --dflash2 is not supported yet in TP=1 mode", 10, 0
-m_err_tp1_df2o:  db "[ERR] --single-card: --df2-retrieve / --df2-flush-at require --dflash2 (unsupported in TP=1 mode)", 10, 0
-m_err_tp1_fr1b:  db "[ERR] --single-card: --frspec 1bit requires --dflash2 (unsupported in TP=1 mode)", 10, 0
+m_err_tp1_df2_gguf: db "[ERR] --single-card: GGUF DFlash2 drafters are not supported in TP=1 mode; pass a Diamond safetensors drafter directory or file", 10, 0
+m_err_tp1_df2_ret:  db "[ERR] --single-card: --df2-retrieve is not supported yet in TP=1 mode", 10, 0
+m_err_tp1_df2_ss:   db "[ERR] --single-card: --dflash2 is incompatible with --spec-sass / --spec-sass-tune / --bench-spec-sass", 10, 0
+m_sfx_gguf:         db ".gguf", 0
 m_err_tp1_ss:    db "[ERR] --single-card: --serve-slots 2..4 is not supported in TP=1 mode (use solo --serve / --serve-slots 1)", 10, 0
 m_err_tp1_bmax:  db "[ERR] --single-card: --batch-max >= 2 is not supported in TP=1 mode", 10, 0
 m_err_tp1_loop:  db "[ERR] --single-card: --loop-adapter / --bench-loop are not supported in TP=1 mode", 10, 0
@@ -1964,25 +1965,37 @@ _start:
 .ssass_cfg_ok:
     cmp     dword [rel g_tp1_mode], 0
     je      .tp1_cfg_ok
-    cmp     qword [rel cfg_df2_path], 0
-    je      .tp1_no_df2
-    lea     rdi, [rel m_err_tp1_df2]
+    cmp     dword [rel g_df2_ret_cap], 0
+    je      .tp1_no_df2r
+    lea     rdi, [rel m_err_tp1_df2_ret]
+    call    sys_write_str
+    jmp     .die
+.tp1_no_df2r:
+    mov     rdi, [rel cfg_df2_path]
+    test    rdi, rdi
+    jz      .tp1_no_df2
+    ; Fail closed on .gguf drafter path BEFORE touching any GPU (TP=1 requires Diamond safetensors drafter)
+    call    str_len
+    cmp     rax, 5
+    jb      .tp1_chk_df2_ss
+    mov     rdi, [rel cfg_df2_path]
+    lea     rdi, [rdi + rax - 5]
+    lea     rsi, [rel m_sfx_gguf]
+    call    str_eq
+    test    rax, rax
+    jz      .tp1_chk_df2_ss
+    lea     rdi, [rel m_err_tp1_df2_gguf]
+    call    sys_write_str
+    jmp     .die
+.tp1_chk_df2_ss:
+    mov     eax, [rel g_spec_sass_enabled]
+    or      eax, [rel g_spec_sass_bench]
+    or      rax, [rel g_spec_sass_tune_path]
+    jz      .tp1_no_df2
+    lea     rdi, [rel m_err_tp1_df2_ss]
     call    sys_write_str
     jmp     .die
 .tp1_no_df2:
-    mov     eax, [rel g_df2_ret_cap]
-    or      rax, [rel cfg_flush_at]
-    jz      .tp1_no_df2o
-    lea     rdi, [rel m_err_tp1_df2o]
-    call    sys_write_str
-    jmp     .die
-.tp1_no_df2o:
-    cmp     dword [rel g_lmh_1bit_kg], 0
-    je      .tp1_no_fr1b
-    lea     rdi, [rel m_err_tp1_fr1b]
-    call    sys_write_str
-    jmp     .die
-.tp1_no_fr1b:
     cmp     dword [rel cfg_serve_slots], 2
     jb      .tp1_no_ss
     lea     rdi, [rel m_err_tp1_ss]
@@ -2314,13 +2327,20 @@ _start:
     mov     qword [rax + CTX_EOS_1], -1
 .eos_ok:
 
-    ; 1b. Optional DFlash2 GGUF load BEFORE engine init
+    ; 1b. Optional DFlash2 load BEFORE engine init (fail closed on GGUF drafter in --single-card TP=1!)
     mov     rdi, [rel cfg_df2_path]
     test    rdi, rdi
     jz      .no_df2_load
     call    df2_gguf_load
     test    rax, rax
     js      .die
+    cmp     dword [rel g_tp1_mode], 0
+    je      .no_df2_load
+    cmp     dword [rel df2_mode], 0
+    jne     .no_df2_load
+    lea     rdi, [rel m_err_tp1_df2_gguf]
+    call    sys_write_str
+    jmp     .die
 .no_df2_load:
 
     ; 1c. Early fail-closed /proc/meminfo admission for explicit --prefix-cache before GPU open
