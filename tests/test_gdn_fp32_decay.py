@@ -28,6 +28,7 @@ import check_raw_sm70 as cr  # noqa: E402
 REQUIRED_GDN_KERNELS = (
     "k_gdn_decode_fused_b8_sm70",
     "k_gdn_decode_fused_multislot_sm70",
+    "k_gdn_decode_fused_multislot_v2_sm70",
     "k_ab_gates_sk10_reduce_sm70",
     "k_gdn_wy_prep_32_f16_sm70",
     "k_gdn_wy_recur_32_v2_f16_sm70",
@@ -51,6 +52,7 @@ PURE_FP32_DECAY_KERNELS = (
 DECAY_SLICE_KERNELS = (
     "k_gdn_decode_fused_b8_sm70",
     "k_gdn_decode_fused_multislot_sm70",
+    "k_gdn_decode_fused_multislot_v2_sm70",
     "k_gdn_wy_prep_32_f16_sm70",
 )
 

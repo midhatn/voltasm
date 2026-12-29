@@ -145,7 +145,7 @@ extern k_gemv_bn8_hmma_ffn_swiglu_q5k_rd32_sm70, k_gemv_bn8_hmma_ffn_swiglu_q6k_
 extern k_gemv_bn8_hmma_ffn_swiglu_q5k_q6k_rd32_sm70, k_gemv_bn8_hmma_ffn_swiglu_iq4_q5k_rd32_sm70
 extern k_repack_q8_0_rd32_sm70, k_gemv_bn8_hmma_q8_0_rd32_sm70, k_dq_q8_0_rd32_f16_sm70
 ; Q23 (M6-Lite): 1-QMD Fused 24-V-Head Gated DeltaNet Decode Micro-Megakernels (single + batched multi-slot)
-extern k_gdn_decode_fused_b8_sm70, k_gdn_decode_fused_multislot_sm70
+extern k_gdn_decode_fused_b8_sm70, k_gdn_decode_fused_multislot_sm70, k_gdn_decode_fused_multislot_v2_sm70
 ; Q20 Part A: Native Volta HMMA.884.F16.F16 (h884) 256x128 8w HSK kernels (128 RMSNorm'd projections)
 extern k_gemm_mixed_soa16_256x128_8w_hsk_h884_sm70
 extern k_dual_gemm_f16_256x128_8w_hsk_h884_swiglu_sm70
@@ -160,7 +160,7 @@ extern k_vit_rope2d_qkv_sm70, k_vit_fa2_d72_varlen_sm70, k_vit_bias_gelu_tanh_sm
 extern k_vit_bias_res_add_sm70, k_vit_merger_gelu_erf_sm70, k_mrope_3d_interleaved_sm70
 extern k_gemv_bn16_hmma_vfp6_sm70, k_gemv_bn16_hmma_i8g64_sm70
 extern k_gemv_bn16_hmma_vfp6_pipe_sm70, k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70
-extern k_gemv_bn16_vfp6_bm32_multi_sm70
+extern k_gemv_bn16_vfp6_bm32_multi_sm70, k_ffn_swiglu_bn16_r64_hmma_vfp6_f16_sm70
 extern k_gemv_bn32_hmma_vfp6_sm70, k_gemv_bn32_hmma_i8g64_sm70
 extern k_lmh_1bit_build_mu_sm70, k_lmh_1bit_build_index_sm70
 extern k_lmh_1bit_quant_q_sm70, k_lmh_1bit_scan_q2_sm70

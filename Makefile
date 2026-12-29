@@ -56,7 +56,8 @@ KERNEL_SRCS := \
 	engine/kernels/kernels_diamond_v3_decode_sm70.asm \
 	engine/kernels/kernels_tp1_sm70.asm \
 	engine/kernels/kernels_hw_sdc_sm70.asm \
-	engine/kernels/kernels_k8v4_attn_ms_sm70.asm
+	engine/kernels/kernels_k8v4_attn_ms_sm70.asm \
+	engine/kernels/kernels_gdn_multislot_v2_sm70.asm
 
 COMMON_OBJS := \
 	$(BUILD)/nvrm.o \
@@ -282,7 +283,7 @@ help:
 	@echo "  make test-core     Run non-emu-ci unit/runtime/auditor tests, .sass examples & provenance"
 	@echo "  make emu-c         Build optional C99 offline accelerator for toolchain/emu_sm70.py"
 	@echo "  make emu-ci        Zero-GPU SM70 SASS emulator, Ampere QMD v3.0, sandbox, sampler & upgrade tests (-W error)"
-	@echo "  make audit-cpu     Zero-CUDA 112,384-slot SM70 round-trip + all 3 CFG hazard auditors"
+	@echo "  make audit-cpu     Zero-CUDA 113,536-slot SM70 round-trip + all 3 CFG hazard auditors"
 	@echo "  make audit         CUDA 12.x nvdisasm independent differential oracle audit (fail-closed)"
 	@echo "  make hygiene       Verify LICENSE/NOTICE, zero leaked paths/IPs, valid doc links"
 	@echo "  make clean         Remove build/ directory and ./voltasm"

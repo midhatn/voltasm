@@ -4036,7 +4036,11 @@ pbt_build_graph:
     jbe     .pbg_gdn_ck_ok
     mov     ebx, PBT_GDN_SPEC_MAX_WAVE
 .pbg_gdn_ck_ok:
+%ifdef GDN_MS_V1
     PBT_Q   k_gdn_decode_fused_multislot_sm70, 24, ebx, 512, 64, 0x4100
+%else
+    PBT_Q   k_gdn_decode_fused_multislot_v2_sm70, 24, ebx, 512, 64, 0x5100
+%endif
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_BUFY_OFF]
     mov     [rdx + 0x160], r8               ; out_f16_base_va
@@ -5086,7 +5090,11 @@ pbt_build_graph:
     jne     .pbg_ffn_unfused
     cmp     dword [rdi + SL_FFN_UP*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
     jne     .pbg_ffn_unfused
+%ifdef BN16_SWIGLU_R80
     PBT_Q   k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70, (FFN_LOCAL / 16), 1, 256, 80, 0x4000
+%else
+    PBT_Q   k_ffn_swiglu_bn16_r64_hmma_vfp6_f16_sm70, (FFN_LOCAL / 16), 1, 256, 64, 0x4000
+%endif
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_BUFA_OFF]
     mov     [rdx + 0x160], r8               ; out_f16_va (disjoint from ACT_XF16_OFF!)

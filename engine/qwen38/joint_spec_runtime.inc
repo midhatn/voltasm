@@ -3794,7 +3794,11 @@ jspec_df2_ms_build_graph:
     ; L.10 FFN gate + up + SwiGLU (fused 1-QMD BN=16 for U=2; BN=32 gate/up+SwiGLU for U=3..4)
     cmp     dword [rsp + 16], 16
     ja      .jmb_ffn_bn32
+%ifdef BN16_SWIGLU_R80
     DF2MS_Q k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70, (FFN_LOCAL / 16), 1, 256, 80, 0x4000
+%else
+    DF2MS_Q k_ffn_swiglu_bn16_r64_hmma_vfp6_f16_sm70, (FFN_LOCAL / 16), 1, 256, 64, 0x4000
+%endif
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + DF2MS_MLP_F16_OFF]
     mov     [rdx + 0x160], r8

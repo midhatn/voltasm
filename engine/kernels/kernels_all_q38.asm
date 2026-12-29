@@ -70,6 +70,10 @@ sass_kernels_start:
 %undef BN16F_PART2_ONLY
 %include "kernels_hw_sdc_sm70.asm"
 %include "kernels_k8v4_attn_ms_sm70.asm"
+%define BN16F_PART3_ONLY
+%include "kernels_bn16_fused_sm70.asm"
+%undef BN16F_PART3_ONLY
+%include "kernels_gdn_multislot_v2_sm70.asm"
 
 S_PAD_256
 sass_kernels_end:
