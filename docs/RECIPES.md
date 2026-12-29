@@ -21,19 +21,19 @@ huggingface-cli download MidhatN/Qwen3.8-27B-V100-FP6-Diamond --local-dir ./Qwen
 | **Single-Card `1× V100-16GB` (`TP=1`)** | `--single-card --gpu 0 --kv-q8 --embed-host --dflash2 ... --frspec 1bit` | `Diamond v3` (`1×16G`) | `14.4 GiB` (`14,789 / 0 MiB`) | **`220.6 tok/s`** (`221.2` peak; `50.9` `B=1`) | ctx-dependent | `4K` (`DF2`) / `32K` (`B=1`) |
 | **Coding Agents & Tool Calling** | `--serve` + `--dflash2` + `--frspec 1bit\|64k` + `--prefix-cache 4096` (+ `--pc-evict-only`) | `V100-FP6-Diamond` | `12.4 GiB` (`12,746 MiB`) | `247–489 tok/s` | `43–273 ms` (`3.70×` burst) | `8K–256K` |
 | **Long-Horizon Agents (`32K` Compact)** | Dual: `--max-seq 65536\|98304 --dflash2 --df2-retrieve 32k --prefix-cache 4096`<br>Single `16GB`: `--single-card --embed-host --kv-k8v4 --max-seq 32768` | `Diamond v2` (`2×16G`) / `Diamond v3` (`1×16G`) | `~13.5–14.1 GiB` (`TP=2`, est.) / `13.4 GiB` (`13,699 MiB`, `TP=1`) | `223–339` (`TP=2`) / `50.6 tok/s` (`TP=1` `B=1`) | `<120 ms` warm | `32K` active (unbounded turns) |
-| **Memory-Efficient `K8V4` KV (`-23.5%`)** | `--kv-k8v4` (+ `--serve-slots 4` / `--prefix-cache 4096` / `--single-card`, auto `kv_v_center.safetensors`) | `V100-FP6-Diamond` | `-256 MiB/GPU` @ `U=4, 16K` (`-1,024 MiB` @ `256K`) | `398.5` (`U=4` `16K`) / `72.2–75.1` (`B=1`) | `5.29×` URC `kv_mode=3` | `4K–256K` |
+| **Memory-Efficient `K8V4` KV (`-23.5%`)** | `--kv-k8v4` (+ `--serve-slots 4` / `--prefix-cache 4096` / `--single-card`, auto `kv_v_center.safetensors`) | `V100-FP6-Diamond` | `-256 MiB/GPU` @ `U=4, 16K` (`-1,024 MiB` @ `256K`) | **`918.2` (`B=16`) / `526.4` (`T7`) / `419.1` (`U=4` `16K`)** | `5.29×` URC `kv_mode=3` | `4K–256K` |
 | **Long-Ctx Retrieval Spec (`>2K`)** | `--dflash2` + `--df2-retrieve 16k\|32k` (+ `--spec auto`, auto `--ev-tau`) | `V100-FP6-Diamond` | `~12.7 GiB` (`+88/+174 MiB`) | `223–339 tok/s` (`320.2` w/ SAM) | `+1.04–1.17%` pp | `8K–256K` |
 | **Ultra-Long Context (`256K`)** | `--max-seq 262144 --kv-q8 --rope-fp64 --dflash2 --frspec 32k --spec auto` (auto `--embed-host`) | `V100-FP6-Diamond` | `15.4 GiB` (`15,767 MiB`) | `~292 tok/s` | ctx-dependent | `256K` |
 | **Ultra-Long Context (`512K`)** | `--max-seq 524288 --kv-fp4-nope --rope-fp64 --embed-host` (auto-loads `kv_v_center.safetensors`) | `V100-FP6-Diamond` | `~15.5 GiB` (`-41.2%` KV) | `~75.9 tok/s` (`~263` w/ `DFlash2`) | ctx-dependent | `512K` |
 | **Max Accuracy (Reasoning / Math)** | Main `--serve` + [`ace_gepa_runner.py`](../tools/diamond_loop/ace_gepa_runner.py) (`R3_base_rsi`) | `V100-FP6-Diamond` | `12.7 GiB` (`12,741 MiB`) | `298.4 tok/s` (`14.89 s/prob`) | `43–52 ms` warm | `8K+` |
 | **Creative / Sampled (`T=0.6` / `1.0`)** | `--dflash2 --frspec 1bit --temp 0.7 --top-p 0.95 --top-k 20 --presence-penalty 0.5 --seed 42` (auto `--ev-tau`) | `V100-FP6-Diamond` | `12.4 GiB` (`12,746 MiB`) | `152–226 tok/s` (`217.8–218.6` `T=0.7`) | `<120 ms` | `4K–256K` |
 | **Multimodal Vision (`0 MiB` ViT)** | `--image input.ppm` (or `--serve` `image_url`) + `--dflash2` | Diamond (`333` tensors) or GGUF + `mmproj-F16` | `11.5–12.4 GiB` (`+2 MiB` PTE) | `76.8` / `289.1 tok/s` | `155–464 ms` cold ViT (`0 ms` warm) | `4K–256K` |
-| **Multi-User Batching (`B=16`)** | `--batch-max 16 --bench-batch` (`BN16`/`BN32` Sarathi) + `v100_ops_qa_gate.py` | `V100-FP6-Diamond` (`v2`) | `14.5 GiB` (`14,892 MiB`) | **`892.7 tok/s`** agg. (`706.9` Sarathi) | batch-dependent | `4K+` |
-| **Joint Spec Bench (`U=2..4`)** | `--dflash2 --frspec 1bit --bench-joint-spec 4 -n 128` | `V100-FP6-Diamond` (`v2`) | `13.0 GiB` (`13,322 MiB`) | **`442.7 tok/s`** agg. (`110.7/slot`) | bench (`--serve-slots 4` live) | `4K–64K` |
+| **Multi-User Batching (`B=16`)** | `--batch-max 16 --bench-batch` (`BN16`/`BN32` Sarathi) + `v100_ops_qa_gate.py` | `V100-FP6-Diamond` (`v2`) | `13.7–14.5 GiB` (`14,036` Q8 / `13,780` K8V4) | **`918.5` Q8 / `918.2` K8V4** (`710.3` Sarathi) | batch-dependent | `4K+` |
+| **Joint Spec Bench (`U=2..4`)** | `--dflash2 --frspec 1bit --bench-joint-spec 4 -n 128` (+ optional `--kv-k8v4`) | `V100-FP6-Diamond` (`v2`) | `13.0 GiB` (`13,322` Q8 / `13,258` K8V4) | **`451.0` Q8 / `526.4` K8V4** agg. | bench (`--serve-slots 4` live) | `4K–64K` |
 | **Mind-Git Rollback Vault (`TP=2` / `TP=1`)** | `--nvlink-vault 8` (+ optional `--nvlink-vault-full`, `--bench-nvlink-vault`) | `Diamond v2` (`TP=2`) / `v3` (`TP=1`) | `12.1 GiB` (`12,436 MiB`, `TP=2`) | `save=466 µs` / `rst=474 µs` (`TP=2` `349.7 GB/s`) | `0%` SM tax | `4K–256K` |
 | **Zero-Conversion Unsloth GGUF** | `--decode-compact` (+ optional `--dflash2`) | `UD-Q5_K_M.gguf` | `~14.7 GiB` (`-3.8 GiB` vs raw) | `75.3` / `328.7 tok/s` | `<120 ms` | `4K–256K` |
 | **Experimental Latent Looping** | `--loop-adapter <path.dloop> --loop-t 2 --loop-cd hidden --loop-omega 0.25` | Diamond + external `.dloop` | `12.7 GiB` (`12,969 MiB`) | `99–110 tok/s` | `~2.5×` verify step | `4K–256K` |
-| **Low-Memory Deterministic `B=1`** | `-m ./Qwen3.8-27B-V100-FP6-Diamond` (auto `--kv-q8`, greedy `T=0`) | `V100-FP6-Diamond` | **`11.5 GiB` (`11,812 MiB`)** | `77.71 tok/s` (`v2`) / `77.45` (`v1`) | `<100 ms` | `4K` default |
+| **Low-Memory Deterministic `B=1`** | `-m ./Qwen3.8-27B-V100-FP6-Diamond` (auto `--kv-q8`, greedy `T=0`) | `V100-FP6-Diamond` | **`11.5 GiB` (`11,812 MiB`)** | **`78.52 tok/s`** (`1,147/1,120 MHz`, PR `#79`) | `<100 ms` | `4K` default |
 | **Hardware Thermal-Soak / SDC Check** | `--check-hw 65` (or `--single-card [--gpu N] --bench-sdc 5 --check-hw-gb 4`) | *Zero model / Zero CUDA* | `12.0 GiB/GPU` (auto-step-down) | `34.8 TiB` HBM2 + `1.45 TiB` NVLink + `1,448` HMMA | Bit-52 FI self-test | Standalone |
 
 ---
@@ -310,7 +310,7 @@ When you want higher key fidelity than `--kv-fp4-nope` while saving **`-23.53%`*
 
 - **Verified Dual-V100 measurements:**
   - Single-stream: `-32 MiB/GPU` at `4K` (`11,851` vs `11,883 MiB`, `75.14` vs `75.53 tok/s`), `-80 MiB/GPU` at `16K` (`12,009` vs `12,089 MiB`, `72.23` vs `72.80 tok/s`), and **`-1,024 MiB/GPU`** at `256K` allocation (`15,063` vs `16,087 MiB/GPU` with `DFlash2` + `D-LSA`; `4/4` needles recalled verbatim at `89,671` tokens).
-  - Multi-slot & URC `kv_mode=3` (PR `#74`, `17febf9`, `1,147/1,120 MHz`): `--serve-slots 4` `16K` saves exact **`-256 MiB/GPU`** (`13,889/13,887` vs `14,145/14,143 MiB`; greedy `398.54`, mixed `321.53 tok/s`, Slot 0 bit-exact), `--bench-joint-spec 4 --kv-k8v4` hits **`496.17` (`4K`) / `493.91` (`16K`) / `520.24` (`--no-kv-v-center`) tok/s** (`512/512 flush=4/4 PASS` on all three), `--batch-max 16 --bench-batch --kv-k8v4` hits `724.54 tok/s` (`B=16`) / `618.05` (Sarathi) / `20.62 ms` (`TETRIS`, `100%` bit-exact), and `--prefix-cache 4096` (`kv_mode=K8V4`) hits **`5.29×` TTFT** (`764.94 -> 144.73 ms`, `2,225/2,259` cached, `cold == warm` bit-exact, `0` cross-user bleed).
+  - Multi-slot & URC `kv_mode=3` (PRs `#74`, `#77`, `#78`, `1,147/1,120 MHz`): `--serve-slots 4` `16K` saves exact **`-256 MiB/GPU`** (`13,889/13,887` vs `14,145/14,143 MiB`; greedy **`419.09 tok/s`**, mixed **`339.55 tok/s`**, Slot 0 bit-exact), `--bench-joint-spec 4 --kv-k8v4` hits **`526.44 tok/s`** (`4K`, `ver 16.04 ms`, `512/512 flush=4/4 PASS`), `--batch-max 16 --bench-batch --kv-k8v4` hits **`918.15 tok/s`** (`B=16`, `+26.95%` vs `v0.2`, matching `Q8` `918.47`) / **`705.69`** (Sarathi) / **`18.09 ms`** (`TETRIS`, `100%` bit-exact), and `--prefix-cache 4096` (`kv_mode=K8V4`) hits **`5.29×` TTFT** (`764.94 -> 144.73 ms`, `2,225/2,259` cached, `cold == warm` bit-exact, `0` cross-user bleed).
 - **Active scope (`engine/qwen38/main.asm`):** Supported across single-stream `B=1..8`, `--dflash2`, `--serve-slots 1..4`, `--batch-max 2..16`, `--bench-batch`, `--bench-joint-spec`, `--prefix-cache` (URC `kv_mode=3`), `--attn-dlsa`, and `--single-card`; fails closed at startup if combined with `--loop-adapter`, `--hgca`/`--bench-hgca`, `--df2-retrieve`, or conflicting KV flags (see `K11` in [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)).
 
 #### Far-Context `DFlash2` Retrieval (`--df2-retrieve [32k|16k|off]`) & Dynamic `EV-tau` Draft Width (`--ev-tau` / `--no-ev-tau`)
@@ -432,7 +432,7 @@ Opt-in **`--serve-slots <2..4>`** packs up to `U = 4` concurrent HTTP/SSE reques
 
 #### Continuous Batching (`B=16` / Sarathi), `--bench-joint-spec` & Ops QA Gate
 
-Volta `BN=16/32` Tensor Core kernels (including PR `#72`'s fused 3-way `V100-FP6` ATT `Q/K/V` `BN=16` kernel) scale continuous batching and Sarathi chunked prefill + decode piggybacking to **`892.71 tok/s`** aggregate at `B=16` (`17.925 ms/step`, `16/16` bit-exact; `B=8` `502.05 tok/s`, Sarathi `706.87 tok/s`, `TETRIS` `18.570 ms`, `ReplaySSM` `0.48 ms`; requires `V100-FP6-Diamond` with default `--kv-q8`):
+Volta `BN=16/32` Tensor Core kernels (including PR `#72`'s fused 3-way `V100-FP6` ATT `Q/K/V` `BN=16` kernel, PR `#77`'s batched multi-slot `K8V4` full-attention kernels, and PR `#78`'s `regs<=64` 4-CTA/SM FFN SwiGLU + pipelined GDN multi-slot v2) scale continuous batching and Sarathi chunked prefill + decode piggybacking at `1,147/1,120 MHz` to **`918.47 tok/s`** (`Q8`) / **`918.15 tok/s`** (`K8V4`) aggregate at `B=16` (`17.42–17.43 ms/step`, `16/16` bit-exact; `B=8` `515.6` / `515.2 tok/s`, Sarathi `710.25` / `705.69 tok/s`, `TETRIS` `17.94` / `18.09 ms`, `ReplaySSM` `0.48 ms`):
 
 ```bash
 # Benchmark continuous batching (B=1..16 + Sarathi + TETRIS + ReplaySSM)
@@ -440,7 +440,7 @@ Volta `BN=16/32` Tensor Core kernels (including PR `#72`'s fused 3-way `V100-FP6
   --dflash2 ./Qwen3.8-27B-V100-FP6-Diamond/dflash2 \
   --batch-max 16 --bench-batch
 
-# Multi-slot joint speculative verify benchmark (U in 2..4, R=8/5/4, 442.72 tok/s @ U=4)
+# Multi-slot joint speculative verify benchmark (U in 2..4, R=8/5/4, 451.04 Q8 / 526.44 K8V4 tok/s @ U=4)
 ./voltasm -m ./Qwen3.8-27B-V100-FP6-Diamond \
   --dflash2 ./Qwen3.8-27B-V100-FP6-Diamond/dflash2 --frspec 1bit \
   --bench-joint-spec 4 -n 128
@@ -456,7 +456,7 @@ python3 tools/v100_ops_qa_gate.py multi-gate \
   --require-greedy-exact --out gate_report.json
 ```
 
-- **`--bench-joint-spec [2..4]`:** Packs `U=2 / 3 / 4` active speculative slots (`R=8 / 5 / 4`, extra slab `44 / 86 / 128 MiB/GPU`, includes batched `--rope-fp64` fix for `L > 4096`) into the `BN=16` `HMMA.884` tile. Measured Dual-V100 (`Diamond v2`, `U=4, R=4, n=128`, `--frspec 1bit`, `13,322 / 13,320 MiB` VRAM): **`442.72 tok/s`** aggregate (`110.68 tok/s/slot`, `draft=2.37 ms/step`, `verify=16.14 ms/step`, `mean_tau=2.79`, `parity=512/512`, `flush=4/4 PASS` on `5eb213a` after PR `#72`; `433.88 tok/s` / `16.52 ms/step` on `v0.1`). Fails closed on VRAM admission overflow or `--df2-retrieve`.
+- **`--bench-joint-spec [2..4]`:** Packs `U=2 / 3 / 4` active speculative slots (`R=8 / 5 / 4`, extra slab `44 / 86 / 128 MiB/GPU`, includes batched `--rope-fp64` fix for `L > 4096`) into the `BN=16` `HMMA.884` tile. Measured Dual-V100 (`Diamond v2`, `1,147/1,120 MHz`, `U=4, R=4, n=128`, `--frspec 1bit`): **`451.04 tok/s`** (`Q8`, `verify=15.785 ms`, `13,322 / 13,320 MiB`) and **`526.44 tok/s`** (`--kv-k8v4`, `verify=16.040 ms`, `13,258 / 13,256 MiB`, both `parity=512/512, flush=4/4 PASS` on `0d6cf03`). Fails closed on VRAM admission overflow or `--df2-retrieve`.
 - **`multi-gate`** exits `0` (`KEEP`), `1` (`REJECT_REGRESSION`, including `greedy_exact=false` or `vram_delta_mib` cap violations), `2` (`NOISE_REJECT`, max gain `< --noise-floor-pct`), or `3` (`INVALID_INPUT` on malformed/NaN/zero-baseline JSON).
 
 *(See [`tools/v100_ops_qa_gate.py`](../tools/v100_ops_qa_gate.py) for `kld-selfconsistency`, `hf-audit`, and the offline `quantum-sim` proportional-fair scheduler simulator.)*

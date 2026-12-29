@@ -1,11 +1,11 @@
-# Kernel & Execution Graph Architecture (`204` SM70 Kernels)
+# Kernel & Execution Graph Architecture (`213` SM70 Kernels)
 
 `voltasm` executes **Qwen3.8-27B** (`64` transformer layers: `48` Gated DeltaNet linear-attention
 layers + `16` full gated attention layers, `D = 5120`, `F = 17408`, `V = 248,320`, plus the
 `27`-block Vision Transformer) across **Single (`--single-card`, `TP=1`) or Dual NVIDIA Tesla V100 (`TP=2`)** using
-**`204` hand-assembled Volta `SM70` kernels** (`110,176` instruction slots = `1,762,816` bytes of
-kernel `.rodata` across `39` kernel modules, `56.0%` of `3.00 MiB` `PROG_ARENA_BYTES` with
-`1,382,912 B` [`1.319 MiB`] headroom) orchestrated by a pure x86-64 NASM `QMDv02_02` graph
+**`213` hand-assembled Volta `SM70` kernels** (`113,952` instruction slots = `1,823,232` bytes of
+kernel `.rodata` across `43` kernel modules, `58.0%` of `3.00 MiB` `PROG_ARENA_BYTES` with
+`1,322,496 B` [`1.261 MiB`] headroom) orchestrated by a pure x86-64 NASM `QMDv02_02` graph
 runtime (`engine/qwen38/qwen38_engine.asm`).
 
 ---
@@ -29,7 +29,7 @@ runtime (`engine/qwen38/qwen38_engine.asm`).
    ├── Direct NVRM/UVM 580.x + NVLink 2.0 Driver (nvrm.asm, nvrm_consts.inc)
    │     ├── GPU 0 & GPU 1 VOLTA_COMPUTE_A (0xC3C0) QMDv02_02 DEPENDENT_QMD chains
    │     └── Dedicated 5-PCE Async Copy Engine COPY4 / NVC3B5 (async_ce_nvrm.inc)
-   └── 204 Hand-Assembled SM70 SASS Kernels (engine/kernels/kernels_all_q38.asm, 39 modules)
+   └── 213 Hand-Assembled SM70 SASS Kernels (engine/kernels/kernels_all_q38.asm, 43 modules)
 ```
 
 ---
@@ -62,7 +62,7 @@ Implemented in `engine/kernels/kernels_diamond_vfp6_sm70.asm` (`9` kernels),
   the `27B` target and the `5`-layer co-quantized `V100-FP6` `DFlash2` drafter.
 - `k_gemv_bn8_vfp6_bm32_multi_sm70` & `k_gemv_bn8_hmma_vfp6_db_sm70`: 2-/3-way fused multi-projection
   decode and true double-buffered `X+W` 8-warp `V100-FP6` GEMVs.
-- `k_gemv_bn8_i8g64_16w_sm70` & `k_lmhead_b8_hmma_i8g64_8w_sm70`: 16-warp `BM=32` `K_STEP=512`
+- `k_gemv_bn8_i8g64_16w_v2_sm70` (PR `#79`, replacing `k_gemv_bn8_i8g64_16w_sm70` with 2-pair deep ping-pong `W` prefetch & zero-stall epilogue) & `k_lmhead_b8_hmma_i8g64_8w_sm70`: 16-warp `BM=32` `K_STEP=512`
   `INT8 g=64` decode for `gdn_out`/`att_o` and persistent zero-logits-HBM2 `248K`-vocab `lm_head`.
 
 ---
@@ -152,9 +152,10 @@ Implemented in `engine/kernels/kernels_vision_sm70.asm` (`9` kernels),
   (`k_pr7_tap_f32_to_f16_clamped_sm70`, `regs=40`), `FR-Spec` Qwen3.8 special-token pinning
   (`frspec_special_pin.inc`, `248044..248076`), `FastDivmod` (`k_pr7_fast_divmod_u32_sm70`), and opt-in
   `diamond-vfp6-v2` `0x4800` scale-shifted codec (`tools/vfp6_v2_codec.py`, `k_pr7_i8g64_v2_unpack_test_sm70`).
-  *`v0.8.1` fail-closed guards:* `diamond-vfp6-v2` checkpoints are rejected on normal inference launch
-  (`--bench-v100` unpack self-test only) to prevent silent `128×` scale mis-decode by `v1` kernels, and
-  `--loop-adapter --kv-fp4-nope` is rejected cleanly at launch (see `K11` in [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)).
+  *Active fail-closed guards:* `diamond-vfp6-v1`, `diamond-vfp6-v2`, and `diamond-vfp6-v3` all run
+  natively on live inference (auto-detected via metadata since PR `#48`), while
+  `--loop-adapter --kv-fp4-nope` and `--loop-adapter --kv-k8v4` are rejected cleanly at launch (see
+  `K11` in [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)).
 - **Project Diamond-Loop (`loop_engine.inc`, `engine/runtime/loop_runtime.inc`, `kernels_loop_adapter_sm70.asm` [`11` kernels]):**
   80-SM/GPU (`160` SMs dual-GPU) persistent cooperative FP16 `v3.1`/`v4.1` loop adapters (`T=1..4`
   core passes, `.dloop` v3 / raw `.safetensors` / directory loading, dynamic per-request `--serve`
@@ -181,7 +182,7 @@ Implemented in `engine/kernels/kernels_vision_sm70.asm` (`9` kernels),
 
 ---
 
-## 6. Complete Module Inventory (`39` Kernel Modules, `204` Kernels)
+## 6. Complete Module Inventory (`43` Kernel Modules, `213` Kernels)
 
 | Module (`engine/kernels/`) | Kernels | Primary Role |
 |---|---:|---|
@@ -204,24 +205,28 @@ Implemented in `engine/kernels/kernels_vision_sm70.asm` (`9` kernels),
 | `kernels_gemm_256x128_h884_sm70.asm` | 5 | `256×128` `HMMA.884.F16.F16` (`h884`) TDP-optimal prefill GEMMs |
 | `kernels_nongemm_fused_sm70.asm` | 5 | `Br=32` 2-CTA Volta `HMMA.884` FlashAttention-2 & fused non-GEMM prefill kernels |
 | `kernels_batched_decode_sm70.asm` | 4 | `BN=16/32` `V100-FP6` & `INT8 g=64` continuous-batching, Sarathi & `TETRIS` Tensor Core kernels |
+| `kernels_bn16_fused_sm70.asm` | 4 | Pipelined `BN=16` `VFP6` GEMM, fused 3-way ATT `Q/K/V` (`PR #72`), `r80` & `regs<=64` 4-CTA/SM SwiGLU → FP16 (`PR #78`) |
 | `kernels_dlsa_sm70.asm` | 4 | Distilled latent sparse-attention (`--attn-dlsa`) router scoring & sparse gather FlashDecode |
 | `kernels_kv_k8v4_sm70.asm` | 4 | Asymmetric `--kv-k8v4` (`Q8_0_64` K + V-centered `FP4-E2M1 g=32` V, `−23.5%` KV, `KL=0.000105`) |
 | `kernels_spec_decode_ext_sm70.asm` | 4 | FP64 modular RoPE (`256K`), `FP8-E4M3` GEMV, `FR-Spec` draft-head scoring & warp bitonic top-16 merge |
 | `kernels_attn_multislot_sm70.asm` | 3 | Batched multi-slot `Q8_0_64` full attention (`1,024 → 48` QMDs, `15.43×` FA speedup) |
 | `kernels_diamond_v3_decode_sm70.asm` | 3 | Fused `QT_I3G128_RD32` `B≤8` decode & verify GEMVs (Split-Lane `BM=16` SwiGLU, `BM=32` multi, `16w` `K_STEP=512`) |
 | `kernels_gdn_nvlink_sm70.asm` | 3 | GDN + NVLink overlap & state synchronization kernels |
+| `kernels_hw_sdc_sm70.asm` | 3 | Zero-CUDA pure-ASM `--check-hw` / `--bench-sdc` HBM2 fill, NVLink verify & `HMMA.884` thermal soak (`PR #75`) |
 | `kernels_nvlink_overlap_sm70.asm` | 3 | `SP-TP` & dedicated 5-PCE Async CE NVLink AllReduce kernels |
 | `kernels_tp1_sm70.asm` | 3 | Local-only single-GPU (`--single-card`, `TP=1`) `res_rmsnorm` kernels (zero NVLink barriers, `0`-ULP vs `TP=2`) |
 | `kernels_b1_fused_sm70.asm` | 2 | Fused `B≤8` decode micro-kernels (`−18` QMDs/step, `0`-ULP parity) |
-| `kernels_bn16_fused_sm70.asm` | 2 | Pipelined `BN=16` `VFP6` GEMM (`M≤7680`) + fused SwiGLU → FP16 (`−128` QMDs) |
 | `kernels_df2_swa_hmma_sm70.asm` | 2 | GQA-4 cooperative `HMMA.884` `DFlash2` SWA ring attention (`sk=16`, `2.18×` cold `5L` SWA) |
 | `kernels_diamond_v3_fast_sm70.asm` | 2 | Direct-unpack `QT_I3G128_RD32` `256×128` `HMMA.884.F16.F16` fused prefill GEMM & Dual-SwiGLU (`−272` DQ QMDs) |
-| `kernels_gdn_decode_fused_sm70.asm` | 2 | 1-QMD fused 48-layer GDN decode & batched multi-slot GDN decode micro-megakernels |
+| `kernels_gdn_decode_fused_sm70.asm` | 2 | 1-QMD fused 48-layer GDN decode & legacy batched multi-slot GDN decode micro-megakernels |
+| `kernels_k8v4_attn_ms_sm70.asm` | 2 | Batched multi-slot `--kv-k8v4` fused QK-Norm/RoPE/KV-write & `HMMA.884` split-K FlashDecoding (`48` QMDs/GPU, `PR #77`) |
 | `kernels_fa2_fp4_prefill_sm70.asm` | 1 | Native `512K` `FP4-NoPE` chunked `pp512` `HMMA.884` FlashAttention-2 prefill |
 | `kernels_fa2_q8_prefill_sm70.asm` | 1 | Native `Q8_0_64` chunked `pp512` `HMMA.884` FlashAttention-2 prefill (`0..256K`) |
 | `kernels_fa_verify_hmma_fp4_sm70.asm` | 1 | Single-pass `HMMA.884` `512K` `FP4-NoPE` verify FlashDecode (`90.4×` @ `65K` `B=8`) |
 | `kernels_fa_verify_hmma_q8_sm70.asm` | 1 | Single-pass `HMMA.884` `Q8_0_64` verify FlashDecode (`0.0445 ms/K` flat) |
+| `kernels_gdn_multislot_v2_sm70.asm` | 1 | Pipelined triple-overlapped `regs<=64` multi-slot GDN decode (`752` slots `< 768` L0I$, `PR #78`) |
 | `kernels_gemm_f16_128x128_4w_sm70.asm` | 1 | `128×128` 4-warp FP16 Tensor Core GEMM |
 | `kernels_gemm_f16_sm70.asm` | 1 | `64×64` FP16 Tensor Core GEMM |
+| `kernels_i8g64_16w_v2_sm70.asm` | 1 | 2-pair deep ping-pong `16w` `I8G64` GEMV for `gdn_out`/`att_o` (`416` slots, `PR #79`) |
 | `kernels_nvlink_q38_sm70.asm` | 1 | Dual-V100 NVLink 2.0 release/acquire barrier (`k_nvlink_barrier_only`) |
-| **Total** | **204** | **`110,176` 128-bit SM70 slots (`1,762,816 B` `.rodata`, `56.0%` of `3.00 MiB` arena, `1.319 MiB` free)** |
+| **Total** | **213** | **`113,952` 128-bit SM70 slots (`1,823,232 B` `.rodata`, `58.0%` of `3.00 MiB` arena, `1.261 MiB` free)** |
