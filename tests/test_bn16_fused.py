@@ -391,6 +391,7 @@ class TestBn16FusedSourceInvariants(unittest.TestCase):
         self.assertIn("global k_gemv_bn16_hmma_vfp6_pipe_sm70", src)
         self.assertIn("global k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70", src)
         self.assertIn("global k_gemv_bn16_vfp6_bm32_multi_sm70", src)
+        self.assertIn("global k_ffn_swiglu_bn16_r64_hmma_vfp6_f16_sm70", src)
         # Every macro & define must use BN16F_ prefix
         for m in re.finditer(r"^\s*%(?:macro|define)\s+([A-Za-z_][A-Za-z0-9_]*)", src, re.M):
             self.assertTrue(
@@ -415,18 +416,22 @@ class TestBn16FusedSourceInvariants(unittest.TestCase):
         self.assertIn('%include "kernels_bn16_fused_sm70.asm"', all_src)
         eng_src = (REPO_ROOT / "engine/qwen38/qwen38_engine.asm").read_text(encoding="utf-8")
         self.assertIn("extern k_gemv_bn16_hmma_vfp6_pipe_sm70, k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70", eng_src)
-        self.assertIn("extern k_gemv_bn16_vfp6_bm32_multi_sm70", eng_src)
+        self.assertIn("extern k_gemv_bn16_vfp6_bm32_multi_sm70, k_ffn_swiglu_bn16_r64_hmma_vfp6_f16_sm70", eng_src)
         ssr_src = (REPO_ROOT / "engine/qwen38/serve_scale_runtime.inc").read_text(encoding="utf-8")
         self.assertIn("lea     rsi, [rel k_gemv_bn16_hmma_vfp6_pipe_sm70]", ssr_src)
         self.assertIn("cmp     dword [rsp + 24], 7680", ssr_src)
         self.assertIn("ja      .pbg_16_vfp6_leg", ssr_src)
+        self.assertIn("PBT_Q   k_ffn_swiglu_bn16_r64_hmma_vfp6_f16_sm70, (FFN_LOCAL / 16), 1, 256, 64, 0x4000", ssr_src)
         self.assertIn("PBT_Q   k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70, (FFN_LOCAL / 16), 1, 256, 80, 0x4000", ssr_src)
         self.assertIn("PBT_Q   k_gemv_bn16_vfp6_bm32_multi_sm70, 224, 1, 256, 80, 0x4000", ssr_src)
         self.assertIn("%ifdef BN16_LEGACY", ssr_src)
+        self.assertIn("%ifdef BN16_SWIGLU_R80", ssr_src)
         self.assertIn("%ifndef BN16_NO_MULTI", ssr_src)
         self.assertIn("or      eax, (0x11 << 18)", ssr_src)
         self.assertNotIn("0x09 << 18", ssr_src)
         self.assertIn("lea     rdx, [rcx + ACT_BUFA_OFF]", ssr_src)
+        jsr_src = (REPO_ROOT / "engine/qwen38/joint_spec_runtime.inc").read_text(encoding="utf-8")
+        self.assertIn("DF2MS_Q k_ffn_swiglu_bn16_r64_hmma_vfp6_f16_sm70, (FFN_LOCAL / 16), 1, 256, 64, 0x4000", jsr_src)
 
         # Prefix-invariance check on built kernels_all_q38.o: first 204 kernels (1,762,816 B)
         # remain 100% byte-identical and k_gemv_bn16_vfp6_bm32_multi_sm70 appends cleanly at tail.
@@ -445,6 +450,15 @@ class TestBn16FusedSourceInvariants(unittest.TestCase):
                 ks["k_gemv_bn16_vfp6_bm32_multi_sm70"].offset,
                 prior_bytes,
                 "k_gemv_bn16_vfp6_bm32_multi_sm70 not appended at tail",
+            )
+            prior_208_bytes = 1_777_408
+            prior_208_sha = "90ebb11f67796d2b10c239c3b9f2113d67ac05b9bc238aea3bf73711dcbb2755"
+            self.assertGreaterEqual(len(ro), prior_208_bytes + 6_400)
+            self.assertEqual(hashlib.sha256(ro[:prior_208_bytes]).hexdigest(), prior_208_sha)
+            self.assertGreaterEqual(
+                ks["k_ffn_swiglu_bn16_r64_hmma_vfp6_f16_sm70"].offset,
+                prior_208_bytes,
+                "k_ffn_swiglu_bn16_r64_hmma_vfp6_f16_sm70 not appended at tail",
             )
 
     def test_vfp6_distance8_all_64_codes_math(self) -> None:
@@ -478,6 +492,7 @@ class TestBn16FusedSm70Emulator(unittest.TestCase):
             "k_gemv_bn16_hmma_vfp6_pipe_sm70",
             "k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70",
             "k_gemv_bn16_vfp6_bm32_multi_sm70",
+            "k_ffn_swiglu_bn16_r64_hmma_vfp6_f16_sm70",
         }
         candidates = []
         for env_key in ("VOLTASM_BN16_OBJ", "VOLTASM_KERNELS_OBJ"):
@@ -507,10 +522,11 @@ class TestBn16FusedSm70Emulator(unittest.TestCase):
 
     def test_all_four_static_auditors_zero_findings(self) -> None:
         """codec round-trip, hazards.py (0 err/warn/note), audit_sass_sm70, check_raw_sm70."""
-        for name in (
-            "k_gemv_bn16_hmma_vfp6_pipe_sm70",
-            "k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70",
-            "k_gemv_bn16_vfp6_bm32_multi_sm70",
+        for name, max_r_limit in (
+            ("k_gemv_bn16_hmma_vfp6_pipe_sm70", 77),
+            ("k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70", 77),
+            ("k_gemv_bn16_vfp6_bm32_multi_sm70", 77),
+            ("k_ffn_swiglu_bn16_r64_hmma_vfp6_f16_sm70", 61),
         ):
             k = self._kernels[name]
             # 1. Exact 128-bit round-trip (sass.py verify core)
@@ -534,10 +550,12 @@ class TestBn16FusedSm70Emulator(unittest.TestCase):
             self.assertEqual(raw_errs, set(), f"{name} RAW errors: {raw_errs}")
             self.assertEqual(war_errs, set(), f"{name} MIO WAR errors: {war_errs}")
 
-            # Resource invariants: MaxR <= R77 (regs=80 -> 3 CTAs/SM = 24w/SM) & L0I$ < 768
+            # Resource invariants: MaxR <= QMD_REGS - 3 (GV100 reserves 2 ITS regs),
+            # 0 local spills (STL/LDL), and L0I$ < 768 slots
             max_r = -1
             max_loop_slots = 0
             for ins in insns:
+                self.assertNotIn(ins.form.name, ("STL", "LDL"), f"{name} local spill: {ins.form.name}")
                 eff = hazards.operands(ins)
                 bits = (eff.reads | eff.writes) & ((1 << 255) - 1)
                 if bits:
@@ -546,8 +564,10 @@ class TestBn16FusedSm70Emulator(unittest.TestCase):
                     tgt = ins.branch_target()
                     if tgt < ins.pc:
                         max_loop_slots = max(max_loop_slots, (ins.pc - tgt) // 16 + 1)
-            self.assertLessEqual(max_r, 77, f"{name} MaxR=R{max_r} exceeds R77 (regs=80)")
+            self.assertLessEqual(max_r, max_r_limit, f"{name} MaxR=R{max_r} exceeds R{max_r_limit}")
+            self.assertLess(len(insns), 768, f"{name} total slots {len(insns)} >= 768")
             self.assertGreater(max_loop_slots, 100)
+            self.assertLess(max_loop_slots, 768, f"{name} loop slots {max_loop_slots} >= 768")
             self.assertLess(max_loop_slots, 768, f"{name} loop {max_loop_slots} >= 768 slots")
 
     def test_pipe_gemm_exhaustive_all_64_fp6_codes_and_neg_zero(self) -> None:
@@ -1169,6 +1189,90 @@ class TestBn16FusedSm70Emulator(unittest.TestCase):
                                 self.assertLessEqual(abs(got_f[idx] - want), 1e-3)
                             else:
                                 self.assertEqual(got_f[idx], struct.unpack("<f", struct.pack("<f", bias_k[idx]))[0])
+
+
+    def test_swiglu_bn16_r64_bit_exact_parity_vs_r80_and_edge_cases(self) -> None:
+        """k_ffn_swiglu_bn16_r64_hmma_vfp6_f16_sm70 (regs=64, 4 CTAs/SM): 0-ULP bit-exact vs r80."""
+        rng = random.Random(9091)
+        M, K = 64, 512
+        wg_slab, _ = make_random_vfp6(rng, M, K)
+        wu_slab, _ = make_random_vfp6(rng, M, K)
+        x_raw_16, _ = make_random_x_f16(rng, 16, K)
+        canary_u16 = 0xBEEF
+        total_rows = 18
+
+        k_r80 = self._kernels["k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70"].code
+        k_r64 = self._kernels["k_ffn_swiglu_bn16_r64_hmma_vfp6_f16_sm70"].code
+
+        # Covers B=0,1,2,4,8,9,10(TETRIS),12(U=4 JointSpec),16,24(clamped), state_va, swap_gu, >4 GiB VA
+        cases = [
+            (0, 0, True),
+            (1, 0, False),
+            (2, 1, False),
+            (4, 0, False),
+            (8, 1, True),
+            (9, 0, True),
+            (10, 1, False),
+            (12, 0, False),
+            (16, 0, True),
+            (16, 1, False),
+            (24, 0, True),
+        ]
+        for B_req, swap_gu, use_state in cases:
+            B_eff = min(B_req, 16)
+            base_hi = 0xFFFF_E000
+            out_r80 = base_hi + 0x0000
+            out_r64 = base_hi + 0x10000
+            w0_va = base_hi + 0x40000
+            w1_va = base_hi + 0x80000
+            x_va = base_hi + 0xC0000
+            st_va = base_hi + 0x100000
+
+            gmem = emu_sm70.GlobalMemory()
+            init_out = struct.pack(f"<{total_rows * M}H", *([canary_u16] * (total_rows * M)))
+            gmem.map_region(out_r80, init_out)
+            gmem.map_region(out_r64, init_out)
+            gmem.map_region(w0_va, wu_slab if swap_gu else wg_slab, readonly=True)
+            gmem.map_region(w1_va, wg_slab if swap_gu else wu_slab, readonly=True)
+            gmem.map_region(x_va, x_raw_16[: max(B_eff, 1) * K * 2], readonly=True)
+            if use_state:
+                sb = bytearray(64)
+                struct.pack_into("<I", sb, 16, B_req)
+                gmem.map_region(st_va, bytes(sb), readonly=True)
+
+            # +1 OOB CTA (grid=M//16 + 1) tests tile_id*16 >= M early exit
+            st80 = _run_swiglu_grid(
+                k_r80, grid=(M // 16 + 1, 1, 1), out_va=out_r80, w0_va=w0_va, x_va=x_va,
+                state_va=(st_va if use_state else 0), M=M, K=K, swap_gu=swap_gu,
+                B_imm=(5 if use_state else B_req), w1_va=w1_va, gmem=gmem,
+            )
+            st64 = _run_swiglu_grid(
+                k_r64, grid=(M // 16 + 1, 1, 1), out_va=out_r64, w0_va=w0_va, x_va=x_va,
+                state_va=(st_va if use_state else 0), M=M, K=K, swap_gu=swap_gu,
+                B_imm=(5 if use_state else B_req), w1_va=w1_va, gmem=gmem,
+            )
+            self.assertEqual(st80.smem_bank_conflicts, 0)
+            self.assertEqual(st64.smem_bank_conflicts, 0, f"r64 bank conflicts B={B_req}")
+            self.assertEqual(
+                gmem.read_raw(out_r64, total_rows * M * 2),
+                gmem.read_raw(out_r80, total_rows * M * 2),
+                f"r64 vs r80 bit mismatch B={B_req} swap={swap_gu} state={use_state}",
+            )
+
+        # Sub-superblock K=64, 128 -> 0.0h output, 0 LDGs, bit-exact vs r80
+        for K_sub in (64, 128):
+            gmem_z = emu_sm70.GlobalMemory()
+            gmem_z.map_region(0x100000, struct.pack(f"<{12 * 32}H", *([0x3C00] * (12 * 32))))
+            gmem_z.map_region(0x200000, 64, readonly=True)
+            gmem_z.map_region(0x240000, 64, readonly=True)
+            gmem_z.map_region(0x300000, 64, readonly=True)
+            st_z = _run_swiglu_grid(
+                k_r64, grid=(2, 1, 1), out_va=0x100000, w0_va=0x200000, x_va=0x300000,
+                state_va=0, M=32, K=K_sub, swap_gu=0, B_imm=12, w1_va=0x240000, gmem=gmem_z,
+            )
+            self.assertEqual(st_z.global_loads, 0)
+            vals = struct.unpack(f"<{12 * 32}H", gmem_z.read_raw(0x100000, 12 * 32 * 2))
+            self.assertTrue(all((v & 0x7FFF) == 0 for v in vals))
 
 
 if __name__ == "__main__":
