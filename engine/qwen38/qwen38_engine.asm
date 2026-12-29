@@ -25,7 +25,7 @@ extern gpu_init, gpu_init_peer, gpu_set_active, gpu_get_fb_size, gpu_alloc, gpu_
 extern gpu_submit_compute, gpu_wait_u64, gpu_fill_qmd_base, gpu_dma_copy, g_gpu_poisoned, g_nvl_abort_ptrs, g_peer_enabled
 extern sys_write_str, sys_print_u64, sys_print_hex64, sys_clock_ns, sys_mmap_anon, sys_openat_wr, sys_write_all, sys_close
 extern log_f64, exp_f64
-extern df2_enabled, df2_mask_tok, df2_mode, df2_fp8_scale_is_f16, df2_upload_weights
+extern df2_enabled, df2_mask_tok, df2_mode, df2_fp8_scale_is_f16, df2_upload_weights, df2_upload_weights_tp1
 extern df2_gpu_enc_norm, df2_gpu_out_norm, df2_gpu_fc, df2_gpu_5l_kv, df2_gpu_knorm_5l
 extern df2_gpu_sel_hid, df2_gpu_sel_pred, df2_gpu_sel_succ, df2_gpu_layers
 extern df2_gpu_fc_sc, df2_gpu_5l_kv_sc, df2_gpu_sel_hid_sc, df2_gpu_layers_sc
@@ -450,7 +450,16 @@ global q38_print_profile
 %define TP1_PART0_OFF         0x0300000 ; [256, 5120] f32 = 0x500000 (5.0 MiB half-0 partial / top16_a)
 %define TP1_PART1_OFF         0x0800000 ; [256, 5120] f32 = 0x500000 (5.0 MiB half-1 partial / top16_b)
 %define TP1_GDN_SYNC1_OFF     0x0D00000 ; 16 KiB half-1 monotonic GDN decode sync flags
+%define TP1_DF2_MAP0_OFF      0x0D04000 ; 256 B static Df2CtxTokDesc[8] (src_tap_row = 2*t)
+%define TP1_DF2_MAP1_OFF      0x0D05000 ; 256 B static Df2CtxTokDesc[8] (src_tap_row = 2*t + 1)
+%define TP1_DF2_SUCC_EMB_OFF  0x0D10000 ; 112 KiB [7, 16, 256] f32 gathered successor embeddings
+%define TP1_DF2_T16A_VAL_OFF  0x0D30000 ; 128 KiB [7, 3840] f32 half-0 draft top-16 values
+%define TP1_DF2_T16A_ID_OFF   0x0D50000 ; 128 KiB [7, 3840] u32 half-0 draft top-16 IDs
+%define TP1_DF2_T16B_VAL_OFF  0x0D70000 ; 128 KiB [7, 3840] f32 half-1 draft top-16 values
+%define TP1_DF2_T16B_ID_OFF   0x0D90000 ; 128 KiB [7, 3840] u32 half-1 draft top-16 IDs (ends 0xDB0000)
 %define TP1_SCRATCH_BYTES     0x0E00000 ; 14 MiB pure local VRAM (vs 33 MiB peer slab)
+%define TP1_DF2_MECHD1_OFF    0x1400000 ; Half-1 48L Mech-D rollback after 20 MiB 5L KV ring (0..0x1400000)
+%define TP1_DF2_AUX1_BYTES    0x2C00000 ; 44 MiB (20 MiB 5L KV ring + 22.5 MiB Mech-D, 2 MiB aligned; -24 MiB!)
 
 ; Offsets inside G_CTRL_VA (64 KiB low-VA sysmem):
 %define CTRL_PB_OFF           0x0000
@@ -485,6 +494,7 @@ global q38_print_profile
 %define CTRL_DF2_T16_ID_OFF   0x9C00    ; [7, 16] u32 = 448 B DFlash2 draft Top-16 canonical IDs
 %define CTRL_DF2_FAR_ROPE_OFF 0xA000    ; [2, 64] f32 = 512 B Far-KV base RoPE cos/sin(p0-2048)
 %define CTRL_NVL_ABORT_OFF    0xA400    ; u32 host-mapped NVLink spin-wait watchdog abort word (0=ok, 1=host, 2=timeout)
+%define CTRL_DF2_SUPP_ROWS_TP1_OFF 0xA800 ; [512] u32 half-1 FR-Spec supplement local rows on GPU 0 (TP=1, 2 KiB)
 %define DIA_I8G64_V2_C0       0x2e8     ; uniform cbuf0 u32 diamond-vfp6-v2 flag (0=v1 0x6400, 1=v2 0x4800)
 %define NVL_WD_ABORT_C0       0x2f0     ; uniform cbuf0 u64 abort_va trailer slot
 %define NVL_WD_TIMEOUT_C0     0x2f8     ; uniform cbuf0 u32 timeout_us override slot (0=default ~2.5s)
@@ -613,6 +623,9 @@ g_tp1_scratch_va: resq 1                ; 14 MiB pure-local TP=1 scratch slab (n
 g_tp1_st_va:      resq 1                ; 80 MiB half-1 GDN conv+ssm recurrent state on GPU 0
 g_tp1_kv_va:      resq 1                ; 128 MiB half-1 FP16 KV on GPU 0 (0 if Q8/FP4 active)
 g_tp1_kv_q8_va:   resq 1                ; half-1 Q8/K8V4 KV on GPU 0 (0 if FP16/FP4 active)
+g_tp1_df2_aux_va: resq 1                ; 44 MiB half-1 DFlash2 5L KV ring + Mech-D on GPU 0
+g_tp1_df2_ing_g0_qmd: resq 1            ; Graph 3 half-0 tap gather QMD (patched in ingest)
+g_tp1_df2_ing_g1_qmd: resq 1            ; Graph 3 half-1 tap gather QMD (patched in ingest)
 g_t20_first_qmd: resq 1
 g_t20_remap_qmd: resq 1
 g_t20_last_qmd:  resq 1
@@ -2611,6 +2624,19 @@ q38_engine_reset:
     mov     rsi, [rel g_zero_stage]
     mov     rdx, (4 << 20)
     call    gpu_dma_copy
+    cmp     dword [rel g_tp1_mode], 0
+    je      .z_nodf2
+    mov     r13, [rel g_tp1_df2_aux_va]
+    test    r13, r13
+    jz      .z_nodf2
+    mov     rdi, r13
+    mov     rsi, [rel g_zero_stage]
+    mov     rdx, (16 << 20)
+    call    gpu_dma_copy
+    lea     rdi, [r13 + (16 << 20)]
+    mov     rsi, [rel g_zero_stage]
+    mov     rdx, (4 << 20)
+    call    gpu_dma_copy
 .z_nodf2:
 
     inc     r12d
@@ -3148,6 +3174,9 @@ q38_engine_init:
     mov     qword [rel g_tp1_st_va], 0
     mov     qword [rel g_tp1_kv_va], 0
     mov     qword [rel g_tp1_kv_q8_va], 0
+    mov     qword [rel g_tp1_df2_aux_va], 0
+    mov     qword [rel g_tp1_df2_ing_g0_qmd], 0
+    mov     qword [rel g_tp1_df2_ing_g1_qmd], 0
     mov     dword [rel g_tp1_needs_wf16_dq], 1
 
     ; 1. Init GPU 0 (or --gpu N in --single-card mode); skip GPU 1 & NVLink peer in plain TP=1!
@@ -3496,9 +3525,14 @@ q38_engine_init:
       cmp     dword [rel g_tp1_mode], 0
       je      .wf16_dia_need
       cmp     dword [rel g_tp1_needs_wf16_dq], 0
-      je      .wf16_chk_zero                    ; TP=1 fused Diamond: 0 DQ QMDs -> 1 MiB (saves 175 MiB!)
+      je      .wf16_tp1_slim                    ; TP=1 fused Diamond: 1 MiB (or 6 MiB w/ DFlash2 FR-Spec/1-bit!)
 .wf16_dia_need:
       or      eax, 1                            ; Diamond uses G_WF16_VA for prefill DQ & lm_head logits!
+      jmp     .wf16_chk_zero
+.wf16_tp1_slim:
+      cmp     dword [rel df2_enabled], 0
+      je      .wf16_chk_zero
+      mov     rdi, (6 << 20)                    ; 6 MiB covers FR-Spec 32k/64k+512 & 1-bit shortlist (saves 170 MiB!)
 .wf16_chk_zero:
       test    eax, eax
       jz      .wf16_sz_ok
@@ -3673,10 +3707,64 @@ q38_engine_init:
     je      .no_df2_aux
     mov     rdi, DF2_AUX_TOTAL_BYTES
     mov     rsi, GPU_ALLOC_PEER                 ; Q18: peer-mapped DF2_TAP_OFF for native SP-TP taps!
+    cmp     dword [rel g_tp1_mode], 0
+    je      .df2_aux_alloc
+    xor     esi, esi                            ; TP=1: pure local VRAM, zero peer mapping!
+.df2_aux_alloc:
     call    gpu_alloc
     test    rax, rax
     jz      .init_fail
     mov     [r12 + G_DF2_AUX_VA], rax
+    cmp     dword [rel g_tp1_mode], 0
+    je      .no_df2_aux
+    ; TP=1: allocate 44 MiB half-1 5L KV ring + Mech-D on GPU 0 (no duplicate 25 MiB tap buffer!)
+    mov     rdi, TP1_DF2_AUX1_BYTES
+    xor     esi, esi
+    call    gpu_alloc
+    test    rax, rax
+    jz      .init_fail
+    mov     [rel g_tp1_df2_aux_va], rax
+    ; Upload static 256 B even/odd Df2CtxTokDesc[8] tap-gather maps to g_tp1_scratch_va
+    ; (src_tap_row at +0x14 = 2*t for half 0 [L5,L19,L33_lo], 2*t+1 for half 1 [L33_hi,L47,L61])
+    cld
+    mov     rdi, [rel g_zero_stage]
+    add     rdi, 0x100000
+    xor     eax, eax
+    mov     ecx, (512 / 8)
+    rep     stosq
+    mov     r8, [rel g_zero_stage]
+    add     r8, 0x100000
+    xor     ecx, ecx
+.tp1_map_lp:
+    mov     eax, ecx
+    shl     eax, 5                              ; t * 32
+    lea     edx, [ecx*2]
+    mov     [r8 + rax + 0x14], edx              ; map0[t].src_tap_row = 2*t
+    inc     edx
+    mov     [r8 + rax + 256 + 0x14], edx        ; map1[t].src_tap_row = 2*t + 1
+    inc     ecx
+    cmp     ecx, 8
+    jl      .tp1_map_lp
+    sfence
+    mov     rdi, [rel g_tp1_scratch_va]
+    add     rdi, TP1_DF2_MAP0_OFF
+    mov     rsi, [rel g_zero_stage]
+    add     rsi, 0x100000
+    mov     edx, 256
+    call    gpu_dma_copy
+    mov     rdi, [rel g_tp1_scratch_va]
+    add     rdi, TP1_DF2_MAP1_OFF
+    mov     rsi, [rel g_zero_stage]
+    add     rsi, (0x100000 + 256)
+    mov     edx, 256
+    call    gpu_dma_copy
+    cld
+    mov     rdi, [rel g_zero_stage]
+    add     rdi, 0x100000
+    xor     eax, eax
+    mov     ecx, (512 / 8)
+    rep     stosq
+    sfence
 .no_df2_aux:
 
     inc     r13d
@@ -3755,7 +3843,13 @@ q38_engine_init:
 
     cmp     dword [rel df2_enabled], 0
     je      .no_df2_up
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .df2_up_tp1
     call    df2_upload_weights
+    jmp     .df2_up_chk
+.df2_up_tp1:
+    call    df2_upload_weights_tp1
+.df2_up_chk:
     test    rax, rax
     js      .init_fail
 .no_df2_up:
@@ -3811,6 +3905,8 @@ q38_engine_init:
     cmp     dword [rel df2_enabled], 0
     je      .zp_nodf2
     mov     rdi, [r12 + G_PEER_VA]
+    test    rdi, rdi
+    jz      .zp_nodf2
     add     rdi, PEER_DF2_SYNC_OFF
     mov     rsi, [rel g_zero_stage]
     mov     rdx, 16384

@@ -18,7 +18,7 @@ extern gpu_set_active, gpu_alloc, gpu_dma_copy
 extern q38_get_act_va, q38_get_stage_va, q38_repack_q8_0_planar
 
 global df2_enabled, df2_mask_tok, df2_mode, df2_fp8_scale_is_f16
-global df2_gguf_load, df2_upload_weights
+global df2_gguf_load, df2_upload_weights, df2_upload_weights_tp1
 global df2_gpu_enc_norm, df2_gpu_out_norm, df2_gpu_fc, df2_gpu_5l_kv, df2_gpu_knorm_5l
 global df2_gpu_sel_hid, df2_gpu_sel_pred, df2_gpu_sel_succ
 global df2_gpu_layers
@@ -156,6 +156,7 @@ df2_slab_va:      resq 2
 df2_slab_off:     resq 2
 df2_slab_lim:     resq 2
 df2_stage_va:     resq 1
+df2_tp1_upload:   resd 1
 
 section .text
 
@@ -849,9 +850,26 @@ df2_upload_q8:
     ret
 
 ; ============================================================================
+; df2_upload_weights_tp1() -> rax = 0 ok, -1 err
+;   Single-GPU (TP=1) DFlash2 Safetensors upload on GPU 0 (0 GPU-1 calls,
+;   0 GPU_ALLOC_PEER, deduplicates DF2_SH_FULL & F32 norms across halves).
+; ============================================================================
+df2_upload_weights_tp1:
+    cmp     dword [rel df2_mode], DF2_MODE_Q8_0
+    je      .tp1_bad_mode
+    mov     dword [rel df2_tp1_upload], 1
+    call    df2_st_upload_weights
+    mov     dword [rel df2_tp1_upload], 0
+    ret
+.tp1_bad_mode:
+    mov     rax, -1
+    ret
+
+; ============================================================================
 ; df2_upload_weights() -> rax = 0 ok, -1 err
 ; ============================================================================
 df2_upload_weights:
+    mov     dword [rel df2_tp1_upload], 0
     cmp     dword [rel df2_mode], DF2_MODE_Q8_0
     jne     df2_st_upload_weights
     push    rbx

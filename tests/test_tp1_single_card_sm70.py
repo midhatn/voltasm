@@ -57,6 +57,7 @@ import hazards
 OBJ_PATH = REPO_ROOT / "build" / "kernels_all_q38.o"
 BIN_PATH = REPO_ROOT / "voltasm"
 ST_OBJ_PATH = REPO_ROOT / "build" / "safetensors_vfp6.o"
+DF2_OBJ_PATH = REPO_ROOT / "build" / "gguf_dflash2.o"
 
 BASELINE_PREFIX_BYTES = 1752320
 BASELINE_PREFIX_SLOTS = 109520
@@ -641,8 +642,9 @@ class TestTp1CliFailClosed(unittest.TestCase):
         combos = (
             ("--dflash2", "df2.gguf"),
             ("--df2-retrieve", "32k"),
-            ("--df2-flush-at", "4"),
-            ("--frspec", "1bit"),
+            ("--dflash2", "df2_dir", "--spec-sass"),
+            ("--dflash2", "df2_dir", "--spec-sass-tune", "out.spatch"),
+            ("--dflash2", "df2_dir", "--bench-spec-sass"),
             ("--serve-slots", "2"),
             ("--batch-max", "2"),
             ("--loop-adapter", "adapter.dloop"),
@@ -664,10 +666,32 @@ class TestTp1CliFailClosed(unittest.TestCase):
                 self.assertNotEqual(cp.returncode, 0)
                 self.assertIn("[ERR] --single-card:", cp.stdout + cp.stderr)
 
-        # GGUF path must fail closed before opening any GPU
+        # GGUF checkpoint path must fail closed before opening any GPU
         cp = self._run("-m", "nonexistent_model.gguf", "--single-card")
         self.assertNotEqual(cp.returncode, 0)
         self.assertIn("[ERR] --single-card: GGUF", cp.stdout + cp.stderr)
+
+        # GGUF DFlash2 drafter path must fail closed with clear GGUF drafter message
+        cp = self._run("-m", "nonexistent_diamond_dir", "--single-card", "--dflash2", "draft.gguf")
+        self.assertNotEqual(cp.returncode, 0)
+        self.assertIn("[ERR] --single-card: GGUF DFlash2", cp.stdout + cp.stderr)
+
+    def test_single_card_dflash2_flags_pass_early_validation(self) -> None:
+        # Diamond safetensors DFlash2 + --frspec 1bit + --df2-flush-at + --sam + sampling
+        # must pass the early --single-card CLI gate (failing only later when opening model file).
+        cp = self._run(
+            "-m", "nonexistent_diamond.safetensors",
+            "--single-card", "--gpu", "0",
+            "--dflash2", "nonexistent_df2_dir",
+            "--frspec", "1bit",
+            "--df2-flush-at", "16",
+            "--sam", "--spec", "auto",
+            "--temp", "0.7", "--seed", "42",
+        )
+        self.assertNotEqual(cp.returncode, 0)
+        out = cp.stdout + cp.stderr
+        self.assertNotIn("[ERR] --single-card:", out)
+        self.assertNotIn("Usage: voltasm ", out)
 
 
 @unittest.skipUnless(
@@ -1012,26 +1036,369 @@ _start:
                     self.assertEqual(va_a + step, va_b)
 
 
+@unittest.skipUnless(
+    OBJ_PATH.is_file(),
+    "requires built build/kernels_all_q38.o",
+)
+class TestTp1DFlash2TapAndGatherSm70(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.kernels = emu_sm70.load_elf_rodata_kernels(OBJ_PATH)
+
+    def test_contiguous_5layer_tap_and_even_odd_gather_bit_exact_vs_tp2(self) -> None:
+        """TP=1 contiguous [B, 25600] tap capture (my_flag_va=0, tap_mode=1, stride=102400)
+        followed by even/odd k_df2_ms_gather_f16_sm70 MUST match TP=2 split-tap + clamp 0-ULP!"""
+        ar_code = self.kernels["k_nvlink_ar_f16_res_rmsnorm_b8_sm70"].code
+        gather_code = self.kernels["k_df2_ms_gather_f16_sm70"].code
+        clamp_code = self.kernels["k_pr7_tap_f32_to_f16_clamped_sm70"].code
+
+        rng = random.Random(20261229)
+        B = 3
+        tap_offs_tp1 = (0, 20480, 40960, 61440, 81920)
+        # TP=2 split tap layout: (rank0_off, rank0_mode, rank1_off, rank1_mode)
+        tap_spec_tp2 = (
+            (0, 1, None, 0),      # L5  -> rank 0 +0 (all 5120)
+            (20480, 1, None, 0),  # L19 -> rank 0 +20480 (all 5120)
+            (40960, 2, 0, 3),     # L33 -> rank 0 +40960 (lo 2560), rank 1 +0 (hi 2560)
+            (None, 0, 10240, 1),  # L47 -> rank 1 +10240 (all 5120)
+            (None, 0, 30720, 1),  # L61 -> rank 1 +30720 (all 5120)
+        )
+
+        # Shared input/output arenas
+        OUT_F16 = 0x100000
+        X_VA = 0x200000
+        P0_VA = 0x300000
+        P1_VA = 0x400000
+        NW_VA = 0x500000
+        ST_VA = 0x600000
+        TAP_TP1 = 0x1000000
+        TAP_TP2_R0 = 0x2000000
+        TAP_TP2_R1 = 0x3000000
+        MAP0_VA = 0x4000000
+        MAP1_VA = 0x4001000
+        DST_TP1_H0 = 0x5000000
+        DST_TP1_H1 = 0x5100000
+        DST_TP2_H0 = 0x5200000
+        DST_TP2_H1 = 0x5300000
+
+        gmem = emu_sm70.GlobalMemory()
+        gmem.map_region(OUT_F16, B * DIM * 2, name="out_f16")
+        gmem.map_region(X_VA, B * DIM * 4, name="x")
+        gmem.map_region(P0_VA, B * DIM * 2, name="p0")
+        gmem.map_region(P1_VA, B * DIM * 2, name="p1")
+        nw = [rng.uniform(0.5, 1.5) for _ in range(DIM)]
+        gmem.map_region(NW_VA, _pack_f32(nw), readonly=True, name="nw")
+        gmem.map_region(ST_VA, struct.pack("<16I", 0, 0, 0, 0, B, 0, 0, 0, 0, 0, 0, 0, B, 0, 0, 0), name="state")
+        gmem.map_region(TAP_TP1, B * 102400, name="tap_tp1")
+        gmem.map_region(TAP_TP2_R0, B * 51200 + 20480, name="tap_tp2_r0")
+        gmem.map_region(TAP_TP2_R1, B * 51200 + 20480, name="tap_tp2_r1")
+        gmem.map_region(DST_TP1_H0, 8 * 12800 * 2, name="dst_tp1_h0")
+        gmem.map_region(DST_TP1_H1, 8 * 12800 * 2, name="dst_tp1_h1")
+        gmem.map_region(DST_TP2_H0, 8 * 12800 * 2 + 10240, name="dst_tp2_h0")
+        gmem.map_region(DST_TP2_H1, 8 * 12800 * 2 + 10240, name="dst_tp2_h1")
+
+        # Populate static even/odd Df2CtxTokDesc[8] maps matching q38_engine_init
+        map0 = bytearray(256)
+        map1 = bytearray(256)
+        for t in range(8):
+            struct.pack_into("<I", map0, t * 32 + 0x14, 2 * t)
+            struct.pack_into("<I", map1, t * 32 + 0x14, 2 * t + 1)
+        gmem.map_region(MAP0_VA, bytes(map0), readonly=True, name="map0")
+        gmem.map_region(MAP1_VA, bytes(map1), readonly=True, name="map1")
+
+        def run_ar_tap(x_init: bytes, p0: bytes, p1: bytes, tap_va: int, tap_mode: int, tap_stride: int) -> None:
+            gmem.write_bytes(X_VA, x_init)
+            gmem.write_bytes(P0_VA, p0)
+            gmem.write_bytes(P1_VA, p1)
+            cb0 = struct.pack(
+                "<QQQQQQQQQIIQII",
+                OUT_F16, X_VA, P0_VA, P1_VA, NW_VA, ST_VA,
+                0, 0, 0, 0, 0,  # my_flag=0, peer_flag=0 -> skip NVLink sync!
+                tap_va, tap_mode, tap_stride,
+            )
+            _run_ctas(ar_code, 512, list(range(B)), cb0, gmem, check_scoreboard=True)
+
+        # Simulate all 5 tap layers with FP16 overflow & NaN edge values across the L33 2560 split!
+        for lidx in range(5):
+            x_vals = [rng.uniform(-4.0, 4.0) for _ in range(B * DIM)]
+            p0_vals = _gen_f16_safe(rng, B * DIM, "mixed")
+            p1_vals = _gen_f16_safe(rng, B * DIM, "mixed")
+            if lidx == 2:
+                # Inject clamping edge cases straddling channel 2559 / 2560 (L33_lo / L33_hi split)
+                x_vals[2558] = 1e6
+                x_vals[2559] = -1e6
+                x_vals[2560] = float("nan")
+                x_vals[2561] = 70000.0
+                x_vals[DIM + 2559] = -70000.0
+                x_vals[DIM + 2560] = float("inf")
+            x_raw = _pack_f32(x_vals)
+            p0_raw = _f32_to_f16_bytes(p0_vals)
+            p1_raw = _f32_to_f16_bytes(p1_vals)
+
+            # TP=1 single call writing contiguous [B, 25600] F32 (stride=102400)
+            run_ar_tap(x_raw, p0_raw, p1_raw, TAP_TP1 + tap_offs_tp1[lidx], 1, 102400)
+
+            # TP=2 reference calls writing rank 0 & rank 1 [B, 12800] F32 (stride=51200)
+            r0_off, r0_m, r1_off, r1_m = tap_spec_tp2[lidx]
+            if r0_m:
+                run_ar_tap(x_raw, p0_raw, p1_raw, TAP_TP2_R0 + r0_off, r0_m, 51200)
+            if r1_m:
+                run_ar_tap(x_raw, p0_raw, p1_raw, TAP_TP2_R1 + r1_off, r1_m, 51200)
+
+        # TP=1 even/odd gather -> half-0 & half-1 [B, 12800] clamped FP16 (plus t=B early exit!)
+        for map_va, dst_va in ((MAP0_VA, DST_TP1_H0), (MAP1_VA, DST_TP1_H1)):
+            cb0 = struct.pack("<QQQQIII", dst_va, TAP_TP1, map_va, ST_VA, 12800, 0, 8)
+            sim = emu_sm70.Sm70Emulator(
+                gather_code, cbuf=_make_cbuf(cb0), gmem=gmem, smem_size=256, check_scoreboard=True,
+            )
+            for ty in range(B + 1):
+                for gx in range(25):
+                    sim.run_cta((128, 1, 1), (gx, ty, 0))
+
+        # TP=2 reference clamped FP16 conversion (ceil(B * 12800 / 5120) = 8 CTAs for B=3)
+        n_ctas = (B * 12800 + 5119) // 5120
+        for src_va, dst_va in ((TAP_TP2_R0, DST_TP2_H0), (TAP_TP2_R1, DST_TP2_H1)):
+            cb0 = struct.pack("<QQI", dst_va, src_va, 0)
+            _run_ctas(clamp_code, 256, list(range(n_ctas)), cb0, gmem, check_scoreboard=True)
+
+        nbytes = B * 12800 * 2
+        self.assertEqual(gmem.read_raw(DST_TP1_H0, nbytes), gmem.read_raw(DST_TP2_H0, nbytes))
+        self.assertEqual(gmem.read_raw(DST_TP1_H1, nbytes), gmem.read_raw(DST_TP2_H1, nbytes))
+
+        # Verify df2_n_ctx == 0 early exit writes zero bytes
+        SENTINEL = b"\x5A" * 64
+        gmem.write_bytes(DST_TP1_H0, SENTINEL)
+        gmem.write_bytes(ST_VA + 48, struct.pack("<I", 0))
+        cb0 = struct.pack("<QQQQIII", DST_TP1_H0, TAP_TP1, MAP0_VA, ST_VA, 12800, 0, 8)
+        sim = emu_sm70.Sm70Emulator(
+            gather_code, cbuf=_make_cbuf(cb0), gmem=gmem, smem_size=256, check_scoreboard=True,
+        )
+        sim.run_cta((128, 1, 1), (0, 0, 0))
+        self.assertEqual(gmem.read_raw(DST_TP1_H0, len(SENTINEL)), SENTINEL)
+
+
+@unittest.skipUnless(
+    IS_LINUX_X64 and DF2_OBJ_PATH.is_file() and bool(_find_nasm()) and bool(shutil.which("ld")),
+    "requires Linux x86-64, build/gguf_dflash2.o, nasm, and ld",
+)
+class TestTp1DFlash2RuntimeHarnesses(unittest.TestCase):
+    def test_df2_upload_weights_tp1_rejects_gguf_and_supp_sync_skips_gpu1(self) -> None:
+        nasm = _find_nasm()
+        # Harness 1: link build/gguf_dflash2.o directly and verify df2_upload_weights_tp1
+        # fails closed (-1) when df2_mode == 0 (GGUF) with 0 GPU calls.
+        h1_asm = r"""
+bits 64
+default rel
+
+extern df2_upload_weights_tp1, df2_mode
+global _start, gpu_set_active, gpu_alloc, gpu_dma_copy
+global q38_get_stage_va, q38_get_act_va, q38_repack_q8_0_planar
+global sys_openat_ro, sys_fstat, sys_fstat_size, sys_mmap_ro, sys_mmap_file
+global sys_munmap, sys_fadvise64_dontneed, sys_close
+global sys_write_str, sys_print_u64, str_eq, str_len, parse_u64, df2_supp_build_inv
+
+section .bss
+gpu_calls: resq 1
+
+section .text
+gpu_set_active:
+gpu_alloc:
+gpu_dma_copy:
+q38_get_stage_va:
+q38_get_act_va:
+q38_repack_q8_0_planar:
+sys_openat_ro:
+sys_fstat:
+sys_fstat_size:
+sys_mmap_ro:
+sys_mmap_file:
+sys_munmap:
+sys_fadvise64_dontneed:
+sys_close:
+sys_write_str:
+sys_print_u64:
+str_eq:
+str_len:
+parse_u64:
+df2_supp_build_inv:
+    inc     qword [rel gpu_calls]
+    xor     eax, eax
+    ret
+
+_start:
+    mov     dword [rel df2_mode], 0
+    call    df2_upload_weights_tp1
+    cmp     rax, -1
+    jne     .fail
+    cmp     qword [rel gpu_calls], 0
+    jne     .fail
+    mov     eax, 231
+    xor     edi, edi
+    syscall
+.fail:
+    mov     eax, 231
+    mov     edi, 1
+    syscall
+"""
+        # Harness 2: assemble spec_ctrl_runtime.inc directly and verify df2_supp_sync_ctrl
+        # under g_tp1_mode=1 with g_dev[1].G_CTRL_VA == 0 (NULL!) writes half-1 supplement rows
+        # into GPU 0 CTRL_DF2_SUPP_ROWS_TP1_OFF (0xA800) without dereferencing GPU 1.
+        h2_asm = r"""
+bits 64
+default rel
+
+%define G_STRIDE 256
+%define G_CTRL_VA 16
+%define CTRL_DF2_STATE_OFF 0x5000
+%define CTRL_DF2_SUPP_ROWS_TP1_OFF 0xA800
+%define VOCAB_HALF 124160
+
+section .bss
+alignb 64
+global g_dev, g_tp1_mode, st_frspec_pre_sharded
+g_dev:                  resb (2 * G_STRIDE)
+g_tp1_mode:             resd 1
+st_frspec_pre_sharded:  resd 1
+alignb 4096
+ctrl0_buf:              resb 0x10000
+perm_lut:               resd 248320
+tok_in:                 resd 4
+
+section .text
+global _start, sys_mmap_anon
+sys_mmap_anon:
+    xor     eax, eax
+    ret
+
+%include "frspec_special_pin.inc"
+%include "spec_ctrl_runtime.inc"
+
+_start:
+    ; Identity perm_to_vocab[i] = i (pre_sharded=1) so tok 20000 -> r0 row 20000,
+    ; and tok 150000 -> r1 row (150000 - 124160) = 25840!
+    ; Note: df2_supp_build_inv calls df2_supp_reset which pins 33 Qwen3.8 special tokens
+    ; (248044..248076 -> rank 1 rows 123884..123916) into slots 0..32 first!
+    lea     rdi, [rel perm_lut]
+    xor     ecx, ecx
+.init_p:
+    mov     [rdi + rcx*4], ecx
+    inc     ecx
+    cmp     ecx, 248320
+    jl      .init_p
+    mov     dword [rel st_frspec_pre_sharded], 1
+
+    lea     rdi, [rel perm_lut]
+    mov     esi, 248320
+    mov     edx, 32768                  ; 32K base -> M_base_local = 16384
+    call    df2_supp_build_inv
+
+    ; Set up TP=1: g_dev[0].G_CTRL_VA = ctrl0_buf, g_dev[1].G_CTRL_VA = 0 (NULL!)
+    lea     rax, [rel ctrl0_buf]
+    mov     [rel g_dev + G_CTRL_VA], rax
+    mov     qword [rel g_dev + G_STRIDE + G_CTRL_VA], 0
+    mov     dword [rel g_tp1_mode], 1
+
+    ; Note 2 supplement tokens: 20000 (rank 0, row 20000) and 150000 (rank 1, row 25840)
+    mov     dword [rel tok_in + 0], 20000
+    mov     dword [rel tok_in + 4], 150000
+    lea     rdi, [rel tok_in]
+    mov     esi, 2
+    call    df2_supp_note_tokens
+    call    df2_supp_sync_ctrl
+
+    ; Verify CTRL_DF2_STATE_OFF[+64] == 35 (33 pinned specials + 2 noted tokens),
+    ; slot 0 is pinned special 248044 (rank 1 row 123884), slots 33 & 34 are 20000 & 150000!
+    lea     r8, [rel ctrl0_buf]
+    cmp     dword [r8 + CTRL_DF2_STATE_OFF + 64], 35
+    jne     .fail
+    cmp     dword [r8 + CTRL_DF2_SUPP_ROWS_OFF + 0], 0xffffffff
+    jne     .fail
+    cmp     dword [r8 + CTRL_DF2_SUPP_ROWS_TP1_OFF + 0], (248044 - VOCAB_HALF)
+    jne     .fail
+    cmp     dword [r8 + CTRL_DF2_SUPP_IDS_OFF + 0], 248044
+    jne     .fail
+    cmp     dword [r8 + CTRL_DF2_SUPP_ROWS_OFF + 33*4], 20000
+    jne     .fail
+    cmp     dword [r8 + CTRL_DF2_SUPP_ROWS_OFF + 34*4], 0xffffffff
+    jne     .fail
+    cmp     dword [r8 + CTRL_DF2_SUPP_ROWS_TP1_OFF + 33*4], 0xffffffff
+    jne     .fail
+    cmp     dword [r8 + CTRL_DF2_SUPP_ROWS_TP1_OFF + 34*4], 25840
+    jne     .fail
+    cmp     dword [r8 + CTRL_DF2_SUPP_IDS_OFF + 33*4], 20000
+    jne     .fail
+    cmp     dword [r8 + CTRL_DF2_SUPP_IDS_OFF + 34*4], 150000
+    jne     .fail
+
+    mov     eax, 231
+    xor     edi, edi
+    syscall
+.fail:
+    mov     eax, 231
+    mov     edi, 1
+    syscall
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            h1_asm_p, h1_obj_p, h1_bin_p = tdp / "h1.asm", tdp / "h1.o", tdp / "h1"
+            h1_asm_p.write_text(h1_asm, encoding="utf-8")
+            subprocess.run([nasm, "-Werror", "-f", "elf64", "-o", str(h1_obj_p), str(h1_asm_p)], check=True)
+            subprocess.run(
+                ["ld", "-static", "-nostdlib", "-z", "noexecstack", "-o", str(h1_bin_p), str(h1_obj_p), str(DF2_OBJ_PATH)],
+                check=True,
+            )
+            subprocess.run([str(h1_bin_p)], check=True, timeout=10)
+
+            h2_asm_p, h2_obj_p, h2_bin_p = tdp / "h2.asm", tdp / "h2.o", tdp / "h2"
+            h2_asm_p.write_text(h2_asm, encoding="utf-8")
+            inc_dir = REPO_ROOT / "engine" / "qwen38"
+            subprocess.run(
+                [nasm, "-Werror", "-f", "elf64", f"-I{inc_dir}", "-o", str(h2_obj_p), str(h2_asm_p)],
+                check=True,
+            )
+            subprocess.run(
+                ["ld", "-static", "-nostdlib", "-z", "noexecstack", "-o", str(h2_bin_p), str(h2_obj_p)],
+                check=True,
+            )
+            subprocess.run([str(h2_bin_p)], check=True, timeout=10)
+
+
 class TestTp1StaticWiring(unittest.TestCase):
     def test_engine_skips_peer_and_caps_chunk_to_256(self) -> None:
         eng = (REPO_ROOT / "engine" / "qwen38" / "qwen38_engine.asm").read_text(encoding="utf-8")
         tp1 = (REPO_ROOT / "engine" / "qwen38" / "tp1_engine.inc").read_text(encoding="utf-8")
         ssr = (REPO_ROOT / "engine" / "qwen38" / "serve_scale_runtime.inc").read_text(encoding="utf-8")
+        df2_rt = (REPO_ROOT / "engine" / "qwen38" / "dflash2_runtime.inc").read_text(encoding="utf-8")
         self.assertIn("%define TP1_MAX_PP_CHUNK      256", eng)
         self.assertIn("TP1_SCRATCH_BYTES", eng)
+        self.assertIn("TP1_DF2_AUX1_BYTES", eng)
+        self.assertIn("TP1_DF2_MAP0_OFF", eng)
+        self.assertIn("TP1_DF2_MAP1_OFF", eng)
+        self.assertIn("CTRL_DF2_SUPP_ROWS_TP1_OFF", eng)
         self.assertIn("st_vfp6_upload_tp1_split", eng)
         self.assertIn("st_vfp6_needs_wf16_dq", eng)
+        self.assertIn("df2_upload_weights_tp1", eng)
         self.assertIn("msg_tp1_hint:", eng)
         self.assertIn("k_tp1_f16_res_rmsnorm_sm70", tp1)
         self.assertIn("k_tp1_f16_res_rmsnorm_b8_sm70", tp1)
         self.assertIn("k_tp1_f32_res_rmsnorm_b8_sm70", tp1)
-        # Ensure TP=1 graph builder never invokes any NVLink AR kernel or Async CE metadata
-        self.assertNotIn("k_nvlink_", tp1)
+        self.assertIn("build_tp1_df2_graphs", tp1)
+        self.assertIn("emit_tp1_df2_phase2a", tp1)
+        self.assertIn("k_df2_ms_gather_f16_sm70", tp1)
+        self.assertIn("g_tp1_df2_ing_g0_qmd", df2_rt)
+        self.assertIn("g_tp1_df2_ing_g1_qmd", df2_rt)
+        # Ensure TP=1 graph builder never uses NVLink barriers, peer slabs, or Async CE metadata
+        self.assertNotIn("k_nvlink_barrier_only", tp1)
+        self.assertNotIn("k_nvlink_ar_f16_res_rmsnorm_f16_v2_640", tp1)
+        self.assertNotIn("k_nvlink_rs_", tp1)
+        self.assertNotIn("G_PEER_VA", tp1)
+        self.assertNotIn("PEER_", tp1)
         self.assertNotIn("add_sp_ar_meta", tp1)
         self.assertNotIn("add_sp_cons_meta", tp1)
         self.assertNotIn("GPU_ALLOC_PEER", tp1)
-        # Auto --embed-host uses g_n_ranks and avoids GPU-1 FB min in TP=1
+        # Auto --embed-host uses g_n_ranks, TP=1 DFlash2 VRAM budget, and avoids GPU-1 FB min in TP=1
         self.assertIn("mov     edi, [rel g_n_ranks]", ssr)
+        self.assertIn("TP1_DF2_AUX1_BYTES", ssr)
         self.assertIn(".cae_fb_ok:", ssr)
 
 

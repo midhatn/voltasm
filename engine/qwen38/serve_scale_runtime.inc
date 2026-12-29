@@ -428,10 +428,26 @@ q38_check_host_ram_and_auto_embed:
     add     rax, [rel g_rope_invf_off]
     add     rax, 0x1000
     mov     rdx, (1 << 20)
+    cmp     dword [rel df2_enabled], 0
+    je      .cae_tp1_wf_chk
+    mov     rdx, (6 << 20)
+.cae_tp1_wf_chk:
     mov     rsi, (176 << 20)
     cmp     dword [rel g_tp1_needs_wf16_dq], 0
     cmovnz  rdx, rsi
     add     rax, rdx
+    cmp     dword [rel df2_enabled], 0
+    je      .cae_sc_done
+    ; TP=1 DFlash2: aux0 (68 MiB) + aux1 (44 MiB) + VFP6 (1522 MiB) or FP8 (1910 MiB) + optional 1-bit (156 MiB)
+    add     rax, (DF2_AUX_TOTAL_BYTES + TP1_DF2_AUX1_BYTES)
+    mov     rdx, 0x5F200000                 ; VFP6: 788 + 668 + 66 = 1522 MiB
+    mov     rsi, 0x77600000                 ; FP8:  988 + 856 + 66 = 1910 MiB
+    cmp     dword [rel df2_mode], 2
+    cmove   rdx, rsi
+    add     rax, rdx
+    cmp     dword [rel g_lmh_1bit_kg], 0
+    je      .cae_sc_done
+    add     rax, (2 * LMH1B_ALLOC_BYTES)
     jmp     .cae_sc_done
 .cae_sc_tp2:
     mov     rax, (PROG_ARENA_BYTES + QMD_ARENA_BYTES + ACT_TOTAL_BYTES + ST_TOTAL_BYTES + PEER_TOTAL_BYTES + (19 << 20))

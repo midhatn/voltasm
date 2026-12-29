@@ -262,8 +262,11 @@ fill_df2_rope:
     mov     r9d, [rsp + 20]
     mov     [r12 + rax*4], r8d
     mov     [r12 + rax*4 + 0x800], r9d
+    test    r13, r13
+    jz      .i_no_r13
     mov     [r13 + rax*4], r8d
     mov     [r13 + rax*4 + 0x800], r9d
+.i_no_r13:
     inc     ecx
     cmp     ecx, 64
     jl      .i_lp
@@ -2023,7 +2026,7 @@ build_df2_graphs:
     ret
 
 
-; Copy contiguous host CTRL_DF2_STATE_OFF..(+nbytes) -> VRAM ACT_STATE_OFF on BOTH GPUs!
+; Copy contiguous host CTRL_DF2_STATE_OFF..(+nbytes) -> VRAM ACT_STATE_OFF (GPU 0 only in TP=1, BOTH in TP=2)!
 sync_df2_state_to_vram:
     push    rbx
     mov     ebx, edi
@@ -2036,6 +2039,8 @@ sync_df2_state_to_vram:
     add     rsi, CTRL_DF2_STATE_OFF
     mov     edx, ebx
     call    gpu_dma_copy
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .sds_ret
     mov     edi, 1
     call    gpu_set_active
     mov     rdi, [rel g_dev + G_STRIDE + G_ACT_VA]
@@ -2044,6 +2049,7 @@ sync_df2_state_to_vram:
     add     rsi, CTRL_DF2_STATE_OFF
     mov     edx, ebx
     call    gpu_dma_copy
+.sds_ret:
     pop     rbx
     ret
 
@@ -2063,6 +2069,8 @@ submit_and_wait_dual:
     mov     eax, [rcx + QMD_REL0_PAYLOAD_OFF]
     lfence
 
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .swd_tp1_sub
     lea     rbx, [rel g_dev + G_STRIDE]
     inc     qword [rbx + G_SEM_SEQ]
     mov     rax, [rbx + G_SEM_SEQ]
@@ -2071,6 +2079,7 @@ submit_and_wait_dual:
     mfence
     mov     eax, [rcx + QMD_REL0_PAYLOAD_OFF]
     lfence
+.swd_tp1_sub:
     sfence
 
     xor     edi, edi
@@ -2080,6 +2089,8 @@ submit_and_wait_dual:
     mov     esi, 8
     call    gpu_submit_compute
 
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .swd_wait0
     mov     edi, 1
     call    gpu_set_active
     mov     rdi, [rel g_dev + G_STRIDE + G_CTRL_VA]
@@ -2087,6 +2098,7 @@ submit_and_wait_dual:
     mov     esi, 8
     call    gpu_submit_compute
 
+.swd_wait0:
     mov     rdi, [rel g_dev + G_CTRL_VA]
     add     rdi, CTRL_SEM_OFF
     mov     rsi, [rel g_dev + G_SEM_SEQ]
@@ -2098,6 +2110,8 @@ submit_and_wait_dual:
     mov     rax, -1
     jmp     .ret
 .w0_ok:
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .w1_ok
     mov     rdi, [rel g_dev + G_STRIDE + G_CTRL_VA]
     add     rdi, CTRL_SEM_OFF
     mov     rsi, [rel g_dev + G_STRIDE + G_SEM_SEQ]
@@ -2136,8 +2150,12 @@ q38_df2_ingest_tap_slice:
 .n_ok:
     mov     rdi, [rel g_dev + G_CTRL_VA]
     add     rdi, CTRL_DF2_RCOS_CTX_OFF
+    xor     esi, esi
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .ing_rope_call
     mov     rsi, [rel g_dev + G_STRIDE + G_CTRL_VA]
     add     rsi, CTRL_DF2_RCOS_CTX_OFF
+.ing_rope_call:
     mov     edx, r14d
     mov     ecx, ebx
     call    fill_df2_rope
@@ -2149,6 +2167,8 @@ q38_df2_ingest_tap_slice:
     mov     [r8 + 40], eax
     mov     [r8 + 48], ebx
     mov     [r8 + 52], r14d
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .ing_tp1_patch
     mov     r8, [rel g_dev + G_STRIDE + G_CTRL_VA]
     add     r8, CTRL_DF2_STATE_OFF
     mov     [r8 + 40], eax
@@ -2179,6 +2199,19 @@ q38_df2_ingest_tap_slice:
     shr     ecx, 1
     mov     [rdx + 12*4], ecx
     mov     [rsi + 12*4], ecx
+    jmp     .ing_gx_ok
+.ing_tp1_patch:
+    ; TP=1: all 5 tap layers live contiguously as [B, 25600] f32 (102,400 B/tok) in G_DF2_AUX_VA[0]!
+    ; Patch src_va (c0[0x168]) on BOTH half-0 and half-1 k_df2_ms_gather_f16_sm70 QMDs!
+    mov     rax, r12
+    imul    rax, 102400
+    mov     rcx, [rel g_dev + G_DF2_AUX_VA]
+    add     rcx, DF2_TAP_OFF
+    add     rcx, rax
+    mov     rdx, [rel g_tp1_df2_ing_g0_qmd]
+    mov     [rdx + QSLOT_CBUF_OFF + 0x168], rcx
+    mov     rsi, [rel g_tp1_df2_ing_g1_qmd]
+    mov     [rsi + QSLOT_CBUF_OFF + 0x168], rcx
 .ing_gx_ok:
 
     mov     edi, 0x1100
@@ -2213,6 +2246,8 @@ q38_df2_begin_decode:
 
     cmp     dword [rel g_conv_parity], 0
     je      .conv_synced
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .cs_tp1
     xor     ebx, ebx
 .cs_lp:
     mov     edi, ebx
@@ -2228,6 +2263,19 @@ q38_df2_begin_decode:
     inc     ebx
     cmp     ebx, 2
     jl      .cs_lp
+    jmp     .cs_after
+.cs_tp1:
+    xor     edi, edi
+    call    gpu_set_active
+    mov     rdi, [rel g_dev + G_ST_VA]
+    lea     rsi, [rdi + ST_CONV1_OFF]
+    mov     rdx, (48 * ST_CONV_LAYER)
+    call    gpu_dma_copy
+    mov     rdi, [rel g_tp1_st_va]
+    lea     rsi, [rdi + ST_CONV1_OFF]
+    mov     rdx, (48 * ST_CONV_LAYER)
+    call    gpu_dma_copy
+.cs_after:
     call    q38_loop_sync_conv_for_spec
     mov     dword [rel g_conv_parity], 0
 .conv_synced:
@@ -2319,9 +2367,12 @@ q38_df2_step:
     mov     rbx, [rel g_dev + G_CTRL_VA]
     mov     [rbx + CTRL_DF2_STATE_OFF + 32], eax
     mov     [rbx + CTRL_DF2_STATE_OFF + 36], edx
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .b1_st_ok
     mov     rbx, [rel g_dev + G_STRIDE + G_CTRL_VA]
     mov     [rbx + CTRL_DF2_STATE_OFF + 32], eax
     mov     [rbx + CTRL_DF2_STATE_OFF + 36], edx
+.b1_st_ok:
     mov     edi, 64
     call    sync_df2_state_to_vram
     call    sys_clock_ns
@@ -2375,15 +2426,23 @@ q38_df2_step:
     jz      .skip_ctx_rope
     mov     rdi, [rel g_dev + G_CTRL_VA]
     add     rdi, CTRL_DF2_RCOS_CTX_OFF
+    xor     esi, esi
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .df2_cr_call
     mov     rsi, [rel g_dev + G_STRIDE + G_CTRL_VA]
     add     rsi, CTRL_DF2_RCOS_CTX_OFF
+.df2_cr_call:
     mov     edx, [rel g_df2_ctx_pos0]
     call    fill_df2_rope
 .skip_ctx_rope:
     mov     rdi, [rel g_dev + G_CTRL_VA]
     add     rdi, CTRL_DF2_RCOS_BLK_OFF
+    xor     esi, esi
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .df2_br_call
     mov     rsi, [rel g_dev + G_STRIDE + G_CTRL_VA]
     add     rsi, CTRL_DF2_RCOS_BLK_OFF
+.df2_br_call:
     mov     edx, [rel g_df2_ctx_len]
     mov     ecx, 8
     call    fill_df2_rope
@@ -2412,13 +2471,16 @@ q38_df2_step:
     mov     [rbx + CTRL_DF2_STATE_OFF + 56], r11d
     mov     [rbx + CTRL_DF2_TOKS_OFF], r11d
     inc     ecx
-    cmp     ecx, 2
+    cmp     ecx, [rel g_n_ranks]
     jl      .df2_st_lp
 
     mov     rbx, [rel g_dev + G_CTRL_VA]
     mov     dword [rbx + CTRL_DF2_STATE_OFF + 16], 7
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .df2_b7_ok
     mov     rbx, [rel g_dev + G_STRIDE + G_CTRL_VA]
     mov     dword [rbx + CTRL_DF2_STATE_OFF + 16], 7
+.df2_b7_ok:
     call    df2_supp_sync_ctrl
     mov     edi, 0x2100
     call    sync_df2_state_to_vram
@@ -2602,7 +2664,7 @@ q38_df2_step:
     jmp     .sp_pt_lp
 .sp_pt_done:
     inc     r13d
-    cmp     r13d, 2
+    cmp     r13d, [rel g_n_ranks]
     jl      .sp_rank
 
     mov     [rel g_last_spec_patched_B], r15d
@@ -2645,6 +2707,10 @@ q38_df2_step:
     add     r8, CTRL_OUT_OFF
     mov     r9, [rel g_dev + G_STRIDE + G_CTRL_VA]
     add     r9, CTRL_OUT_OFF
+    cmp     dword [rel g_tp1_mode], 0
+    je      .sp_gr_r9_ok
+    lea     r9, [r8 + (CTRL_OUT_TP1_OFF - CTRL_OUT_OFF)]
+.sp_gr_r9_ok:
     mov     rdi, [rsp + 16]
     xor     ecx, ecx
 .red_lp:
@@ -2733,10 +2799,13 @@ q38_df2_flush:
     add     r8, CTRL_DF2_STATE_OFF
     mov     [r8 + 32], eax
     mov     [r8 + 36], edx
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .fl_st_ok
     mov     r8, [rel g_dev + G_STRIDE + G_CTRL_VA]
     add     r8, CTRL_DF2_STATE_OFF
     mov     [r8 + 32], eax
     mov     [r8 + 36], edx
+.fl_st_ok:
 
     mov     edi, 64
     call    sync_df2_state_to_vram
@@ -3751,6 +3820,10 @@ q38_df2_lmh_1bit_init:
     cmp     dword [rel g_gpu_poisoned], 0
     jne     .l1bi_oom
     mov     edi, r13d
+    cmp     dword [rel g_tp1_mode], 0
+    je      .l1bi_al_sa
+    xor     edi, edi
+.l1bi_al_sa:
     call    gpu_set_active
     mov     rdi, LMH1B_RAW_BYTES
     xor     esi, esi
@@ -3765,12 +3838,21 @@ q38_df2_lmh_1bit_init:
     cmp     r13d, 2
     jl      .l1bi_alloc_rk
 
-    ; Submit 2-QMD DEP0-chained build (build_mu -> build_index) on BOTH GPUs concurrently!
+    ; Submit 2-QMD DEP0-chained build (build_mu -> build_index):
+    ;   TP=2: concurrent on GPU 0 and GPU 1; TP=1: sequential half 0 -> half 1 on GPU 0!
     xor     r13d, r13d
 .l1bi_sub_rk:
     mov     edi, r13d
+    cmp     dword [rel g_tp1_mode], 0
+    je      .l1bi_sub_sa
+    xor     edi, edi
+.l1bi_sub_sa:
     call    gpu_set_active
     mov     rax, r13
+    cmp     dword [rel g_tp1_mode], 0
+    je      .l1bi_sub_dev
+    xor     eax, eax                            ; TP=1 uses g_dev[0] (QMD/WF16/CTRL/PROG/SEM_SEQ)
+.l1bi_sub_dev:
     imul    rax, G_STRIDE
     lea     r12, [rel g_dev]
     add     r12, rax
@@ -3901,11 +3983,25 @@ q38_df2_lmh_1bit_init:
     mov     rdi, r8
     mov     esi, 8
     call    gpu_submit_compute
+    cmp     dword [rel g_tp1_mode], 0
+    je      .l1bi_sub_nxt
+    ; TP=1: wait for half r13d on GPU 0 before reusing g_dev[0] QMD/WF16 scratch for half 1!
+    mov     rdi, [r12 + G_CTRL_VA]
+    add     rdi, CTRL_SEM_OFF
+    mov     rsi, [r12 + G_SEM_SEQ]
+    call    gpu_wait_u64
+    test    rax, rax
+    js      .l1bi_gpu_fail
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .l1bi_gpu_fail
+.l1bi_sub_nxt:
     inc     r13d
     cmp     r13d, 2
     jl      .l1bi_sub_rk
 
-    ; Wait for both GPUs to finish building W_bin + rn_f16
+    ; Wait for both GPUs to finish building W_bin + rn_f16 (TP=1 already waited sequentially!)
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .l1bi_wt_done
     xor     r13d, r13d
 .l1bi_wt_rk:
     mov     edi, r13d
@@ -3925,6 +4021,7 @@ q38_df2_lmh_1bit_init:
     inc     r13d
     cmp     r13d, 2
     jl      .l1bi_wt_rk
+.l1bi_wt_done:
 
     call    sys_clock_ns
     sub     rax, [rsp + 0]                      ; elapsed ns
@@ -3976,6 +4073,10 @@ q38_df2_lmh_1bit_init:
     test    rax, rax
     jz      .l1bi_free_nxt
     mov     edi, ebx
+    cmp     dword [rel g_tp1_mode], 0
+    je      .l1bi_fr_sa
+    xor     edi, edi
+.l1bi_fr_sa:
     call    gpu_set_active
     lea     rcx, [rel g_lmh_1bit_va]
     mov     rdi, [rcx + rbx*8]

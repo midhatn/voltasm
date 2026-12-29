@@ -822,14 +822,18 @@ df2_supp_note_tokens:
     ret
 
 ; void df2_supp_sync_ctrl()
-;   Writes g_supp_cnt -> BOTH GPUs' CTRL_DF2_STATE_OFF[+64], and copies
-;   2 KiB row/id arrays into CTRL_DF2_SUPP_ROWS_OFF / CTRL_DF2_SUPP_IDS_OFF when dirty!
+;   Writes g_supp_cnt -> CTRL_DF2_STATE_OFF[+64], and copies 2 KiB row/id
+;   arrays into CTRL_DF2_SUPP_ROWS_OFF / CTRL_DF2_SUPP_IDS_OFF (and in TP=1,
+;   half-1 rows into CTRL_DF2_SUPP_ROWS_TP1_OFF on GPU 0) when dirty!
 df2_supp_sync_ctrl:
     mov     eax, [rel g_supp_cnt]
     mov     r8, [rel g_dev + G_CTRL_VA]
-    mov     r9, [rel g_dev + G_STRIDE + G_CTRL_VA]
     mov     [r8 + CTRL_DF2_STATE_OFF + 64], eax
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .dsc_cnt_ok
+    mov     r9, [rel g_dev + G_STRIDE + G_CTRL_VA]
     mov     [r9 + CTRL_DF2_STATE_OFF + 64], eax
+.dsc_cnt_ok:
     cmp     dword [rel g_supp_dirty], 0
     je      .dsc_ret
     mov     dword [rel g_supp_dirty], 0
@@ -839,25 +843,37 @@ df2_supp_sync_ctrl:
     push    rdi
     push    rcx
     cld
-    ; GPU 0 local rows
+    ; GPU 0 / half 0 local rows
     lea     rdi, [r8 + CTRL_DF2_SUPP_ROWS_OFF]
     lea     rsi, [rel g_supp_row_r0]
     mov     ecx, DF2_SUPP_CAP
     rep     movsd
+    ; Canonical vocab IDs on GPU 0
+    lea     rdi, [r8 + CTRL_DF2_SUPP_IDS_OFF]
+    lea     rsi, [rel g_supp_vocab_ids]
+    mov     ecx, DF2_SUPP_CAP
+    rep     movsd
+    cmp     dword [rel g_tp1_mode], 0
+    jne     .dsc_tp1_r1
+    mov     r9, [rel g_dev + G_STRIDE + G_CTRL_VA]
     ; GPU 1 local rows
     lea     rdi, [r9 + CTRL_DF2_SUPP_ROWS_OFF]
     lea     rsi, [rel g_supp_row_r1]
     mov     ecx, DF2_SUPP_CAP
     rep     movsd
-    ; Both GPUs canonical vocab IDs
-    lea     rdi, [r8 + CTRL_DF2_SUPP_IDS_OFF]
-    lea     rsi, [rel g_supp_vocab_ids]
-    mov     ecx, DF2_SUPP_CAP
-    rep     movsd
+    ; GPU 1 canonical vocab IDs
     lea     rdi, [r9 + CTRL_DF2_SUPP_IDS_OFF]
     lea     rsi, [rel g_supp_vocab_ids]
     mov     ecx, DF2_SUPP_CAP
     rep     movsd
+    jmp     .dsc_done
+.dsc_tp1_r1:
+    ; TP=1 half 1 local rows inside GPU 0 G_CTRL_VA + CTRL_DF2_SUPP_ROWS_TP1_OFF
+    lea     rdi, [r8 + CTRL_DF2_SUPP_ROWS_TP1_OFF]
+    lea     rsi, [rel g_supp_row_r1]
+    mov     ecx, DF2_SUPP_CAP
+    rep     movsd
+.dsc_done:
     sfence
     pop     rcx
     pop     rdi

@@ -17,8 +17,10 @@
 ; Exact 2 MiB-aligned VRAM slab sizes for VFP6 and FP8 drafters
 %define DF2_VFP6_SLAB0_BYTES    0x31400000      ; 788 MiB (779.4 MiB used)
 %define DF2_VFP6_SLAB1_BYTES    0x2D000000      ; 720 MiB (714.0 MiB used + 66 MiB peer)
+%define DF2_VFP6_SLAB1_TP1_BYTES 0x29C00000     ; 668 MiB (664.1 MiB sharded-only, -52 MiB shared!)
 %define DF2_FP8_SLAB0_BYTES     0x3DC00000      ; 988 MiB (979.9 MiB used)
 %define DF2_FP8_SLAB1_BYTES     0x39A00000      ; 922 MiB (914.2 MiB used + 66 MiB peer)
+%define DF2_FP8_SLAB1_TP1_BYTES 0x35800000      ; 856 MiB (851.1 MiB sharded-only, -66 MiB shared!)
 
 %define DF2_ST_STAGE_FLUSH      (4 << 20)       ; 4 MiB H2D staging flush watermark
 
@@ -129,6 +131,7 @@ df2_st_m_fp8:   db "FP8-E4M3", 0
 df2_st_msg_ok2: db ", mask_id=", 0
 df2_st_msg_err: db "[ERR] DFlash2 Safetensors load/parse failed!", 10, 0
 df2_st_up_ok1:  db "[OK] DFlash2 TP=2 ", 0
+df2_st_up_tp1:  db "[OK] DFlash2 TP=1 ", 0
 df2_st_up_ok2:  db " weights uploaded (GPU0 MB=", 0
 
 section .bss
@@ -1981,6 +1984,10 @@ df2_st_upload_weights:
     xor     r12d, r12d
 .rank_lp:
     mov     edi, r12d
+    cmp     dword [rel df2_tp1_upload], 0
+    je      .rank_gpu_set
+    xor     edi, edi
+.rank_gpu_set:
     call    gpu_set_active
 
     cmp     dword [rel df2_mode], DF2_MODE_FP8
@@ -1989,12 +1996,18 @@ df2_st_upload_weights:
     test    r12d, r12d
     jz      .sz_ok
     mov     rdi, DF2_VFP6_SLAB1_BYTES
+    cmp     dword [rel df2_tp1_upload], 0
+    je      .sz_ok
+    mov     rdi, DF2_VFP6_SLAB1_TP1_BYTES
     jmp     .sz_ok
 .sz_fp8:
     mov     rdi, DF2_FP8_SLAB0_BYTES
     test    r12d, r12d
     jz      .sz_ok
     mov     rdi, DF2_FP8_SLAB1_BYTES
+    cmp     dword [rel df2_tp1_upload], 0
+    je      .sz_ok
+    mov     rdi, DF2_FP8_SLAB1_TP1_BYTES
 .sz_ok:
     lea     rcx, [rel df2_slab_lim]
     mov     [rcx + r12*8], rdi
@@ -2008,6 +2021,31 @@ df2_st_upload_weights:
     mov     qword [rcx + r12*8], 0
 
     ; 1. Global F32 norms + contiguous [5, 128] k_norm table
+    ;    In TP=1 half 1 (r12d == 1), alias half 0 pointers directly (0 B duplicated)!
+    test    r12d, r12d
+    jz      .glob_f32_up
+    cmp     dword [rel df2_tp1_upload], 0
+    je      .glob_f32_up
+    mov     rax, [rel df2_gpu_enc_norm]
+    mov     [rel df2_gpu_enc_norm + 8], rax
+    mov     rax, [rel df2_gpu_out_norm]
+    mov     [rel df2_gpu_out_norm + 8], rax
+    mov     rax, [rel df2_gpu_knorm_5l]
+    mov     [rel df2_gpu_knorm_5l + 8], rax
+    xor     r13d, r13d
+.kn_tp1_lp:
+    mov     eax, r13d
+    shl     eax, 4
+    add     eax, DF2_G_KNORM
+    lea     rcx, [rel df2_gpu_layers]
+    mov     r14, [rcx + rax*8]
+    add     eax, (5 * 16)
+    mov     [rcx + rax*8], r14
+    inc     r13d
+    cmp     r13d, 5
+    jl      .kn_tp1_lp
+    jmp     .glob_f32_done
+.glob_f32_up:
     mov     edi, r12d
     lea     rsi, [rel df2_st_glob + DF2_ST_ENC_NORM * DS_SIZE]
     call    df2_st_upload_f32
@@ -2054,6 +2092,7 @@ df2_st_upload_weights:
     inc     r13d
     cmp     r13d, 5
     jl      .kn_lp
+.glob_f32_done:
 
     ; 2. fc ([5120, 12800], SH_COL_HALF)
     mov     edi, r12d
@@ -2213,6 +2252,31 @@ df2_st_upload_weights:
     %%nosc:
     %endmacro
 
+    test    r12d, r12d
+    jz      .lay_full_up
+    cmp     dword [rel df2_tp1_upload], 0
+    je      .lay_full_up
+    ; TP=1 half 1: alias replicated F32 norms, conv bases, and DF2_SH_FULL conv_proj from half 0!
+    mov     rax, [r15 - (5 * 128) + DF2_G_ATTN_NORM*8]
+    mov     [r15 + DF2_G_ATTN_NORM*8], rax
+    mov     rax, [r15 - (5 * 128) + DF2_G_FFN_NORM*8]
+    mov     [r15 + DF2_G_FFN_NORM*8], rax
+    mov     rax, [r15 - (5 * 128) + DF2_G_QNORM*8]
+    mov     [r15 + DF2_G_QNORM*8], rax
+    mov     rax, [r15 - (5 * 128) + DF2_G_ATTN_CBASE*8]
+    mov     [r15 + DF2_G_ATTN_CBASE*8], rax
+    mov     rax, [r15 - (5 * 128) + DF2_G_FFN_CBASE*8]
+    mov     [r15 + DF2_G_FFN_CBASE*8], rax
+    mov     rax, [r15 - (5 * 128) + DF2_G_ATTN_CPROJ*8]
+    mov     [r15 + DF2_G_ATTN_CPROJ*8], rax
+    mov     rax, [rbp - (5 * 128) + DF2_G_ATTN_CPROJ*8]
+    mov     [rbp + DF2_G_ATTN_CPROJ*8], rax
+    mov     rax, [r15 - (5 * 128) + DF2_G_FFN_CPROJ*8]
+    mov     [r15 + DF2_G_FFN_CPROJ*8], rax
+    mov     rax, [rbp - (5 * 128) + DF2_G_FFN_CPROJ*8]
+    mov     [rbp + DF2_G_FFN_CPROJ*8], rax
+    jmp     .lay_full_done
+.lay_full_up:
     UP_ST_F32  DH_SL_ATTN_NORM, DF2_G_ATTN_NORM
     UP_ST_F32  DH_SL_FFN_NORM,  DF2_G_FFN_NORM
     UP_ST_F32  DH_SL_QNORM,     DF2_G_QNORM
@@ -2221,6 +2285,7 @@ df2_st_upload_weights:
 
     UP_ST_QMAT DH_SL_ATTN_CP,   DF2_G_ATTN_CPROJ, DF2_SH_FULL
     UP_ST_QMAT DH_SL_FFN_CP,    DF2_G_FFN_CPROJ,  DF2_SH_FULL
+.lay_full_done:
 
     ; Fused QKV ([3072, 5120] = Q_half(2048) + K_half(512) + V_half(512), SH_ROW_HALF)
     mov     rsi, (96 * 20 * 6400)
@@ -2346,15 +2411,26 @@ df2_st_upload_weights:
 
 .sel_g1:
     mov     edi, 1
+    mov     esi, GPU_ALLOC_PEER
+    cmp     dword [rel df2_tp1_upload], 0
+    je      .sel_g1_alloc
+    xor     edi, edi
+    xor     esi, esi                            ; TP=1: local GPU 0 alloc, zero GPU_ALLOC_PEER!
+.sel_g1_alloc:
+    push    rsi
     call    gpu_set_active
+    pop     rsi
     mov     rdi, DF2_PEER_BYTES
-    mov     rsi, GPU_ALLOC_PEER
     call    gpu_alloc
     test    rax, rax
     jz      .up_err
     mov     [rel df2_gpu_sel_succ], rax
 
     mov     edi, 1
+    cmp     dword [rel df2_tp1_upload], 0
+    je      .sel_g1_cb
+    xor     edi, edi
+.sel_g1_cb:
     lea     rsi, [rel df2_st_glob + DF2_ST_SEL_SUCC * DS_SIZE]
     mov     rdx, rax
     call    df2_st_upload_codebook
@@ -2367,6 +2443,10 @@ df2_st_upload_weights:
     jl      .rank_lp
 
     lea     rdi, [rel df2_st_up_ok1]
+    cmp     dword [rel df2_tp1_upload], 0
+    je      .pu_hdr
+    lea     rdi, [rel df2_st_up_tp1]
+.pu_hdr:
     call    sys_write_str
     lea     rdi, [rel df2_st_m_vfp6]
     cmp     dword [rel df2_mode], DF2_MODE_FP8
@@ -2376,6 +2456,18 @@ df2_st_upload_weights:
     call    sys_write_str
     lea     rdi, [rel df2_st_up_ok2]
     call    sys_write_str
+    cmp     dword [rel df2_tp1_upload], 0
+    je      .pu_tp2_mb
+    mov     rdi, [rel df2_slab_off]
+    add     rdi, [rel df2_slab_off + 8]
+    add     rdi, 67543040
+    shr     rdi, 20
+    call    sys_print_u64
+    lea     rdi, [rel df2_msg_end]
+    call    sys_write_str
+    xor     eax, eax
+    jmp     .up_unmap
+.pu_tp2_mb:
     mov     rdi, [rel df2_slab_off]
     shr     rdi, 20
     call    sys_print_u64
