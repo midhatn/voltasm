@@ -763,6 +763,7 @@ class TestDiamondV3DecodeSm70(unittest.TestCase):
             r"\.bn8_i3g128:\s+"
             r"cmp\s+ecx,\s*5120\s+jne\s+\.bn8_i3g128_8w\s+"
             r"test\s+r8d,\s*511\s+jnz\s+\.bn8_i3g128_8w\s+"
+            r"(?:%ifdef\s+I3G128_V2_LEGACY\s+)?"
             r"lea\s+rbx,\s*\[rel k_gemv_bn8_i3g128_16w_sm70\]",
             eng,
         )

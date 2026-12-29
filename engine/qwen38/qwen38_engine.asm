@@ -56,6 +56,17 @@ extern k_gemv_bn8_i8g64_16w_v2_sm70
 extern k_gemv_bn8_ffn_swiglu_i3g128_sm70
 extern k_gemv_bn8_i3g128_bm32_multi_sm70
 extern k_gemv_bn8_i3g128_16w_sm70
+extern k_gemv_bn8_ffn_swiglu_i3g128_v2_sm70
+extern k_gemv_bn8_i3g128_bm32_multi_v2_sm70
+extern k_gemv_bn8_i3g128_16w_v2_sm70
+extern k_gemv_bn8_i8g64_16w_dual_sm70
+extern k_gemv_bn8_i3g128_16w_dual_sm70
+extern k_gemv_bn8_i3g128_bm32_multi_dual_sm70
+extern k_gemv_bn8_ffn_swiglu_i3g128_dual_sm70
+extern k_gemv_bn8_vfp6_db_dual_sm70
+extern k_gemv_bn8_vfp6_bm32_multi_dual_sm70
+extern k_gemv_bn8_ffn_swiglu_vfp6_dual_sm70
+extern k_gdn_decode_fused_b8_dual_sm70
 extern k_tp1_f16_res_rmsnorm_sm70, k_tp1_f16_res_rmsnorm_b8_sm70, k_tp1_f32_res_rmsnorm_b8_sm70
 extern k_frspec_remap_top16_sm70
 extern k_kv_write_q8_0_64_sm70, k_flash_decode_q8_0_64_idp4a_sm70, k_flash_decode_q8_0_64_red_sm70
@@ -462,7 +473,10 @@ global q38_print_profile
 %define TP1_DF2_T16A_ID_OFF   0x0D50000 ; 128 KiB [7, 3840] u32 half-0 draft top-16 IDs
 %define TP1_DF2_T16B_VAL_OFF  0x0D70000 ; 128 KiB [7, 3840] f32 half-1 draft top-16 values
 %define TP1_DF2_T16B_ID_OFF   0x0D90000 ; 128 KiB [7, 3840] u32 half-1 draft top-16 IDs (ends 0xDB0000)
-%define TP1_SCRATCH_BYTES     0x0E00000 ; 14 MiB pure local VRAM (vs 33 MiB peer slab)
+%define TP1_GDN_DESC_B8_OFF   0x0DB0000 ; 12 KiB [48, 2, 16] u64 dual GDN descriptors (B<=8 normal)
+%define TP1_GDN_DESC_SPEC_OFF 0x0DB4000 ; 12 KiB [48, 2, 16] u64 dual GDN descriptors (Mech-D verify)
+%define TP1_SCRATCH_BYTES     0x0E00000 ; 14 MiB pure local VRAM (vs 33 MiB peer slab; +0 B delta!)
+%define TP1_DUAL_ACT_STRIDE   0x0100000 ; 1 MiB disjoint half-1 offset in B<=8 ACT_BUF{A,B,C,Y,XF16}
 %define TP1_DF2_MECHD1_OFF    0x1400000 ; Half-1 48L Mech-D rollback after 20 MiB 5L KV ring (0..0x1400000)
 %define TP1_DF2_AUX1_BYTES    0x2C00000 ; 44 MiB (20 MiB 5L KV ring + 22.5 MiB Mech-D, 2 MiB aligned; -24 MiB!)
 
@@ -2048,7 +2062,11 @@ emit_bn8_gemm:
     jne     .bn8_i3g128_8w
     test    r8d, 511
     jnz     .bn8_i3g128_8w
+%ifdef I3G128_V2_LEGACY
     lea     rbx, [rel k_gemv_bn8_i3g128_16w_sm70]
+%else
+    lea     rbx, [rel k_gemv_bn8_i3g128_16w_v2_sm70]
+%endif
     mov     dword [rsp + 40], 512               ; 16 warps x 160 CTAs = 2 CTAs/SM = 32 warps/SM
     mov     ebp, ecx
     shr     ebp, 5                              ; grid_x = 160
@@ -5788,7 +5806,11 @@ q38_engine_init:
     je      .b8_gdn_qkv_vfp6
     cmp     ecx, QT_I3G128_RD32
     jne     .b8_gdn_qkv_unfused
+%ifdef I3G128_V2_LEGACY
     EMIT_Q  k_gemv_bn8_i3g128_bm32_multi_sm70, 256, 1, 256, 64, 0x2400
+%else
+    EMIT_Q  k_gemv_bn8_i3g128_bm32_multi_v2_sm70, 256, 1, 256, 64, 0x2400
+%endif
     jmp     .b8_gdn_qkv_cbuf
 .b8_gdn_qkv_vfp6:
     EMIT_Q  k_gemv_bn8_vfp6_bm32_multi_sm70, 256, 1, 256, 64, 0x2400
@@ -5971,7 +5993,11 @@ q38_engine_init:
     je      .b8_att_qkv_vfp6
     cmp     ecx, QT_I3G128_RD32
     jne     .b8_att_qkv_unfused
+%ifdef I3G128_V2_LEGACY
     EMIT_Q  k_gemv_bn8_i3g128_bm32_multi_sm70, 224, 1, 256, 64, 0x2400
+%else
+    EMIT_Q  k_gemv_bn8_i3g128_bm32_multi_v2_sm70, 224, 1, 256, 64, 0x2400
+%endif
     jmp     .b8_att_qkv_cbuf
 .b8_att_qkv_vfp6:
     EMIT_Q  k_gemv_bn8_vfp6_bm32_multi_sm70, 224, 1, 256, 64, 0x2400
@@ -6500,7 +6526,11 @@ q38_engine_init:
     jne     .b8_fc_chk_compact
     cmp     ecx, QT_I3G128_RD32
     jne     .b8_fc_chk_compact
+%ifdef I3G128_V2_LEGACY
     lea     rsi, [rel k_gemv_bn8_ffn_swiglu_i3g128_sm70]
+%else
+    lea     rsi, [rel k_gemv_bn8_ffn_swiglu_i3g128_v2_sm70]
+%endif
     jmp     .b8_ffn_fused_emit
 .b8_fc_chk_compact:
     cmp     dword [rel g_decode_compact], 0
