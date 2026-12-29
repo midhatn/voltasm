@@ -4,7 +4,31 @@ All notable milestones in `voltasm` are documented here. Every release builds as
 zero-libc, zero-CUDA static ELF64 executable (`nasm` + `ld` only) and passes strict
 128-bit SM70 instruction round-trip and static CFG hazard verification.
 
-## Unreleased — Post-`v0.2` Wave-2 Silicon Upgrades (Batched Multi-Slot `K8V4` Full-Attention, `regs<=64` 4-CTA/SM FFN SwiGLU + Pipelined GDN Multi-Slot v2, 2-Pair Pipelined 16w `I8G64` GEMV & Docs Sync)
+## Unreleased — Post-`v0.3` Wave-3 Silicon Upgrades (Pipelined/Fused `BN=32` `V100-FP6` Suite, Parallel 2-Stage Batched Top-20, Deep-Pipelined `I3G128 v2` GEMV Suite & Full-Width `grid-Y=2` `TP=1` Dispatch)
+
+Builds on `v0.3` (`b00590e`) with `+15` tail-appended audited SM70 SASS kernels (`228` kernels, `47`
+modules, `121,104` instruction slots, `1,937,664 B` kernel `.rodata` SHA-256
+`4bea53f09320632b0788d5f4da1c8000854cbb8c5c441a9cf38beaa69d95df56`, `2,421,280 B` stripped static
+ELF `./voltasm`, `647` disjoint tests = `167` `test-core` + `480` strict `-W error` `emu-ci` across
+`47` files, `+0 MiB/GPU` VRAM Δ across all suites):
+
+### Added & Improved
+- **Deep-Pipelined `I3G128 v2` Decode GEMV Suite + Full-Width Dual-Pointer `grid-Y=2` `TP=1` Dispatch (`ee7018e`, PR `#82`):**
+  - Tail-appends `11` audited `regs=64` (`MaxR=R61 <= 61`, `< 768` L0I$, `0` spills/hazards/warnings/notes/bank conflicts) SM70 kernels across `2` modules (`+5,168` slots / `+82,688 B` `.rodata`, byte-identical `213`/`217`/`220`-kernel prefixes, `+0 B` VRAM Δ):
+    1. `engine/kernels/kernels_i3g128_v2_sm70.asm` (`3` kernels, `+1,440` slots: `k_gemv_bn8_ffn_swiglu_i3g128_v2_sm70`, `k_gemv_bn8_i3g128_bm32_multi_v2_sm70`, `k_gemv_bn8_i3g128_16w_v2_sm70`): 2-SB/2-pair deep ping-pong `W` prefetch, 4-base shiftless lo2 FP16 magic-bias unpack (`-12 SHF/SB`, non-FTZ), tucked `LOP3+LDS`, wired into `qwen38_engine.asm`, `tp1_engine.inc`, and `loop_engine.inc` (`-DI3G128_V2_LEGACY` fallback).
+    2. `engine/kernels/kernels_tp1_fullwidth_sm70.asm` (`8` `grid-Y=2` dual-pointer kernels, `+3,728` slots: `i8g64_16w_dual`, `i3g128_16w_dual`, `i3g128_bm32_multi_dual`, `ffn_swiglu_i3g128_dual`, `vfp6_db_dual`, `vfp6_bm32_multi_dual`, `ffn_swiglu_vfp6_dual`, `gdn_decode_fused_b8_dual`): wired into `tp1_engine.inc` (`-304` `S1`/verify QMDs `B8: 838->534`, `-22` `DFlash2` draft QMDs `DF2: 1070->742`, `-DTP1_FULLWIDTH_LEGACY` fallback, zero checkpoint repack, `0`-ULP `TP=1 == TP=2` parity), plus `tests/test_i3g128_v2_sm70.py` (`+5`) and `tests/test_tp1_fullwidth_sm70.py` (`+9`).
+  - Verified via CUDA `12.9.2` `nvdisasm` (`228/228`, `0` errors), 8-leg palindrome ablation, interleaved `ABBA`, and stacked sanity over PR `#81` (`1,147/1,120 MHz`, `1× V100-16GB` `GPU 1 = 0 MiB`): `S1` `B=1` jumped **`51.19 -> 55.82 tok/s` (`+9.06%`)**, `S2` `DFlash2` **`219.51 -> 241.25 tok/s` (`+9.90%`; `243.29` / peak `244.12` in ablation, `ver 22.44 -> 19.95 ms`)**, `S2_coding` **`123.62 -> 137.12 tok/s` (`+10.92%`)**, `TP2_v3_b1` **`97.04 -> 97.83` (`+0.81%`)**, `TP2_v3_df2` **`412.76 -> 416.35` (`+0.87%`)**, `100%` bit-exact (`TP=1 == TP=2`: `2d6e7181ce6d6841`).
+- **Pipelined Double-Buffered `BN=32` `V100-FP6` Suite + Parallel 2-Stage Batched Top-20 (`fa9235a`, PR `#81`):**
+  - Tail-appends `4` audited SM70 kernels across `2` modules (`+1,984` slots / `+31,744 B` `.rodata`, byte-identical `213`-kernel prefix `4d04a850...`, `+0 B` VRAM Δ, `0` spills/hazards/warnings/notes/bank conflicts):
+    1. `engine/kernels/kernels_bn32_v2_sm70.asm` (`3` kernels, `+1,664` slots, `regs=96`, `MaxR=R93`, `smem=0x8000`: `k_gemv_bn32_hmma_vfp6_v2_sm70`, `k_ffn_swiglu_bn32_hmma_vfp6_f16_sm70`, `k_gemv_bn32_vfp6_bm32_multi_sm70`): true 32 KiB double-buffered X SMEM (`1 BAR.SYNC/SB` vs `2`), `P5=(B>24)` Group-3 skip, 1-BAR XOR-swizzled epilogue, fused `gate+up+SwiGLU->FP16` (`-128` QMDs / `-142.6 MB` FP32 R+W in `Sarathi B=24`; `-10` QMDs in `U=4` draft), and 3-way `att_q+att_k+att_v` multi-proj (`-32` QMDs), wired into `serve_scale_runtime.inc` & `joint_spec_runtime.inc` (`-DBN32_V2_LEGACY`, `-DBN32_NO_MULTI`, `-DBN32_NO_FUSED_SWIGLU`).
+    2. `engine/kernels/kernels_batch_top20_sm70.asm` (`1` kernel, `+320` slots, `regs=48`, `MaxR=R43`, `5 CTAs/SM`, `smem=0x100`: `k_top20_batch_sm70`): single-pass coalesced register-resident 2-stage parallel Top-20 (`grid=(80, B_tot)` -> `ACT_SK_OFF` -> `grid=(1, B_tot)`, `+0 B` VRAM, `-DLMHEAD_T20_LEGACY` fallback), cutting sampled `lm_head` tail from `4,154.59 µs` (`k_pr7_top20_merge_sm70`) to **`121.34 µs` (`34.24×`)**, plus `tests/test_bn32_v2_sm70.py` (`+6`) and `tests/test_batch_top20_sm70.py` (`+4`).
+  - Verified via CUDA `12.9.2` `nvdisasm` (`217/217`, `0` errors), 8-leg palindrome ablation (both parts and all 3 `BN=32` sub-kernels independently positive), and interleaved `ABBA` (`1,147/1,120 MHz`, `+0 MiB` VRAM Δ): `T9_q8 Sarathi B=24` **`34.12 -> 27.31 ms` (`+24.97%`, `878.99 tok/s`)**, `T9_k8v4 Sarathi B=24` **`34.12 -> 27.17 ms` (`+25.55%`, `883.25 tok/s`)**, `T8b_q8` mixed **`371.81 -> 427.13 tok/s` (`+14.88%`)**, `T8b_k8v4` mixed **`337.22 -> 388.39 tok/s` (`+15.17%`)**, `T7_q8`/`T7_k8v4` draft **`-10.44%`/`-11.83%`** (`512/512 PASS`), `100%` bit-exact.
+- **Final Cumulative Wave-3 Sweep (`v0.3 b00590e` → `main ee7018e` @ `1,147/1,120 MHz`, `0 MiB` VRAM Δ) & Docs Sync:**
+  - `T9_q8 Sarathi B=24` **`34.02 -> 26.95 ms` (`705.56 -> 890.57 tok/s`, `+26.22%`)**, `T9_k8v4 Sarathi B=24` **`34.20 -> 27.47 ms` (`701.62 -> 873.84 tok/s`, `+24.55%`)**, `T8b_q8` **`365.13 -> 422.23 tok/s` (`+15.64%`)**, `T8b_k8v4` **`336.57 -> 389.30 tok/s` (`+15.67%`)**, `T8a_q8`/`T8a_k8v4` **`+1.76%`/`+1.10%`**, `T7_q8`/`T7_k8v4` **`455.45`/`533.06 tok/s`** (`draft -9.41%`/`-11.13%`), `S1` **`51.03 -> 55.75 tok/s` (`+9.25%`)**, `S2` **`219.86 -> 242.88 tok/s` (`+10.47%`, `ver -10.48%`)**, `S2_coding` **`124.07 -> 137.08 tok/s` (`+10.49%`)**, `TP2_v3_b1`/`df2` **`+0.92%`/`+0.62%`**, untouched `T1`–`T5` zero-regression, `100%` bit-exact across all `16` suites. Synced `README.md`, `CHANGELOG.md`, `docs/BENCHMARKS.md` (`§5.10f`), `docs/KERNEL_ARCHITECTURE.md`, `docs/KNOWN_ISSUES.md`, `docs/RECIPES.md`, and `docs/TESTS.md`.
+
+---
+
+## `v0.3` (`b00590e`) — Post-`v0.2` Wave-2 Silicon Upgrades (Batched Multi-Slot `K8V4` Full-Attention, `regs<=64` 4-CTA/SM FFN SwiGLU + Pipelined GDN Multi-Slot v2, 2-Pair Pipelined 16w `I8G64` GEMV & Docs Sync)
 
 Builds on `v0.2` (`4f070fa`) with `+5` tail-appended audited SM70 SASS kernels (`213` kernels, `43`
 modules, `113,952` instruction slots, `1,823,232 B` kernel `.rodata` SHA-256

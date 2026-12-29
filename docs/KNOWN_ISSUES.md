@@ -89,14 +89,14 @@ implemented, isolated, and evaluated via thermally-balanced 6-sample `ABBA` on D
 
 Running `toolchain/sass.py verify --arch SM70 build/kernels_all_q38.o` reports **`0` errors**,
 **`23` advisory warnings** (down from `97` after dead-kernel pruning passes), and
-**`721` register-bank notes** (down from `1,453`) across `213` kernels / `113,952`
-instruction slots (`+0` warnings/notes added by PRs `#72`, `#75`, `#77`, `#78`, and `#79`).
+**`721` register-bank notes** (down from `1,453`) across `228` kernels / `121,104`
+instruction slots (`+0` warnings/notes added by PRs `#72`, `#75`, `#77`, `#78`, `#79`, `#81`, and `#82`).
 
 - **Cause:** `toolchain/hazards.py` performs conservative static fixpoint analysis without
   tracking predicate correlations or cross-iteration loop-entry barrier invariants in deeply
   double-buffered unrolled K-loops, and uses a conservative `24`-cycle tensor issue-window
   estimate (`TENSOR_LATENCY = 24`).
-- **Verification:** All `213` kernels pass `audit_sass_sm70.py` (`0` errors),
+- **Verification:** All `228` kernels pass `audit_sass_sm70.py` (`0` errors),
   `check_raw_sm70.py` (`0` CFG fixed-latency RAW errors, `0` CFG MIO addr/src WAR errors),
   and real Dual-V100 lossless text + vision + continuous-batching parity + `156.9 MiB` bitwise-deterministic GDN state checks.
   Refining predicate-correlated double-buffer tracking in `toolchain/hazards.py` to separate
@@ -149,7 +149,8 @@ instruction slots (`+0` warnings/notes added by PRs `#72`, `#75`, `#77`, `#78`, 
   `presence_penalty == 0`, keeping the untouched greedy fast path when all active slots in a wave
   are greedy) and sampled (`temperature > 0`, `top_p`, `top_k`, `presence_penalty != 0`, `seed`)
   text-only requests concurrently across up to `U` slots via per-slot RNG + presence bitsets and
-  existing `k_pr7_top20_merge_sm70` (`0` new SASS, `0 B` extra VRAM); multimodal `image_url`
+  2-stage parallel `k_top20_batch_sm70` (PR `#81`, `0 B` extra VRAM via `ACT_SK_OFF` reuse, `34.2×`
+  faster than legacy 1-CTA/row `k_pr7_top20_merge_sm70`); multimodal `image_url`
   requests drain active slots and execute on the exact lossless single-slot handler with
   starvation-free alternation; (2) `--serve-slots 2..4` requires `V100-FP6-Diamond` +
   `--dflash2` + `Q8_0_64` or `K8V4` (`--kv-k8v4`, PR `#74`) KV and fails closed at startup if
@@ -227,9 +228,9 @@ instruction slots (`+0` warnings/notes added by PRs `#72`, `#75`, `#77`, `#78`, 
     `T7_k8v4` `526.44 tok/s`, `T8a_k8v4 16K` `419.09 tok/s`); fails closed at startup if combined
     with `--loop-adapter`, `--hgca`/`--bench-hgca`, `--df2-retrieve`, or conflicting KV flags
     (`--kv-q8`, `--kv-fp16q`, `--kv-fp4-nope`, `--kv-fp16`).
-  - **`--single-card` (`TP=1`) scope (post-PR `#69`, `6f29453`):** Supports Diamond safetensors
-    checkpoints and Diamond safetensors `--dflash2` drafters (`220.59 tok/s` mean on `Diamond v3` +
-    `dflash2/` at `14,789 / 0 MiB`, `128/128` bit-exact), all KV modes, solo `--serve`,
+  - **`--single-card` (`TP=1`) scope (post-PR `#69` & PR `#82`, `ee7018e`):** Supports Diamond safetensors
+    checkpoints and Diamond safetensors `--dflash2` drafters (**`242.88 tok/s`** mean [`244.12` peak] on `Diamond v3` +
+    `dflash2/` via PR `#82` full-width `grid-Y=2` dispatch & `I3G128 v2` kernels, `55.75 tok/s` `B=1`, `128/128` bit-exact `0`-ULP vs `TP=2`), all KV modes, solo `--serve`,
     `--nvlink-vault`, and `--spec-sass`; fails closed on GGUF checkpoints/drafters, `--df2-retrieve`,
     `--serve-slots 2..4`, `--batch-max >= 2`, `--bench-batch`, `--bench-joint-spec`, `--loop-adapter`,
     `--hgca`, `--tp-asym`, `--image`/`--mmproj`, `--attn-dlsa`, `--prefix-cache`, and combining
