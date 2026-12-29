@@ -234,7 +234,7 @@ Measured on idle Dual Tesla V100 (`0% / 0 MiB` preflight, symmetric `A -> B -> B
 - **`v0.8.1` `--kv-fp4-nope` `B=1..8`, URC Isolation & Looped Sampling (`719f77c`):**
   - Replaced `B=1`-only K-norm path with `PT_GRID_Y_B`-patched `B=1..8` fused K-RMSNorm/RoPE64 graphs: `1,054`-token `--kv-fp4-nope` prefill jumped **`6.36×`** (`74.69 -> 475.07 tok/s` plain / `471.03 tok/s` `DFlash2`, exact needle recall `849271`), and short `--kv-fp4-nope --dflash2` decode reached **`153.68 tok/s`** (`24/24` and `11/11` bit-exact vs plain).
   - Native `FP4-NoPE` Hybrid URC save/restore (`96` 1D `NVC3B5` DMAs, `3,488 B <= 12 KiB` pushbuffer) delivered **`10.4×–11.9×`** warm TTFT reduction with isolated `User A` / `User B` recall and warm `DFlash2` sampling.
-  - Added fail-closed launch guards rejecting `diamond-vfp6-v2` on normal inference (`--bench-v100` unpack test only) and rejecting `--loop-adapter --kv-fp4-nope` (see `K11` in [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)).
+  - Added fail-closed launch guards rejecting `diamond-vfp6-v2` on normal inference (`--bench-v100` unpack test only; *historical `v0.8.1` guard subsequently superseded by native `v1`/`v2` live inference in PR `#48`*) and rejecting `--loop-adapter --kv-fp4-nope` (see `K11` in [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)).
 - **Maintainer-Review Parity (`da5bd4c`, P2P Probe, Sticky GPU Poison `503` & Vision Validation):**
   - `test_hello` (`256/256`), `test_nvlink` (`4096/4096` SM70 NVLink read, **`76,196 MB/s`** 1 GiB P2P DMA, **`7,061 ns/round`** AllReduce), and a **`1,000 MiB` churn probe** (`500 × 1 MiB` `GPU_ALLOC_PEER` alloc+free on both GPUs): **`0 MiB` leaked** (`24 -> 24 MiB` per GPU).
   - Vision embedding SHA-256 and `16/16` greedy tokens bit-exact vs `v0.8.1` on both `333`-tensor `V100-FP6-Diamond` (`77.44 tok/s`) and `334`-tensor `UD-Q5_K_M` + `mmproj-F16.gguf` (`50.86` vs `50.80 tok/s`).
@@ -266,6 +266,93 @@ Measured on idle Dual Tesla V100-SXM2-16GB (`0% / 0 MiB` preflight, zero competi
 | `V100-FP6-Diamond` (`DFlash2`, `--frspec 64k`, `tau=3.94`) | `247.88 tok/s` | **`247.77 tok/s`** | `-0.05%` | **`64/64` BIT-EXACT** |
 | Unified Diamond Vision (`333` tensors, `154.85 ms` ViT) | `77.40 tok/s` | **`77.40 tok/s`** | `+0.00%` | **`32/32` BIT-EXACT** |
 | `UD-Q5_K_M` + `mmproj-F16.gguf` Vision (`334` tensors, `154.86 ms` ViT) | `50.87 tok/s` | **`50.79 tok/s`** | `-0.16%` | **`32/32` BIT-EXACT** |
+
+### 5.10 Locked `voltasm v0.1` Baseline (`11b6756`) & Cumulative Post-`v0.1` Upgrade Benchmarks
+
+Measured on idle `2× NVIDIA Tesla V100-SXM2-16GB` (`GV100` / `SM70`, NV6 NVLink 2.0, `1530 MHz` SM,
+`1,147 / 1,174 MHz` HBM2, `ECC Disabled`, `performance` CPU governor, `0%` util / `0 MiB` VRAM / `0`
+compute apps preflight before every run) using **`Qwen3.8-27B-V100-FP6-Diamond`** (`Diamond v2`,
+`i8g64 0x4800/-9.0h`, `scale_shift=128` + co-quantized 5L `V100-FP6` `dflash2/`) for `TP=2` and
+**`Qwen3.8-27B-V100-Diamond-v3`** (`INT3 g=128` hybrid + `dflash2/`) for `TP=1` (`--single-card`):
+
+#### 5.10a Locked `voltasm v0.1` Baseline (`11b6756`, `2,220,664 B` ELF, `204` SM70 Kernels / `110,176` Slots)
+
+| ID | Benchmark Suite | `v0.1` (`11b6756`) Measured | Peak VRAM (GPU0 / GPU1) | Parity / Status |
+|---|---|---|---:|---|
+| **`T1_pp512`** | `--bench-pp 512` (`6` iters, `Diamond v2`) | **`144.49 ms` median → `3,543.4 tok/s`** (`142.06–144.78 ms`) | `11,812 / 11,812 MiB` | `next_tok=314` (`6/6` exact) |
+| **`T2_b1_short`** | Pure `B=1`, `p0`, `-n 128`, `--kv-q8 --raw` | **`77.71 tok/s`** (`1,634.39 ms`; runs `77.70`, `77.71`) | `11,812 / 11,812 MiB` | `128/128` self-consistent |
+| **`T3_df2_p0_1bit`** | `DFlash2 --frspec 1bit`, `p0`, `-n 128` | **`301.00 tok/s`** (`421.93 ms`, `tau=4.70`, `draft=1.515 ms`, `verify=14.08 ms`) | `12,746 / 12,744 MiB` | **`128/128` bit-exact vs `T2`** |
+| **`T4_df2_p4_code_1bit`** | `DFlash2 --frspec 1bit --spec auto`, Rust SPSC | **`247.38 tok/s`** (`513.39 ms`, `tau=3.85`, `draft=1.47 ms`, `verify=14.065 ms`) | `12,746 / 12,744 MiB` | `128/128` self-consistent |
+| **`T5_df2_sampled_t07`** | `DFlash2 --frspec 1bit --temp 0.7 --top-p 0.95 --top-k 20 --presence-penalty 0.5 --seed 42` | **`217.79 tok/s`** (`583.16 ms`, `tau=3.43`, `draft=1.52 ms`, `verify=13.925 ms`, `EV-tau avg_B=6.62`) | `12,746 / 12,744 MiB` | `100%` repeatable (`seed=42`) |
+| **`T6_df2_8k_evtau`** | `DFlash2 --frspec 1bit --kv-q8` (`9,806`-tok prompt, `EV-tau`, `-n 64`) | **`214.99 tok/s`** (`293.04 ms`, `tau=3.50`, `draft=1.575 ms`, `verify=14.675 ms`, `EV-tau avg_B=7.41`, `pp=2,925.4 tok/s`) | `12,885 / 12,883 MiB` | `100%` self-consistent (`6f02a52c455e3fff`) |
+| **`T7_bench_joint_spec4`** | `--dflash2 --frspec 1bit --bench-joint-spec 4 -n 128` (`U=4, R=4`) | **`433.88 tok/s` agg** (`108.47/slot`, `1,170.84 ms`, `draft=2.36 ms`, `verify=16.52 ms`, `mean_tau=2.79`) | `13,322 / 13,320 MiB` | `parity=512/512`, `flush=4/4 PASS` |
+| **`T8a_serve_slots4_greedy`** | Live `--serve-slots 4` SSE, `4× T=0`, `512` tok | **`419.55 tok/s` agg** (`1.2204 s`, mean TTFT `400.94 ms`) | `13,599 / 13,597 MiB` | Slot 0 SHA `5a7bdcf010353e89` |
+| **`T8b_serve_slots4_mixed`** | Live `--serve-slots 4` SSE, `1× T=0 + 3× T=0.7, pp=0.5`, `512` tok | **`194.58 tok/s` agg** (`2.6313 s`, mean TTFT **`1,175.31 ms`**, tail `2,210.61 ms`) | `13,599 / 13,597 MiB` | Slot 0 `T=0` matches `T8a` (`5a7bdcf010353e89`) |
+| **`T9_b16_batch`** | `--batch-max 16 --bench-batch` (`B=16`, `Sarathi`, `TETRIS`) | **`B=16`: `875.33 tok/s` (`18.28 ms/step`)** · `B=8`: `490.94` · `Sarathi`: `704.60` · `TETRIS`: `19.22 ms` · `ReplaySSM`: `0.49 ms` | `14,892 / 14,890 MiB` | `16/16` / `8/8` / `4/4` / `1/1` bit-exact |
+| **`M1_mindgit_tp2`** | `--nvlink-vault 8 --bench-nvlink-vault` (`GDN_ONLY`) | **`save=466 µs` (`349.7 GB/s`), `restore=474 µs` (`343.8 GB/s`)** | `12,436 / 12,436 MiB` | `16/16 EXACT` (`0x840ac94376125a9e`) |
+| **`S1_tp1_b1`** | `--single-card --gpu 0 --kv-q8 --embed-host` (`Diamond v3`, `127` tok) | **`50.91 tok/s`** (`2,494.80 ms`; runs `50.92`, `50.90`) | **`12,994 / 0 MiB`** | `0 MiB` peer GPU, `100%` self-consistent |
+| **`S2_tp1_df2`** | `--single-card --gpu 0 --dflash2 --frspec 1bit` (`Diamond v3`) | **UNSUPPORTED (`rc=1`, fail-closed)** | `0 / 0 MiB` | Baseline single-card decode ceiling = `50.91 tok/s` (`S1`) |
+| **`E1_emu_hmma`** | `toolchain/emu_sm70.py` `HMMA.884` vs live V100 (`6,400` vecs/mode) | `F32.F32`: **`3,381/6,400` (`52.83%`)** · `F32.F16`: **`3,288/6,400` (`51.38%`)** · `F16.F16`: `0/6,400` | CPU | Idealized FP64 late-`c` RNE before PR `#68` |
+| **`E2_emu_mufu`** | `toolchain/emu_sm70.py` `MUFU` vs live V100 (`8,192` inputs/op) | `RCP 15.26%`, `RSQ 17.99%`, `EX2 30.51%`, `LG2 33.97%`, `SQRT 16.10%`, `COS 82.54%`, `SIN 99.82%` mismatches | CPU | Idealized `math.*` + radians-vs-cycles on `SIN`/`COS` |
+
+#### 5.10b Cumulative `v0.1` → Upgraded Progression Table
+
+| Step | Upgrade | Target Suite(s) | `v0.1` Baseline | Step Result (Verified on Live V100) | Delta vs `v0.1` | Status |
+|---|---|---|---|---|---|---|
+| **0** | **`voltasm v0.1` (`11b6756`)** | All suites | Reference | Reference (`2,220,664 B` ELF, `204` kernels / `110,176` slots) | `0.00%` | Baseline locked |
+| **1** | **PR `#69` (`6f29453`, `TP=1` Zero-SASS `DFlash2`)** | `S2_tp1_df2` (+ `TP=2` zero-reg) | `50.91 tok/s` (`S1`; `S2` fail-closed) | **`220.59 tok/s`** mean (`221.20` peak, `tau=5.52`, `14,789 / 0 MiB`, `128/128` bit-exact vs `S1`); `TP=2`: `T2` `77.66` (`-0.06%`), `T3` `301.03` (`+0.01%`), `T4` `247.44` (`+0.02%`) | **`+333.3%` (`4.33×` single-card)** · `0.00%` `TP=2` Δ | Merged (`6f29453`) |
+| **2** | **PR `#67` (`406b058`, `--serve-slots 2..4` Sampled `T > 0`)** | `T8b_serve_slots4_mixed` (+ `T8a` parity) | `194.58 tok/s` · `1,175.31 ms` mean TTFT (`2,210.61 ms` tail) | **`361.70 tok/s` agg** · **`405.00 ms` mean TTFT** (`405.47 ms` tail), `0 MiB` VRAM Δ (`13,599 / 13,597 MiB`); `T8a` greedy `422.55` (`+0.72%`, `4/4` bit-exact); Slot 0 `T=0` bit-exact (`5a7bdcf010353e89`); `S2` `220.49 tok/s` | **`+85.89%` (`1.86×`) agg** · **`-65.54%` mean TTFT** · **`-81.66%` tail TTFT** | Merged (`406b058`) |
+| **3** | **PR `#68` (`58e3b9f`, Bit-Accurate `HMMA.884` + `DFMA`/`FFMA`/`HFMA2`)** | `E1_emu_hmma` (`F32.F32`/`F16.F16`/`F32.F16`), `DFMA`/`FFMA`/`HFMA2` | `3,381/6,400` `F32.F32`, `3,288/6,400` `F32.F16`, unfused FMA | **`0/6,400` `F32.F32`**, **`0/6,400` `F16.F16`**, **`0/6,400` `F32.F16`**, **`0/64`** layout, **`0/16`** `-0.0`, **`0/10`** 2-subnormal, **`0`** `DFMA`/`FFMA`/`HFMA2` (`.SAT`) mismatches on live V100 | **`-100%` error (`0 / 19,200` mismatches)** | Merged (`58e3b9f`) |
+| **4** | **PR `#70` (`c0029ac`, `DFlash2` Host-DMA Overlap + Zero-D2H Mirror + CPU `t20` + Odd-`B` `ev_tau`)** | `T3`–`T6`, `T8a`/`T8b`, `S2` | `301.00` / `247.38` / `217.79` / `214.99` / `419.55` / `194.58` tok/s | Interleaved `ABBA` (`83b80b7` vs `406b058`): `T3` **`301.20`** (`+0.12%` vs `A_ctrl`), `T4` **`247.45`** (`+0.06%`), `T5` **`218.62`** (`+0.45%`, `avg_B 6.62->6.41`), `T6` **`215.39`** (`+0.25%`, `DF2 623->622`), `T8a` **`426.98`** (`+1.05%`, TTFT `398.81->390.12 ms`), `T8b` **`362.59`** (`+0.25%`, TTFT `403.12 ms`), `S2` **`220.36`** (`+0.05%`); `0 B` SASS/VRAM Δ, **`100%` BIT-EXACT (`7/7` suites)** | **`+1.77%` `T8a`**, **`+86.34%` `T8b`**, **`+0.38%` `T5`**, **`+0.19%` `T6`**, **`+0.07%` `T3`** | Merged (`c0029ac`) |
+| **5** | **PR `#72` (`5eb213a`, `BN=16` 3-Way `V100-FP6` ATT `Q/K/V` Multi-Projection Kernel)** | `T7_bench_joint_spec4`, `T8a`/`T8b`, `T9` | `433.88` / `419.55` / `875.33` tok/s | Interleaved `ABBA` (`6c700ce` vs `c0029ac`, `0 MiB` VRAM Δ, CUDA `12.9.2` `nvdisasm` `0` err, `+1` kernel / `+432` slots → `205` / `110,608`): `T7` verify **`16.135 ms`** (`-2.36%`, `B1` `512/512 PASS` **`442.72 tok/s`** `+2.09%`; `B2` hit pre-existing `Q8_0_64` `slot=2 idx=12` non-determinism tracked separately), `T8a` **`428.31`** (`+0.66%`, `4/4` bit-exact), `T8b` `351.80` (`-0.02%` vs matched `A1`, `4/4` bit-exact), `T9 B=8` **`502.05`** (`+2.24%`), `T9 B=16` **`892.71`** (`17.925 ms`, `+2.00%`), `TETRIS` **`18.570 ms`** (`-2.34%`), `T2`/`T3`/`S2` bit-exact zero-reg | **`+2.04%` `T7`**, **`+2.09%` `T8a`**, **`+2.26%` `B=8`**, **`+1.99%` `B=16`**, **`-3.38%` `TETRIS`** | Merged (`5eb213a`) |
+| **6** | **PR `#74` (`17febf9`, `--kv-k8v4` Stage-1 Multi-Slot Serving + Hybrid URC `kv_mode=3`)** | `T7`/`T8`/`T9` K8V4 (`-23.5%` KV) & URC `kv_mode=3` | Blocked (`14,145 MiB` Q8 @ `U=4, 16K`) | Live Dual-V100 **`9/9` PASS** (`1,147/1,120 MHz`, `0` new SASS): `T7` K8V4 `4K/16K/novc` **`496.17` / `493.91` / `520.24 tok/s`** (all `512/512 flush=4/4 PASS`); `T8` `16K` **`13,889/13,887` vs `14,145/14,143 MiB` (`-256 MiB/GPU`)** (greedy `398.54` [`-3.0%`], mixed `321.53` [`-11.3%`], Slot 0 exact); `T9` K8V4 `B=16` `724.54`, Sarathi `618.05`, `TETRIS` `20.62 ms` (`100%` bit-exact); URC `kv_mode=3` **`2,225/2,259` cached, TTFT `764.94 -> 144.73 ms` (`5.29×`)**, `cold==warm` bit-exact (`fb204d8f4245a417`), User B `0` bleed | **`-256 MiB/GPU` @ `U=4, 16K`** · **`5.29×` URC TTFT** | Merged (`17febf9`) |
+| **7** | **PR `#71` (`b43b10e`, Volta `MUFU` Bit-Exact SFU ROMs + `FMUL` Rounding Modes)** | `E2_emu_mufu` (all 7 ops / 9 paths vs live V100) | `15.26%–99.82%` mismatches (`8,192`/op) | **`0 / 38,654,705,664`** exhaustive `2^32 × 9` GPU check (`0 / 4,294,967,296` each for `RCP`, `EX2`, `LG2`, `SIN_RAW`, `COS_RAW`, `SIN_PTX`, `COS_PTX`, `RSQ`, `SQRT`), **`0 / 921,600`** Python stratified (`102,400`/op), `65,536` 1-bit fault-injection caught; `0 B` ELF/SASS/VRAM Δ | **`-100%` error (`0 / 38.65B` mismatches)** | Merged (`b43b10e`) |
+| **8** | **PR `#73` (`1ebfb73`, Optional C99 Offline `SM70` Emulator Accelerator + Parallel `emu-ci`)** | Offline `make emu-ci` & GitHub Actions CI | `38m18s` CI (`412.1 s` WSL serial) | Strictly offline `toolchain/_emu_sm70_fast.c` (`0` C in `engine/`, `0 B` ELF/`.rodata` Δ, UBSan `0` UB, `100%` bit-exact vs `VOLTASM_EMU_PURE_PY=1`): `k_gemm_f16_64x64_sm70` `216.20 -> 1.57 ms` (**`137.3×`**), live GitHub Actions `ubuntu-24.04` CI **`2m6s`** (`594` tests) | **`18.2×` faster CI** (up to **`137.3×`** kernel emu) | Merged (`1ebfb73`) |
+| **9** | **PR `#75` (`ee3ed4e`, Zero-CUDA Pure-ASM `--check-hw` / `--bench-sdc` Thermal Soak & SDC Check)** | Standalone Dual-V100 & Single-Card HBM2/NVLink/`HMMA.884` | *Not built in* | `+3` tail-appended SM70 kernels (`208` / `111,088` slots, `0` err/warn/notes, CUDA `12.9.2` `nvdisasm` PASS, `0` model/CUDA required): Dual-V100 `--check-hw 65` (`12 GiB/GPU`) bit-52 FI self-test PASS, **`GPU0=17,376.0 GiB`, `GPU1=17,376.0 GiB`, `NVLink=1,448.0 GiB`, `HMMA=1,448 waves`, `errors=0`**; Single-Card GPU 0/1 `5 s` PASS (`errors=0`) | **New zero-CUDA hardware SDC verifier** | Merged (`ee3ed4e`) |
+
+#### 5.10c Key Workload Progression vs Historical `§2`–`§5.9` (`v0.5.0`–`v0.8.1`, Diamond v1)
+
+*(Per-PR `ABBA` figures at `1,147 / 1,174 MHz` matching `v0.1` and `§2`–`§5.9`; see `§5.10d` below for the full clock-normalized `ee3ed4e` vs `v0.1` sweep at error-free `1,147 / 1,120 MHz`.)*
+
+| Workload / Capability | Historical `§2`–`§5.9` (`v0.5.0`–`v0.8.1`) | `v0.1` (`11b6756`, Diamond v2) | Upgraded `main` (`ee3ed4e`) | Delta (`main` vs Historical) |
+|---|---|---|---|---|
+| **Continuous Batch `B=16`** (`--batch-max 16 --bench-batch`) | `543.19 tok/s` (`29.46 ms/step`, `§5.2`) | `875.33 tok/s` (`18.28 ms/step`) | **`892.71 tok/s`** (`17.925 ms/step`, `14,892 MiB`) | **`+64.35%` (`1.64×`)** · **`-39.15%` latency** |
+| **Continuous Batch `B=8`** (`--bench-batch`) | `370.32 tok/s` (`21.60 ms/step`, `§5.2`) | `490.94 tok/s` | **`502.05 tok/s`** (`15.935 ms/step`) | **`+35.57%` (`1.36×`)** |
+| **Sarathi (`C_prefill=16 + B_decode=8`)** | `543.11 tok/s` (`44.19 ms`, `§5.2`) | `704.60 tok/s` | **`706.87 tok/s`** (`BN32` untouched ctrl) | **`+30.15%` (`1.30×`)** |
+| **`TETRIS` Uneven Verify (`K={4,3,2,1}`)** | `24.42 ms` (`§5.2`) | `19.22 ms` | **`18.570 ms`** | **`-23.96%` latency (`1.32×` faster)** |
+| **Multi-Slot Speculative Serving (`--serve-slots 4`, Greedy)** | *Not supported* | `419.55 tok/s` live SSE | **`428.31 tok/s`** (`395.55 ms` mean TTFT; `426.98` / `390.12 ms` on PR `#70`) | **New capability (`5.51×` `B=1`)** |
+| **Multi-Slot Speculative Serving (`--serve-slots 4`, Mixed `T=0 + T=0.7`)** | *Not supported* | `194.58 tok/s` (`1,175.31 ms` mean TTFT) | **`362.59 tok/s`** (**`403.12 ms` mean TTFT**) | **New capability** (`+86.34%` agg, `-65.70%` TTFT vs `v0.1`) |
+| **TP=2 Mind-Git Rollback (`--nvlink-vault 8`)** | *Not supported* | `save=466 µs` (`349.7 GB/s`), `restore=474 µs` (`343.8 GB/s`) | **`466 / 474 µs`** (`16/16 EXACT`) | **New capability** |
+| **Single-Card `1× V100-16GB` (`--single-card --dflash2`, `Diamond v3`)** | *Not supported* | `50.91 tok/s` (`B=1`; `--dflash2` fail-closed) | **`220.59 tok/s`** (`221.20` peak, `14,789 / 0 MiB`, `128/128` exact) | **New capability (`4.33×` over `v0.1` `S1`)** |
+| **Multi-Slot `K8V4` KV & Hybrid URC `kv_mode=3`** (`--kv-k8v4`) | *Not supported* | Single-stream only (multi-slot/URC blocked) | **`-256 MiB/GPU` @ `U=4, 16K`** (`398.5` greedy) · **`5.29×` URC TTFT** (`cold==warm` exact) | **New capability** (`-23.53%` KV VRAM, PR `#74`) |
+| **Zero-CUDA Hardware SDC Soak (`--check-hw 65`)** | *Not supported* | *Not supported* | **`34.8 TiB` HBM2 + `1.45 TiB` NVLink + `1,448` HMMA waves** (`0` err, bit-52 FI PASS) | **New capability** (PR `#75`) |
+| **Bit-Accurate `SM70` Emulator (`HMMA.884` & `MUFU`)** | *Not benchmarked vs silicon* | `HMMA`: `52.83%` `F32.F32`, `51.38%` `F32.F16`; `MUFU`: `15.26%–99.82%` | **`0 / 19,200`** `HMMA` (PR `#68`) · **`0 / 38,654,705,664`** `MUFU` (PR `#71`) · **`2m6s` CI (`18.2×`)** (PR `#73`) | **`-100%` error** + **`18.2×` faster CI** |
+
+#### 5.10d Final Cumulative Verification Sweep on Merged `main` (`ee3ed4e`, Error-Free `1,147 / 1,120 MHz`)
+
+Following the thermal-soak clock correction on GPU 1 (`1,174 -> 1,120 MHz`, `0 / 61,968 GiB` HBM2
+and `0 / 20,656` `HMMA.884` errors on each GPU; see `K4`), merged `main` (`ee3ed4e`, `2,257,408 B`
+stripped static ELF, `208` kernels / `111,088` slots / `1,777,408 B` `.rodata`, independent CUDA
+`12.9.2` `nvdisasm` `0` errors / `23` warnings / `721` notes / `0` CFG RAW/WAR errors) passed a
+complete end-to-end idle-GPU sweep (`0% / 0 MiB / 0` compute apps preflight & postflight) paired
+with a clock-normalized `v0.1` (`11b6756`, `2,220,664 B`) control at identical `1,147 / 1,120 MHz`:
+
+**Clock-Normalized `ee3ed4e` vs `v0.1` (`11b6756`) at `1,147 / 1,120 MHz` (`0 MiB` VRAM Δ):**
+
+| Suite | `v0.1` (`11b6756`) @ `1,147/1,120 MHz` | `main` (`ee3ed4e`) @ `1,147/1,120 MHz` | Clock-Normalized Delta | Parity / VRAM |
+|---|---:|---:|---:|---|
+| **`T2_b1_short`** (median / mean) | `76.22` / `76.16 tok/s` | **`76.22` / `76.19 tok/s`** | **`+0.04%` mean** (`0.00%` med) | `05331def611137af` bit-exact (`11,812 / 11,812 MiB`) |
+| **`T3_df2_p0_1bit`** (median / mean) | `296.14` / `295.90 tok/s` | **`296.49` / `295.91 tok/s`** | **`+0.12%` med** (`+0.00%` mean) | `05331def611137af` bit-exact (`12,746 / 12,744 MiB`) |
+| **`T7_bench_joint_spec4`** (`Q8 4K`) | `431.22 tok/s` (`verify=16.63 ms`) | **`438.33 tok/s`** (`verify=16.31 ms`) | **`+1.65%` tok/s** (`-1.92%` verify) | `512/512 flush=4/4 PASS` (`13,322 / 13,320 MiB`) |
+| **`T9_b16_batch` `B=1` / `B=2` / `B=4`** | `68.22` / `132.32` / `258.86 tok/s` | **`69.88` / `135.74` / `265.62 tok/s`** | **`+2.43%` / `+2.58%` / `+2.61%`** | `16/16 BIT-EXACT` (`14,892 / 14,890 MiB`) |
+| **`T9_b16_batch` `B=8` / `B=16`** (`BN16`) | `480.22` / `867.55 tok/s` (`18.44 ms`) | **`491.05` / `886.49 tok/s`** (`18.05 ms`) | **`+2.26%` / `+2.18%`** | `16/16 BIT-EXACT` (`14,892 / 14,890 MiB`) |
+| **`T9_b16_batch` `TETRIS`** (`BN16`) / **`Sarathi`** (`BN32`) | `19.35 ms` / `713.17 tok/s` | **`18.57 ms`** / `709.92 tok/s` | **`-4.03%` `TETRIS`** / `-0.46%` ctrl | `4/4` + `8/8` + `1/1 BIT-EXACT`, `ReplaySSM 0.48 ms` |
+
+**Complete `ee3ed4e` Suite Summary (`1,147 / 1,120 MHz`, `100%` PASS, `0` errors):**
+- Core `TP=2` (`Q8_0_64`): `T1_pp512` **`3,541.16 tok/s`** (`144.585 ms` med, `next_tok=314`, `11,812 MiB`); `T4` **`242.84 tok/s`** med (`242.59` mean, `tau=3.85`, `67decbcfb74bebc4`); `T5` **`215.28 tok/s`** med (`214.69` mean, `tau=3.43`, `EV-tau avg_B=6.41`, `6c2f81409a427b0e`); `T6` `9.8K` **`212.27 tok/s`** med (`212.11` mean, `tau=3.50`, `EV-tau avg_B=7.29`, `6f02a52c455e3fff`); `T8` `4K` `U=4` greedy **`417.73 tok/s`** (`386.18 ms` TTFT) / mixed **`362.94 tok/s`** (`409.18 ms` TTFT, Slot 0 `5a7bdcf010353e89` bit-exact, `13,599 / 13,597 MiB`); `M1` Mind-Git **`save=465 µs` (`350.7 GB/s`), `restore=473 µs` (`344.7 GB/s`)**, `16/16 EXACT` (`12,436 MiB`).
+- Single-Card `TP=1` (`Diamond v3`, GPU 0 `@ 1,147 MHz`): `S1` `B=1` **`50.88 tok/s`** (`12,994 / 0 MiB`) → `S2` `DFlash2` **`220.74 tok/s`** med (`220.06` mean, **`4.34×`** vs `S1`, `tau=5.52`, `2d6e7181ce6d6841` bit-exact, `14,789 / 0 MiB`).
+- Multi-Slot `K8V4` + URC `kv_mode=3` (PR `#74`): `T7` `4K` **`494.70 tok/s`** (`13,258 / 13,256 MiB`, `-64 MiB/GPU`) / `16K` **`492.23 tok/s`** (`13,887 / 13,885 MiB`, `-256 MiB/GPU`, both `512/512 flush=4/4 PASS`); `T8` `16K` greedy **`400.22 tok/s`** (`236.37 ms` TTFT) / mixed **`321.70 tok/s`** (`13,889 / 13,887 MiB`, `-256 MiB/GPU`, Slot 0 exact); `T8c` URC `kv_mode=3` `2,225/2,259` cached (`765.03 -> 145.85 ms`, **`5.25×`** TTFT, `cold==warm` bit-exact `fb204d8f4245a417`, User B `0` bleed); `T9` `B=16` **`723.15 tok/s`**, Sarathi `609.80`, `TETRIS` `20.93 ms` (`100%` bit-exact, `13,780 MiB`).
+- Standalone Zero-CUDA Hardware SDC (`--check-hw 15`, PR `#75`): `rc=0`, bit-52 FI (`off=1610611712`) & `HMMA.884` golden (`0x2d59a676acac99a8`) PASS on 2 GPUs, **`GPU0=4,176.0 GiB`, `GPU1=4,176.0 GiB`, `NVLink=348.0 GiB`, `HMMA=348 waves`, `errors=0`** (`12,312 / 12,312 MiB`).
 
 ---
 
@@ -362,4 +449,13 @@ python3 tools/v100_ops_qa_gate.py preflight --expected-sm-clock 1530
 ./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --max-seq 524288 --kv-fp4-nope --embed-host --rope-fp64 --raw -p "The capital of France is" -n 32
 ./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --dflash2 Qwen3.8-27B-V100-FP6-Diamond/dflash2 --temp 0.7 --top-p 0.95 --top-k 20 --presence-penalty 0.5 --seed 42 --raw -p "The capital of France is" -n 64
 python3 tools/v100_ops_qa_gate.py sse-gap-probe --url http://127.0.0.1:8088/v1/chat/completions --model qwen3.8-27b --max-tokens 64
+
+# 9. Post-v0.1 Suites: TP=1 DFlash2, Concurrent Mixed --serve-slots 4, TP=2 Mind-Git Vault & K8V4 KV
+./voltasm -m Qwen3.8-27B-V100-Diamond-v3 --single-card --gpu 0 --kv-q8 --embed-host \
+  --dflash2 Qwen3.8-27B-V100-Diamond-v3/dflash2 --frspec 1bit --raw -p "The capital of France is" -n 128
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --dflash2 Qwen3.8-27B-V100-FP6-Diamond/dflash2 \
+  --frspec 1bit --serve 127.0.0.1:8080 --serve-slots 4
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --nvlink-vault 8 --bench-nvlink-vault
+./voltasm -m Qwen3.8-27B-V100-FP6-Diamond --kv-k8v4 --max-seq 262144 --rope-fp64 --attn-dlsa \
+  --dflash2 Qwen3.8-27B-V100-FP6-Diamond/dflash2 --frspec 1bit -p "Summarize:" -n 128
 ```
