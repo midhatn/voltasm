@@ -4,3 +4,4 @@ __pycache__/
 *.o
 *.pyc
 .DS_Store
+toolchain/_emu_sm70_fast.so
