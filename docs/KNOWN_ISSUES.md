@@ -139,11 +139,13 @@ instruction slots.
   `CopyEngineGate` (`MAX_PEER_STREAK = 4`) offload DMA arbitration, bounded 16-entry pending and
   isolated FIFO queues (HTTP `503` on overflow), immediate typed HTTP `400 context_over_budget`
   responses reporting live `active_slots`, and isolated mid-stream disconnect cleanup. Remaining
-  scope boundaries: (1) concurrent joint verify is greedy text-only (`"temperature": 0`,
-  `presence_penalty == 0`, no `image_url`); requests with `temperature > 0` (including omitted
-  `temperature`, which defaults to `0.7` in `http_openai.inc`), `presence_penalty != 0`, or
-  multimodal `image_url` drain active greedy slots and execute on the exact lossless single-slot
-  handler with starvation-free alternation; (2) `--serve-slots 2..4` requires `V100-FP6-Diamond` +
+  scope boundaries: (1) concurrent joint verify supports both greedy (`"temperature": 0`,
+  `presence_penalty == 0`, keeping the untouched greedy fast path when all active slots in a wave
+  are greedy) and sampled (`temperature > 0`, `top_p`, `top_k`, `presence_penalty != 0`, `seed`)
+  text-only requests concurrently across up to `U` slots via per-slot RNG + presence bitsets and
+  existing `k_pr7_top20_merge_sm70` (`0` new SASS, `0 B` extra VRAM); multimodal `image_url`
+  requests drain active slots and execute on the exact lossless single-slot handler with
+  starvation-free alternation; (2) `--serve-slots 2..4` requires `V100-FP6-Diamond` +
   `--dflash2` + default `Q8_0_64` KV and fails closed at startup if combined with `--df2-retrieve`,
   `--loop-adapter`, `--kv-fp16`, `--kv-fp4-nope`, or `--bench-joint-spec`; (3) `GET /health`
   remains `{"status":"ok"}` so `engine/qwen38/http_openai.inc` stays untouched (`< 16 KiB`
