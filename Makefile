@@ -146,6 +146,7 @@ verify-static: voltasm $(BUILD)/voltasm-prof $(BUILD)/test_hello $(BUILD)/test_n
 
 EMU_CI_TESTS := \
 	tests/test_emu_sm70.py \
+	tests/test_emu_mufu_sm70.py \
 	tests/test_qmd_ampere.py \
 	tests/test_sandbox_guard.py \
 	tests/test_sampler_x86.py \
