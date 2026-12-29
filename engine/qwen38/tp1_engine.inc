@@ -157,6 +157,146 @@ tp1_tap_offset:
     mov     eax, 81920
     ret
 
+%ifndef TP1_FULLWIDTH_LEGACY
+; Helper: tp1_upload_gdn_descs(edi = is_spec [0|1], r12 = &g_dev[0])
+;   Populates 48 * 2 * 128 B = 12,288 B dual-half GDN descriptor table inside
+;   g_zero_stage + 0x100000, DMAs it once to g_tp1_scratch_va +
+;   TP1_GDN_DESC_{B8|SPEC}_OFF (+0 B VRAM delta!), and re-zeroes staging!
+;   16-byte System V stack alignment preserved at gpu_dma_copy.
+tp1_upload_gdn_descs:
+    push    rbx
+    push    rbp
+    push    r14
+    push    r15
+    sub     rsp, 8                              ; 4 pushes + ret + 8 = 48 B (16B aligned!)
+    mov     ebp, edi                            ; ebp = is_spec (0 or 1)
+    mov     rbx, [rel g_zero_stage]
+    add     rbx, 0x100000                       ; dst staging ptr (12 KiB)
+    xor     r14d, r14d                          ; layer = 0..63
+    xor     r15d, r15d                          ; gdn_idx = 0..47
+.t1gd_lay:
+    mov     eax, r14d
+    and     eax, 3
+    cmp     eax, 3
+    je      .t1gd_nxt_lay
+    xor     edi, edi                            ; hg = 0, 1
+.t1gd_hg:
+    mov     rax, r15
+    shl     rax, 8                              ; gdn_idx * 256
+    mov     edx, edi
+    shl     edx, 7                              ; hg * 128
+    add     rax, rdx
+    lea     rsi, [rbx + rax]                    ; rsi = &desc[gdn_idx][hg][0]
+
+    ; Slot pointer for (hg, r14d) -> rcx
+    call    tp1_layer_slots                     ; preserves rbx, rbp, r12, r14, r15, rsi, rdi!
+
+    ; Half-specific G_ACT_VA offset = hg * TP1_DUAL_ACT_STRIDE -> r11
+    xor     r11d, r11d
+    test    edi, edi
+    jz      .t1gd_off_ok
+    mov     r11d, TP1_DUAL_ACT_STRIDE
+.t1gd_off_ok:
+    mov     r9, [r12 + G_ACT_VA]
+    add     r9, r11
+    lea     r8, [r9 + ACT_BUFY_OFF]
+    mov     [rsi + 0x00], r8                    ; out_f16_va
+    lea     r8, [r9 + ACT_BUFA_OFF]
+    mov     [rsi + 0x08], r8                    ; qkv_in_va
+    lea     r8, [r9 + ACT_BUFC_OFF]
+    mov     [rsi + 0x10], r8                    ; z_f32_va
+    mov     r8, [rcx + SL_GDN_ALPHA*GSLOT_SIZE + GSLOT_VA]
+    mov     [rsi + 0x18], r8                    ; w_alpha_f16_va
+    mov     r8, [rcx + SL_GDN_BETA*GSLOT_SIZE + GSLOT_VA]
+    mov     [rsi + 0x20], r8                    ; w_beta_f16_va
+    mov     r8, [rcx + SL_GDN_CONV*GSLOT_SIZE + GSLOT_VA]
+    mov     [rsi + 0x28], r8                    ; conv_w_t_va
+    mov     r8, [rcx + SL_GDN_A*GSLOT_SIZE + GSLOT_VA]
+    mov     [rsi + 0x30], r8                    ; acoef_va
+    mov     r8, [rcx + SL_GDN_DT*GSLOT_SIZE + GSLOT_VA]
+    mov     [rsi + 0x38], r8                    ; dt_va
+    mov     r8, [rcx + SL_GDN_NORM*GSLOT_SIZE + GSLOT_VA]
+    mov     [rsi + 0x40], r8                    ; ssm_norm_va
+
+    call    tp1_st_base                         ; r8 = st_base(hg)
+    mov     r10, r15
+    imul    r10, ST_CONV_LAYER
+    add     r10, r8
+    mov     [rsi + 0x48], r10                   ; conv_st0_va
+
+    add     r10, ST_CONV1_OFF                   ; normal: conv_st1_va
+    xor     rax, rax                            ; normal: kv_post_va = 0
+    xor     rdx, rdx                            ; normal: gb_log_va  = 0
+    test    ebp, ebp
+    jz      .t1gd_md_ok
+    mov     r10, r15
+    imul    r10, MECHD_LAYER_STRIDE
+    test    edi, edi
+    jnz     .t1gd_md1
+    add     r10, [r12 + G_DF2_AUX_VA]
+    add     r10, DF2_MECHD_OFF
+    jmp     .t1gd_md_set
+.t1gd_md1:
+    add     r10, [rel g_tp1_df2_aux_va]
+    add     r10, TP1_DF2_MECHD1_OFF
+.t1gd_md_set:
+    lea     rax, [r10 + MECHD_KVPOST_OFF]       ; Mech-D: kv_post_va
+    lea     rdx, [r10 + MECHD_GBLOG_OFF]        ; Mech-D: gb_log_va
+    add     r10, MECHD_CONVH_OFF                ; Mech-D: conv_hist_va
+.t1gd_md_ok:
+    mov     [rsi + 0x50], r10                   ; conv_st1_or_hist_va
+    mov     r10, r15
+    imul    r10, ST_SSM_LAYER
+    add     r8, r10
+    add     r8, ST_SSM_OFF
+    mov     [rsi + 0x58], r8                    ; ssm_state_va
+    lea     r8, [r9 + ACT_BUFB_OFF]
+    mov     [rsi + 0x60], r8                    ; qk_buf_va
+    mov     r8, [r12 + G_ACT_VA]
+    add     r8, ACT_Q23_GDN_SYNC_OFF
+    test    edi, edi
+    jz      .t1gd_sy_ok
+    mov     r8, [rel g_tp1_scratch_va]
+    add     r8, TP1_GDN_SYNC1_OFF
+.t1gd_sy_ok:
+    mov     [rsi + 0x68], r8                    ; sync_va
+    mov     [rsi + 0x70], rax                   ; kv_post_va
+    mov     [rsi + 0x78], rdx                   ; gb_log_va
+
+    inc     edi
+    cmp     edi, 2
+    jb      .t1gd_hg
+    inc     r15d
+.t1gd_nxt_lay:
+    inc     r14d
+    cmp     r14d, 64
+    jl      .t1gd_lay
+
+    sfence
+    mov     rdi, [rel g_tp1_scratch_va]
+    add     rdi, TP1_GDN_DESC_B8_OFF
+    test    ebp, ebp
+    jz      .t1gd_dma
+    add     rdi, (TP1_GDN_DESC_SPEC_OFF - TP1_GDN_DESC_B8_OFF)
+.t1gd_dma:
+    mov     rsi, rbx
+    mov     edx, (48 * 256)
+    call    gpu_dma_copy
+    ; Re-zero staging buffer so g_zero_stage remains pristine
+    cld
+    mov     rdi, rbx
+    xor     eax, eax
+    mov     ecx, (48 * 256) / 8
+    rep     stosq
+    sfence
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     rbp
+    pop     rbx
+    ret
+%endif
+
 ; ============================================================================
 ; i64 q38_tp1_build_graphs(void) -> rax = 0 OK, -1 error
 ;   Compiles Prefill (B<=256) and Decode (B<=8) QMD graphs on GPU 0 (r13 = 0).
@@ -1485,6 +1625,12 @@ q38_tp1_build_graphs:
     mov     dword [r12 + G_SPEC_NQMD], 0
     mov     dword [r12 + G_SPEC_NPATCH], 0
 .t1_b8_clr_dn:
+%ifndef TP1_FULLWIDTH_LEGACY
+    xor     edi, edi
+    cmp     dword [rel g_building_b8], 2
+    sete    dil
+    call    tp1_upload_gdn_descs
+%endif
     mov     rax, [r12 + G_ACT_VA]
     add     rax, ACT_STATE_OFF
     mov     [rel g_cur_state_va], rax
@@ -1550,7 +1696,156 @@ q38_tp1_build_graphs:
     cmp     eax, 3
     je      .t1_b8_att_start
 
-    ; ---------- Decode B<=8 GDN Layer (hg = 0, then hg = 1) ----------
+    ; ---------- Decode B<=8 GDN Layer (Dual-Pointer Full-Width or legacy hg=0,1) ----------
+%ifndef TP1_FULLWIDTH_LEGACY
+    xor     edi, edi
+    call    tp1_layer_slots
+    mov     [rsp + 16], rcx                     ; slots0
+    mov     edi, 1
+    call    tp1_layer_slots
+    mov     [rsp + 24], rcx                     ; slots1
+    mov     rax, [rsp + 16]
+    mov     edx, [rax + SL_GDN_QKV*GSLOT_SIZE  + GSLOT_QTYPE]
+    cmp     edx, [rax + SL_GDN_GATE*GSLOT_SIZE + GSLOT_QTYPE]
+    jne     .t1_b8_gdn_seq
+    cmp     edx, [rcx + SL_GDN_QKV*GSLOT_SIZE  + GSLOT_QTYPE]
+    jne     .t1_b8_gdn_seq
+    cmp     edx, [rcx + SL_GDN_GATE*GSLOT_SIZE + GSLOT_QTYPE]
+    jne     .t1_b8_gdn_seq
+    cmp     dword [rax + SL_GDN_OUT*GSLOT_SIZE + GSLOT_QTYPE], QT_I8G64_RD32
+    jne     .t1_b8_gdn_seq
+    cmp     dword [rcx + SL_GDN_OUT*GSLOT_SIZE + GSLOT_QTYPE], QT_I8G64_RD32
+    jne     .t1_b8_gdn_seq
+    cmp     edx, QT_VFP6_RD32
+    je      .t1_b8_gdn_dual_vfp6
+%ifndef I3G128_V2_LEGACY
+    cmp     edx, QT_I3G128_RD32
+    jne     .t1_b8_gdn_seq
+    EMIT_Q  k_gemv_bn8_i3g128_bm32_multi_dual_sm70, 256, 2, 256, 64, 0x2400
+    jmp     .t1_b8_gdn_dual_qcb
+%else
+    jmp     .t1_b8_gdn_seq
+%endif
+.t1_b8_gdn_dual_vfp6:
+    EMIT_Q  k_gemv_bn8_vfp6_bm32_multi_dual_sm70, 256, 2, 256, 64, 0x2400
+.t1_b8_gdn_dual_qcb:
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     r9,  [rsp + 16]                     ; slots0
+    mov     r10, [rsp + 24]                     ; slots1
+    lea     r8, [rcx + ACT_BUFA_OFF]
+    mov     [rdx + 0x160], r8                   ; Y0a
+    mov     r8, [r9 + SL_GDN_QKV*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x168], r8                   ; W0a
+    mov     r8, [rel g_tp1_scratch_va]
+    add     r8, TP1_XNORM_OFF
+    mov     [rdx + 0x170], r8                   ; shared read-only X_norm
+    mov     r8, [rel g_cur_state_va]
+    mov     [rdx + 0x178], r8                   ; state_va
+    mov     dword [rdx + 0x180], 8192
+    mov     dword [rdx + 0x184], 5120
+    mov     dword [rdx + 0x188], 5120
+    mov     dword [rdx + 0x18c], 0
+    mov     dword [rdx + 0x190], 160
+    mov     dword [rdx + 0x194], 0
+    mov     dword [rdx + 0x198], 1
+    mov     r8, [r9 + SL_GDN_GATE*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1a0], r8                   ; W1a
+    lea     r8, [rcx + ACT_BUFC_OFF]
+    mov     [rdx + 0x1a8], r8                   ; Y1a
+    mov     dword [rdx + 0x1b0], 3072
+    mov     dword [rdx + 0x1b4], 0
+    mov     qword [rdx + 0x1b8], 0
+    mov     qword [rdx + 0x1c0], 0
+    lea     r8, [rcx + ACT_BUFA_OFF + TP1_DUAL_ACT_STRIDE]
+    mov     [rdx + 0x1c8], r8                   ; Y0b
+    mov     r8, [r10 + SL_GDN_QKV*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1d0], r8                   ; W0b
+    mov     r8, [r10 + SL_GDN_GATE*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1d8], r8                   ; W1b
+    lea     r8, [rcx + ACT_BUFC_OFF + TP1_DUAL_ACT_STRIDE]
+    mov     [rdx + 0x1e0], r8                   ; Y1b
+    mov     qword [rdx + 0x1e8], 0
+    mov     qword [rdx + 0x1f0], 0
+%ifdef PROFILE_QMD
+    test    r14d, r14d
+    jnz     .t1_b8_gdn_dual_p1
+    mov     edi, 3
+    call    mark_prof
+    mov     edi, 5
+    call    mark_prof
+.t1_b8_gdn_dual_p1:
+%endif
+
+    ; QMD 2: Dual-half 48-V-head fused GDN decode (grid=(96,2) = 192 CTAs << 320 cap!)
+    EMIT_Q  k_gdn_decode_fused_b8_dual_sm70, 96, 2, 256, 64, 0x2C00
+    mov     r8, [rel g_tp1_scratch_va]
+    add     r8, TP1_GDN_DESC_B8_OFF
+    cmp     dword [rel g_building_b8], 2
+    jne     .t1_b8_gdn_desc_ok
+    add     r8, (TP1_GDN_DESC_SPEC_OFF - TP1_GDN_DESC_B8_OFF)
+.t1_b8_gdn_desc_ok:
+    mov     r9, r15
+    shl     r9, 8                               ; gdn_idx * 256
+    add     r8, r9
+    mov     [rdx + 0x160], r8                   ; desc_va[gdn_idx]
+    mov     r8, [rel g_tp1_scratch_va]
+    add     r8, TP1_XNORM_OFF
+    mov     [rdx + 0x168], r8                   ; shared x_f16_va
+    mov     r8, [rel g_cur_state_va]
+    mov     [rdx + 0x170], r8                   ; state_va
+    mov     [rdx + 0x178], r15d                 ; gdn_layer_id
+%ifdef PROFILE_QMD
+    test    r14d, r14d
+    jnz     .t1_b8_gdn_dual_p2
+    mov     edi, 6
+    call    mark_prof
+    mov     edi, 7
+    call    mark_prof
+    mov     edi, 8
+    call    mark_prof
+    mov     edi, 9
+    call    mark_prof
+.t1_b8_gdn_dual_p2:
+%endif
+
+    ; QMD 3: Dual-half 16w gdn_out -> TP1_PART0_OFF & TP1_PART1_OFF (grid=(160,2) = 320 CTAs!)
+    EMIT_Q  k_gemv_bn8_i8g64_16w_dual_sm70, 160, 2, 512, 64, 0x4800
+    mov     r9,  [rsp + 16]                     ; slots0
+    mov     r10, [rsp + 24]                     ; slots1
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     r11, [rel g_tp1_scratch_va]
+    lea     r8, [r11 + TP1_PART0_OFF]
+    mov     [rdx + 0x160], r8                   ; out0_va
+    mov     r8, [r9 + SL_GDN_OUT*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x168], r8                   ; w0_va
+    lea     r8, [rcx + ACT_BUFY_OFF]
+    mov     [rdx + 0x170], r8                   ; x0_va
+    mov     r8, [rel g_cur_state_va]
+    mov     [rdx + 0x178], r8                   ; state_va
+    mov     dword [rdx + 0x180], 5120
+    mov     dword [rdx + 0x184], 3072
+    mov     dword [rdx + 0x188], 5120
+    mov     dword [rdx + 0x18c], 2              ; FP16 partial (0-ULP parity vs TP=2!)
+    mov     dword [rdx + 0x190], 1
+    mov     dword [rdx + 0x194], 0
+    mov     dword [rdx + 0x198], 1
+    lea     r8, [r11 + TP1_PART1_OFF]
+    mov     [rdx + 0x1a0], r8                   ; out1_va
+    mov     r8, [r10 + SL_GDN_OUT*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1a8], r8                   ; w1_va
+    lea     r8, [rcx + ACT_BUFY_OFF + TP1_DUAL_ACT_STRIDE]
+    mov     [rdx + 0x1b0], r8                   ; x1_va
+%ifdef PROFILE_QMD
+    test    r14d, r14d
+    jnz     .t1_b8_gdn_dual_p3
+    mov     edi, 11
+    call    mark_prof
+.t1_b8_gdn_dual_p3:
+%endif
+    inc     r15d
+    jmp     .t1_b8_after_seq
+.t1_b8_gdn_seq:
+%endif
     mov     dword [rsp + 56], 0
 .t1_b8_gdn_hg:
     mov     edi, [rsp + 56]
@@ -1764,13 +2059,114 @@ q38_tp1_build_graphs:
     inc     r15d
     jmp     .t1_b8_after_seq
 
-    ; ---------- Decode B<=8 Full Attention Layer (hg = 0, then hg = 1) ----------
+    ; ---------- Decode B<=8 Full Attention Layer (Dual QKV + Core + Dual O, or legacy hg=0,1) ----------
 .t1_b8_att_start:
+    mov     dword [rsp + 60], 0                 ; att_dual_active = 0
+    mov     qword [rsp + 48], 0                 ; act_half_off = 0
+%ifndef TP1_FULLWIDTH_LEGACY
+    xor     edi, edi
+    call    tp1_layer_slots
+    mov     [rsp + 16], rcx                     ; slots0
+    mov     edi, 1
+    call    tp1_layer_slots
+    mov     [rsp + 24], rcx                     ; slots1
+    mov     rax, [rsp + 16]
+    mov     edx, [rax + SL_ATT_Q*GSLOT_SIZE + GSLOT_QTYPE]
+    cmp     edx, [rax + SL_ATT_K*GSLOT_SIZE + GSLOT_QTYPE]
+    jne     .t1_b8_att_seq_init
+    cmp     edx, [rax + SL_ATT_V*GSLOT_SIZE + GSLOT_QTYPE]
+    jne     .t1_b8_att_seq_init
+    cmp     edx, [rcx + SL_ATT_Q*GSLOT_SIZE + GSLOT_QTYPE]
+    jne     .t1_b8_att_seq_init
+    cmp     edx, [rcx + SL_ATT_K*GSLOT_SIZE + GSLOT_QTYPE]
+    jne     .t1_b8_att_seq_init
+    cmp     edx, [rcx + SL_ATT_V*GSLOT_SIZE + GSLOT_QTYPE]
+    jne     .t1_b8_att_seq_init
+    cmp     dword [rax + SL_ATT_O*GSLOT_SIZE + GSLOT_QTYPE], QT_I8G64_RD32
+    jne     .t1_b8_att_seq_init
+    cmp     dword [rcx + SL_ATT_O*GSLOT_SIZE + GSLOT_QTYPE], QT_I8G64_RD32
+    jne     .t1_b8_att_seq_init
+    cmp     edx, QT_VFP6_RD32
+    je      .t1_b8_att_dual_vfp6
+%ifndef I3G128_V2_LEGACY
+    cmp     edx, QT_I3G128_RD32
+    jne     .t1_b8_att_seq_init
+    EMIT_Q  k_gemv_bn8_i3g128_bm32_multi_dual_sm70, 224, 2, 256, 64, 0x2400
+    jmp     .t1_b8_att_dual_qcb
+%else
+    jmp     .t1_b8_att_seq_init
+%endif
+.t1_b8_att_dual_vfp6:
+    EMIT_Q  k_gemv_bn8_vfp6_bm32_multi_dual_sm70, 224, 2, 256, 64, 0x2400
+.t1_b8_att_dual_qcb:
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     r9,  [rsp + 16]                     ; slots0
+    mov     r10, [rsp + 24]                     ; slots1
+    lea     r8, [rcx + ACT_BUFA_OFF]
+    mov     [rdx + 0x160], r8                   ; Y0a = Q0
+    mov     r8, [r9 + SL_ATT_Q*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x168], r8                   ; W0a
+    mov     r8, [rel g_tp1_scratch_va]
+    add     r8, TP1_XNORM_OFF
+    mov     [rdx + 0x170], r8                   ; shared read-only X_norm
+    mov     r8, [rel g_cur_state_va]
+    mov     [rdx + 0x178], r8
+    mov     dword [rdx + 0x180], 7168
+    mov     dword [rdx + 0x184], 5120
+    mov     dword [rdx + 0x188], 6144
+    mov     dword [rdx + 0x18c], 0
+    mov     dword [rdx + 0x190], 192
+    mov     dword [rdx + 0x194], 208
+    mov     dword [rdx + 0x198], 1
+    mov     r8, [r9 + SL_ATT_K*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1a0], r8                   ; W1a
+    lea     r8, [rcx + ACT_BUFC_OFF]
+    mov     [rdx + 0x1a8], r8                   ; Y1a = K0
+    mov     dword [rdx + 0x1b0], 512
+    mov     dword [rdx + 0x1b4], 512
+    mov     r8, [r9 + SL_ATT_V*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1b8], r8                   ; W2a
+    lea     r8, [rcx + ACT_BUFY_OFF]
+    mov     [rdx + 0x1c0], r8                   ; Y2a = V0
+    lea     r8, [rcx + ACT_BUFA_OFF + TP1_DUAL_ACT_STRIDE]
+    mov     [rdx + 0x1c8], r8                   ; Y0b = Q1
+    mov     r8, [r10 + SL_ATT_Q*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1d0], r8                   ; W0b
+    mov     r8, [r10 + SL_ATT_K*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1d8], r8                   ; W1b
+    lea     r8, [rcx + ACT_BUFC_OFF + TP1_DUAL_ACT_STRIDE]
+    mov     [rdx + 0x1e0], r8                   ; Y1b = K1
+    mov     r8, [r10 + SL_ATT_V*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1e8], r8                   ; W2b
+    lea     r8, [rcx + ACT_BUFY_OFF + TP1_DUAL_ACT_STRIDE]
+    mov     [rdx + 0x1f0], r8                   ; Y2b = V1
+%ifdef PROFILE_QMD
+    cmp     r14d, 3
+    jne     .t1_b8_att_dual_p1
+    mov     edi, 21
+    call    mark_prof
+    mov     edi, 22
+    call    mark_prof
+.t1_b8_att_dual_p1:
+%endif
+    mov     dword [rsp + 60], 1                 ; att_dual_active = 1
+.t1_b8_att_seq_init:
+%endif
     mov     dword [rsp + 56], 0
 .t1_b8_att_hg:
     mov     edi, [rsp + 56]
     call    tp1_layer_slots
     mov     [rsp + 8], rcx
+    xor     eax, eax
+    cmp     dword [rsp + 60], 0
+    je      .t1_b8_att_hoff_ok
+    cmp     dword [rsp + 56], 0
+    je      .t1_b8_att_hoff_ok
+    mov     eax, TP1_DUAL_ACT_STRIDE
+.t1_b8_att_hoff_ok:
+    mov     [rsp + 48], rax
+    cmp     dword [rsp + 60], 0
+    jne     .t1_b8_aq_dn
 
     mov     rax, [rsp + 8]
     mov     ecx, [rax + SL_ATT_Q*GSLOT_SIZE + GSLOT_QTYPE]
@@ -1888,11 +2284,15 @@ q38_tp1_build_graphs:
     ; FP16 KV decode for half hg
     EMIT_Q  k_qk_norm_rope_kv_256_batch_q38, 14, 1, 32, 48, 0x400
     mov     rcx, [r12 + G_ACT_VA]
+    mov     r10, [rsp + 48]
     lea     r8, [rcx + ACT_BUFA_OFF]
+    add     r8, r10
     mov     [rdx + 0x160], r8
     lea     r8, [rcx + ACT_BUFC_OFF]
+    add     r8, r10
     mov     [rdx + 0x168], r8
     lea     r8, [rcx + ACT_BUFY_OFF]
+    add     r8, r10
     mov     [rdx + 0x170], r8
     lea     r8, [rcx + ACT_BUFB_OFF]
     mov     [rdx + 0x178], r8
@@ -1946,11 +2346,14 @@ q38_tp1_build_graphs:
 
     EMIT_Q  k_attn_gate_256_splitk_red_sm70, 12, 1, 32, 48, 0x400
     mov     rcx, [r12 + G_ACT_VA]
+    mov     r10, [rsp + 48]
     lea     r8, [rcx + ACT_XF16_OFF]
+    add     r8, r10
     mov     [rdx + 0x160], r8
     lea     r8, [rcx + ACT_SK_OFF]
     mov     [rdx + 0x168], r8
     lea     r8, [rcx + ACT_BUFA_OFF]
+    add     r8, r10
     mov     [rdx + 0x170], r8
     mov     r8, [rel g_cur_state_va]
     mov     [rdx + 0x178], r8
@@ -1966,9 +2369,12 @@ q38_tp1_build_graphs:
     jne     .t1_b8_kvq8_unf
     EMIT_Q  k_qk_norm_rope_kv_write_q8_0_64_sm70, 14, 1, 128, 48, 0x400
     mov     rcx, [r12 + G_ACT_VA]
+    mov     r10, [rsp + 48]
     lea     r8, [rcx + ACT_BUFC_OFF]
+    add     r8, r10
     mov     [rdx + 0x160], r8
     lea     r8, [rcx + ACT_BUFY_OFF]
+    add     r8, r10
     mov     [rdx + 0x168], r8
     mov     edi, [rsp + 56]
     mov     esi, 0x170
@@ -1985,6 +2391,7 @@ q38_tp1_build_graphs:
     mov     dword [rdx + 0x1b0], 0
     mov     dword [rdx + 0x1b4], 0
     lea     r8, [rcx + ACT_BUFA_OFF]
+    add     r8, [rsp + 48]
     mov     [rdx + 0x1b8], r8
     lea     r8, [rcx + ACT_BUFB_OFF]
     mov     [rdx + 0x1c0], r8
@@ -1997,11 +2404,15 @@ q38_tp1_build_graphs:
 .t1_b8_kvq8_unf:
     EMIT_Q  k_qk_norm_rope_kv_256_batch_q38, 12, 1, 32, 48, 0x400
     mov     rcx, [r12 + G_ACT_VA]
+    mov     r10, [rsp + 48]
     lea     r8, [rcx + ACT_BUFA_OFF]
+    add     r8, r10
     mov     [rdx + 0x160], r8
     lea     r8, [rcx + ACT_BUFC_OFF]
+    add     r8, r10
     mov     [rdx + 0x168], r8
     lea     r8, [rcx + ACT_BUFY_OFF]
+    add     r8, r10
     mov     [rdx + 0x170], r8
     lea     r8, [rcx + ACT_BUFB_OFF]
     mov     [rdx + 0x178], r8
@@ -2030,9 +2441,12 @@ q38_tp1_build_graphs:
     EMIT_Q  k_kv_write_k8v4_sm70, 2, 1, 128, 48, 0x400
 .t1_b8_q8_wa:
     mov     rcx, [r12 + G_ACT_VA]
+    mov     r10, [rsp + 48]
     lea     r8, [rcx + ACT_BUFC_OFF]
+    add     r8, r10
     mov     [rdx + 0x160], r8
     lea     r8, [rcx + ACT_BUFY_OFF]
+    add     r8, r10
     mov     [rdx + 0x168], r8
     mov     edi, [rsp + 56]
     mov     esi, 0x170
@@ -2103,11 +2517,14 @@ q38_tp1_build_graphs:
 
     EMIT_Q  k_flash_decode_q8_0_64_red_sm70, 12, 1, 32, 48, 0
     mov     rcx, [r12 + G_ACT_VA]
+    mov     r10, [rsp + 48]
     lea     r8, [rcx + ACT_XF16_OFF]
+    add     r8, r10
     mov     [rdx + 0x160], r8
     lea     r8, [rcx + ACT_SK_OFF]
     mov     [rdx + 0x168], r8
     lea     r8, [rcx + ACT_BUFA_OFF]
+    add     r8, r10
     mov     [rdx + 0x170], r8
     mov     r8, [rel g_cur_state_va]
     mov     [rdx + 0x178], r8
@@ -2130,11 +2547,15 @@ q38_tp1_build_graphs:
 .t1_b8_kvfp4:
     EMIT_Q  k_qk_norm_rope_kv_256_batch_q38, 12, 1, 32, 48, 0x400
     mov     rcx, [r12 + G_ACT_VA]
+    mov     r10, [rsp + 48]
     lea     r8, [rcx + ACT_BUFA_OFF]
+    add     r8, r10
     mov     [rdx + 0x160], r8
     lea     r8, [rcx + ACT_BUFC_OFF]
+    add     r8, r10
     mov     [rdx + 0x168], r8
     lea     r8, [rcx + ACT_BUFY_OFF]
+    add     r8, r10
     mov     [rdx + 0x170], r8
     lea     r8, [rcx + ACT_BUFB_OFF]
     mov     [rdx + 0x178], r8
@@ -2158,9 +2579,12 @@ q38_tp1_build_graphs:
     EMIT_Q  k_pr7_kv_pack_fp4_nope_sm70, 2, 1, 256, 48, 0x400
     push    rax
     mov     rcx, [r12 + G_ACT_VA]
+    mov     r10, [rsp + 56]                     ; act_half_off shifted +8 by push rax!
     lea     r8, [rcx + ACT_BUFC_OFF]
+    add     r8, r10
     mov     [rdx + 0x160], r8
     lea     r8, [rcx + ACT_BUFY_OFF]
+    add     r8, r10
     mov     [rdx + 0x168], r8
     mov     edi, [rsp + 64]
     mov     esi, 0x170
@@ -2209,11 +2633,14 @@ q38_tp1_build_graphs:
 
     EMIT_Q  k_flash_decode_q8_0_64_red_sm70, 12, 1, 32, 48, 0
     mov     rcx, [r12 + G_ACT_VA]
+    mov     r10, [rsp + 48]
     lea     r8, [rcx + ACT_XF16_OFF]
+    add     r8, r10
     mov     [rdx + 0x160], r8
     lea     r8, [rcx + ACT_SK_OFF]
     mov     [rdx + 0x168], r8
     lea     r8, [rcx + ACT_BUFA_OFF]
+    add     r8, r10
     mov     [rdx + 0x170], r8
     mov     r8, [rel g_cur_state_va]
     mov     [rdx + 0x178], r8
@@ -2238,6 +2665,8 @@ q38_tp1_build_graphs:
     call    mark_prof
 .t1_b8_pa4:
 %endif
+    cmp     dword [rsp + 60], 0
+    jne     .t1_b8_att_nxt
     mov     edi, [rsp + 56]
     call    tp1_part_va
     mov     rdi, [rsp + 8]
@@ -2258,9 +2687,47 @@ q38_tp1_build_graphs:
 .t1_b8_pa5:
 %endif
 
+.t1_b8_att_nxt:
     inc     dword [rsp + 56]
     cmp     dword [rsp + 56], 2
     jb      .t1_b8_att_hg
+%ifndef TP1_FULLWIDTH_LEGACY
+    cmp     dword [rsp + 60], 0
+    je      .t1_b8_att_done_all
+    EMIT_Q  k_gemv_bn8_i8g64_16w_dual_sm70, 160, 2, 512, 64, 0x4800
+    mov     r9,  [rsp + 16]                     ; slots0
+    mov     r10, [rsp + 24]                     ; slots1
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     r11, [rel g_tp1_scratch_va]
+    lea     r8, [r11 + TP1_PART0_OFF]
+    mov     [rdx + 0x160], r8                   ; out0_va
+    mov     r8, [r9 + SL_ATT_O*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x168], r8                   ; w0_va
+    lea     r8, [rcx + ACT_XF16_OFF]
+    mov     [rdx + 0x170], r8                   ; x0_va
+    mov     r8, [rel g_cur_state_va]
+    mov     [rdx + 0x178], r8
+    mov     dword [rdx + 0x180], 5120
+    mov     dword [rdx + 0x184], 3072
+    mov     dword [rdx + 0x188], 5120
+    mov     dword [rdx + 0x18c], 2              ; FP16 partial
+    mov     dword [rdx + 0x190], 1
+    mov     dword [rdx + 0x194], 0
+    mov     dword [rdx + 0x198], 1
+    lea     r8, [r11 + TP1_PART1_OFF]
+    mov     [rdx + 0x1a0], r8                   ; out1_va
+    mov     r8, [r10 + SL_ATT_O*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1a8], r8                   ; w1_va
+    lea     r8, [rcx + ACT_XF16_OFF + TP1_DUAL_ACT_STRIDE]
+    mov     [rdx + 0x1b0], r8                   ; x1_va
+%ifdef PROFILE_QMD
+    cmp     r14d, 3
+    jne     .t1_b8_att_done_all
+    mov     edi, 26
+    call    mark_prof
+%endif
+.t1_b8_att_done_all:
+%endif
     inc     ebp
 
     ; ---------- Local Residual #1 + post_attention_norm -> TP1_XNORM_OFF ----------
@@ -2294,7 +2761,132 @@ q38_tp1_build_graphs:
 .t1_b8_p8:
 %endif
 
-    ; ---------- Decode B<=8 Dense SwiGLU FFN (hg = 0, then hg = 1) ----------
+    ; ---------- Decode B<=8 Dense SwiGLU FFN (Dual-Pointer Full-Width or legacy hg=0,1) ----------
+%ifndef TP1_FULLWIDTH_LEGACY
+    xor     edi, edi
+    call    tp1_layer_slots
+    mov     [rsp + 16], rcx                     ; slots0
+    mov     edi, 1
+    call    tp1_layer_slots
+    mov     [rsp + 24], rcx                     ; slots1
+    mov     rax, [rsp + 16]
+    mov     edx, [rax + SL_FFN_GATE*GSLOT_SIZE + GSLOT_QTYPE]
+    cmp     edx, [rax + SL_FFN_UP*GSLOT_SIZE   + GSLOT_QTYPE]
+    jne     .t1_b8_ffn_seq
+    cmp     edx, [rcx + SL_FFN_GATE*GSLOT_SIZE + GSLOT_QTYPE]
+    jne     .t1_b8_ffn_seq
+    cmp     edx, [rcx + SL_FFN_UP*GSLOT_SIZE   + GSLOT_QTYPE]
+    jne     .t1_b8_ffn_seq
+    mov     esi, [rax + SL_FFN_DOWN*GSLOT_SIZE + GSLOT_QTYPE]
+    cmp     esi, [rcx + SL_FFN_DOWN*GSLOT_SIZE + GSLOT_QTYPE]
+    jne     .t1_b8_ffn_seq
+    ; Check down qtype supported in dual mode
+    cmp     esi, QT_VFP6_RD32
+    je      .t1_b8_ffn_dq_ok
+%ifndef I3G128_V2_LEGACY
+    cmp     esi, QT_I3G128_RD32
+    je      .t1_b8_ffn_dq_ok
+%endif
+    jmp     .t1_b8_ffn_seq
+.t1_b8_ffn_dq_ok:
+    mov     [rsp + 44], esi                     ; down_qt
+    cmp     edx, QT_VFP6_RD32
+    je      .t1_b8_ffn_dual_vfp6
+%ifndef I3G128_V2_LEGACY
+    cmp     edx, QT_I3G128_RD32
+    jne     .t1_b8_ffn_seq
+    EMIT_Q  k_gemv_bn8_ffn_swiglu_i3g128_dual_sm70, (FFN_LOCAL / 16), 2, 256, 64, 0x2400
+    jmp     .t1_b8_ffn_dual_scb
+%else
+    jmp     .t1_b8_ffn_seq
+%endif
+.t1_b8_ffn_dual_vfp6:
+    EMIT_Q  k_gemv_bn8_ffn_swiglu_vfp6_dual_sm70, (FFN_LOCAL / 16), 2, 256, 64, 0x2400
+.t1_b8_ffn_dual_scb:
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     r9,  [rsp + 16]                     ; slots0
+    mov     r10, [rsp + 24]                     ; slots1
+    lea     r8, [rcx + ACT_BUFA_OFF]
+    mov     [rdx + 0x160], r8                   ; out0_va
+    mov     r8, [r9 + SL_FFN_GATE*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x168], r8                   ; w0a_va
+    mov     r8, [rel g_tp1_scratch_va]
+    add     r8, TP1_XNORM_OFF
+    mov     [rdx + 0x170], r8                   ; shared read-only X_norm
+    mov     r8, [rel g_cur_state_va]
+    mov     [rdx + 0x178], r8
+    mov     dword [rdx + 0x180], FFN_LOCAL
+    mov     dword [rdx + 0x184], DIM
+    mov     dword [rdx + 0x188], 0
+    mov     dword [rdx + 0x198], 1
+    mov     r8, [r9 + SL_FFN_UP*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1a0], r8                   ; w1a_va
+    lea     r8, [rcx + ACT_BUFA_OFF + TP1_DUAL_ACT_STRIDE]
+    mov     [rdx + 0x1a8], r8                   ; out1_va
+    mov     r8, [r10 + SL_FFN_GATE*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1b0], r8                   ; w0b_va
+    mov     r8, [r10 + SL_FFN_UP*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1b8], r8                   ; w1b_va
+%ifdef PROFILE_QMD
+    test    r14d, r14d
+    jnz     .t1_b8_ffn_dual_p1
+    mov     edi, 15
+    call    mark_prof
+    mov     edi, 30
+    call    mark_prof
+    mov     edi, 16
+    call    mark_prof
+.t1_b8_ffn_dual_p1:
+%endif
+
+    ; QMD 2: Dual-half ffn_down -> TP1_PART0_OFF & TP1_PART1_OFF (L0..62 FP16, L63 FP32!)
+    cmp     dword [rsp + 44], QT_VFP6_RD32
+    je      .t1_b8_fd_dual_vfp6
+    EMIT_Q  k_gemv_bn8_i3g128_16w_dual_sm70, 160, 2, 512, 64, 0x4800
+    jmp     .t1_b8_fd_dual_cb
+.t1_b8_fd_dual_vfp6:
+    EMIT_Q  k_gemv_bn8_vfp6_db_dual_sm70, 160, 2, 256, 64, 0x2400
+.t1_b8_fd_dual_cb:
+    mov     r9,  [rsp + 16]                     ; slots0
+    mov     r10, [rsp + 24]                     ; slots1
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     r11, [rel g_tp1_scratch_va]
+    lea     r8, [r11 + TP1_PART0_OFF]
+    mov     [rdx + 0x160], r8                   ; out0_va
+    mov     r8, [r9 + SL_FFN_DOWN*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x168], r8                   ; w0_va
+    lea     r8, [rcx + ACT_BUFA_OFF]
+    mov     [rdx + 0x170], r8                   ; x0_va
+    mov     r8, [rel g_cur_state_va]
+    mov     [rdx + 0x178], r8
+    mov     dword [rdx + 0x180], DIM
+    mov     dword [rdx + 0x184], FFN_LOCAL
+    mov     dword [rdx + 0x188], DIM
+    mov     eax, 2
+    cmp     r14d, 63
+    jne     .t1_b8_fd_dual_fl
+    xor     eax, eax
+.t1_b8_fd_dual_fl:
+    mov     [rdx + 0x18c], eax                  ; out_flag (2=FP16 L0..62, 0=FP32 L63)
+    mov     dword [rdx + 0x190], 1
+    mov     dword [rdx + 0x194], 0
+    mov     dword [rdx + 0x198], 1
+    lea     r8, [r11 + TP1_PART1_OFF]
+    mov     [rdx + 0x1a0], r8                   ; out1_va
+    mov     r8, [r10 + SL_FFN_DOWN*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1a8], r8                   ; w1_va
+    lea     r8, [rcx + ACT_BUFA_OFF + TP1_DUAL_ACT_STRIDE]
+    mov     [rdx + 0x1b0], r8                   ; x1_va
+%ifdef PROFILE_QMD
+    test    r14d, r14d
+    jnz     .t1_b8_ffn_dual_done
+    mov     edi, 18
+    call    mark_prof
+%endif
+.t1_b8_ffn_dual_done:
+    jmp     .t1_b8_ffn_after
+.t1_b8_ffn_seq:
+%endif
     mov     dword [rsp + 56], 0
 .t1_b8_ffn_hg:
     mov     edi, [rsp + 56]
@@ -2452,6 +3044,7 @@ q38_tp1_build_graphs:
     inc     dword [rsp + 56]
     cmp     dword [rsp + 56], 2
     jb      .t1_b8_ffn_hg
+.t1_b8_ffn_after:
 
     ; ---------- Local Residual #2 (L0..L62 fused + optional DFlash2 tap; L63 FP32 w/ optional out_norm fusion) ----------
     cmp     r14d, 63
@@ -2785,6 +3378,59 @@ emit_tp1_df2_phase2a:
     call    mark_prof
 %endif
 
+%ifndef TP1_FULLWIDTH_LEGACY
+    cmp     dword [rel df2_mode], 1
+    jne     .t1_p2a_fc_seq
+    ; 2..3 (Dual VFP6): Half-1 tap gather -> ACT_XF16_OFF + 0x40000, then ONE dual fc [160x2]!
+    EMIT_Q  k_df2_ms_gather_f16_sm70, 25, 8, 128, 32, 0
+    cmp     dword [rel g_building_b8], 3
+    jne     .t1_p2a_dg1_ns
+    mov     [rel g_tp1_df2_ing_g1_qmd], rax
+    or      dword [rax + 5*4],  QMD_DW5_INV_CONST
+    or      dword [rax + 33*4], QMD_DW33_CBUF0_INV
+.t1_p2a_dg1_ns:
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_XF16_OFF + 0x40000]
+    mov     [rdx + 0x160], r8                   ; disjoint 256 KiB offset (> 200 KiB!)
+    mov     r8, [r12 + G_DF2_AUX_VA]
+    add     r8, DF2_TAP_OFF
+    mov     [rdx + 0x168], r8
+    mov     r8, [rel g_tp1_scratch_va]
+    add     r8, TP1_DF2_MAP1_OFF
+    mov     [rdx + 0x170], r8
+    lea     r8, [rcx + ACT_STATE_OFF]
+    mov     [rdx + 0x178], r8
+    mov     dword [rdx + 0x180], 12800
+    mov     dword [rdx + 0x184], 0
+    mov     dword [rdx + 0x188], 8
+
+    EMIT_Q  k_gemv_bn8_vfp6_db_dual_sm70, 160, 2, 256, 64, 0x2400
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     r9,  [rel g_tp1_scratch_va]
+    lea     r8, [r9 + TP1_PART0_OFF]
+    mov     [rdx + 0x160], r8                   ; out0_va
+    mov     r8, [rel df2_gpu_fc]
+    mov     [rdx + 0x168], r8                   ; w0_va
+    lea     r8, [rcx + ACT_XF16_OFF]
+    mov     [rdx + 0x170], r8                   ; x0_va
+    lea     r8, [rcx + ACT_STATE_OFF + 32]      ; reads state[+48] = df2_n_ctx!
+    mov     [rdx + 0x178], r8
+    mov     dword [rdx + 0x180], 5120
+    mov     dword [rdx + 0x184], 12800
+    mov     dword [rdx + 0x188], 5120
+    mov     dword [rdx + 0x18c], 0
+    mov     dword [rdx + 0x190], 1
+    mov     dword [rdx + 0x194], 0
+    mov     dword [rdx + 0x198], 8
+    lea     r8, [r9 + TP1_PART1_OFF]
+    mov     [rdx + 0x1a0], r8                   ; out1_va
+    mov     r8, [rel df2_gpu_fc + 8]
+    mov     [rdx + 0x1a8], r8                   ; w1_va
+    lea     r8, [rcx + ACT_XF16_OFF + 0x40000]
+    mov     [rdx + 0x1b0], r8                   ; x1_va
+    jmp     .t1_p2a_fc_done
+.t1_p2a_fc_seq:
+%endif
     ; 2. Half-0 fc ([5120, 12800]) -> TP1_PART0_OFF
     push    qword 0                             ; sysmembar = 0
     push    qword 8                             ; B_imm
@@ -2837,6 +3483,7 @@ emit_tp1_df2_phase2a:
     mov     r9d, 5120
     call    emit_df2_rd32_gemm
     add     rsp, 24
+.t1_p2a_fc_done:
 
     ; 5. Local FP32 AR (TP1_PART0_OFF + TP1_PART1_OFF) + enc_norm -> ACT_XF16_OFF (my_flag_va=0!)
     EMIT_Q  k_df2_ar_conv_res_norm_f32_sm70, 8, 1, 640, 64, 0x400
@@ -2866,6 +3513,72 @@ emit_tp1_df2_phase2a:
     mov     [rdx + 0x1d0], r8                   ; direct clamped FP16 output for both 5l_kv halves!
 
     ; 6..9. Both halves: 5l_kv ([5120, 5120]) -> k_df2_qk_norm_rope_ring_sm70 Mode 2
+%ifndef TP1_FULLWIDTH_LEGACY
+    cmp     dword [rel df2_mode], 1
+    jne     .t1_p2a_kv_seq
+    ; ONE dual 5l_kv [160x2] reading shared ACT_XF16_OFF -> DF2_CTX_5LKV_OFF (hg=0) & DF2_GATE_F32_OFF (hg=1)
+    EMIT_Q  k_gemv_bn8_vfp6_db_dual_sm70, 160, 2, 256, 64, 0x2400
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + DF2_CTX_5LKV_OFF]
+    mov     [rdx + 0x160], r8                   ; out0_va
+    mov     r8, [rel df2_gpu_5l_kv]
+    mov     [rdx + 0x168], r8                   ; w0_va
+    lea     r8, [rcx + ACT_XF16_OFF]
+    mov     [rdx + 0x170], r8                   ; shared x0_va
+    lea     r8, [rcx + ACT_STATE_OFF + 32]
+    mov     [rdx + 0x178], r8
+    mov     dword [rdx + 0x180], 5120
+    mov     dword [rdx + 0x184], 5120
+    mov     dword [rdx + 0x188], 5120
+    mov     dword [rdx + 0x18c], 0
+    mov     dword [rdx + 0x190], 1
+    mov     dword [rdx + 0x194], 0
+    mov     dword [rdx + 0x198], 8
+    lea     r8, [rcx + DF2_GATE_F32_OFF]        ; 320 KiB unused in Phase 2A (> 160 KiB!)
+    mov     [rdx + 0x1a0], r8                   ; out1_va
+    mov     r8, [rel df2_gpu_5l_kv + 8]
+    mov     [rdx + 0x1a8], r8                   ; w1_va
+    lea     r8, [rcx + ACT_XF16_OFF]
+    mov     [rdx + 0x1b0], r8                   ; shared x1_va
+
+    xor     r14d, r14d
+.t1_p2a_dkv_qkr:
+    EMIT_Q  k_df2_qk_norm_rope_ring_sm70, 20, 8, 32, 48, 0x400
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + DF2_CTX_5LKV_OFF]
+    test    r14d, r14d
+    jz      .t1_p2a_dkv_in
+    lea     r8, [rcx + DF2_GATE_F32_OFF]
+.t1_p2a_dkv_in:
+    mov     [rdx + 0x160], r8
+    mov     qword [rdx + 0x168], 0
+    mov     r8, [r12 + G_DF2_AUX_VA]
+    test    r14d, r14d
+    jz      .t1_p2a_dring_ok
+    mov     r8, [rel g_tp1_df2_aux_va]
+.t1_p2a_dring_ok:
+    mov     [rdx + 0x170], r8
+    add     r8, DF2_RING_V_OFF
+    mov     [rdx + 0x178], r8
+    mov     qword [rdx + 0x180], 0
+    lea     r9, [rel df2_gpu_knorm_5l]
+    mov     r8, [r9 + r14*8]
+    mov     [rdx + 0x188], r8
+    lea     r8, [rcx + ACT_DF2_RCOS_CTX_OFF]
+    mov     [rdx + 0x190], r8
+    add     r8, 0x800
+    mov     [rdx + 0x198], r8
+    lea     r8, [rcx + ACT_STATE_OFF]
+    mov     [rdx + 0x1a0], r8
+    mov     dword [rdx + 0x1a8], 2
+    mov     dword [rdx + 0x1ac], 8
+    mov     dword [rdx + 0x1b0], 0
+    inc     r14d
+    cmp     r14d, 2
+    jl      .t1_p2a_dkv_qkr
+    jmp     .t1_p2a_kv_done
+.t1_p2a_kv_seq:
+%endif
     xor     r14d, r14d                          ; hg = 0, 1
 .t1_p2a_kv_hg:
     push    qword 0
@@ -2913,6 +3626,7 @@ emit_tp1_df2_phase2a:
     inc     r14d
     cmp     r14d, 2
     jl      .t1_p2a_kv_hg
+.t1_p2a_kv_done:
 
 %ifdef PROFILE_QMD
     mov     edi, 0
@@ -3090,7 +3804,205 @@ build_tp1_df2_graphs:
 .t1_df2_pm2:
 %endif
 
-    ; 3..6. Attention head-halves hg = 0, 1 sequentially on GPU 0!
+    ; 3..6. Attention head-halves (Dual VFP6 qkv+o_proj or sequential hg=0,1!)
+%ifndef TP1_FULLWIDTH_LEGACY
+    cmp     dword [rel df2_mode], 1
+    jne     .t1_df2_att_seq
+    ; 3 (Dual VFP6): qkv_fused [96x2]=192 CTAs reading shared TP1_XNORM_OFF -> DF2_QKV_F32_OFF & ACT_BUFB_OFF
+    EMIT_Q  k_gemv_bn8_vfp6_db_dual_sm70, 96, 2, 256, 64, 0x2400
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + DF2_QKV_F32_OFF]
+    mov     [rdx + 0x160], r8                   ; out0_va
+    mov     r8, [r15 + DF2_G_QKV*8]
+    mov     [rdx + 0x168], r8                   ; w0_va
+    mov     r8, [rel g_tp1_scratch_va]
+    add     r8, TP1_XNORM_OFF
+    mov     [rdx + 0x170], r8                   ; shared x0_va
+    mov     qword [rdx + 0x178], 0
+    mov     dword [rdx + 0x180], 3072
+    mov     dword [rdx + 0x184], 5120
+    mov     dword [rdx + 0x188], 3072
+    mov     dword [rdx + 0x18c], 0
+    mov     dword [rdx + 0x190], 1
+    mov     dword [rdx + 0x194], 0
+    mov     dword [rdx + 0x198], 8
+    lea     r8, [rcx + ACT_BUFB_OFF]            ; 17 MiB completely unused in DF2_DRF!
+    mov     [rdx + 0x1a0], r8                   ; out1_va
+    mov     r8, [r15 + 5*128 + DF2_G_QKV*8]
+    mov     [rdx + 0x1a8], r8                   ; w1_va
+    mov     r8, [rel g_tp1_scratch_va]
+    add     r8, TP1_XNORM_OFF
+    mov     [rdx + 0x1b0], r8                   ; shared x1_va
+
+    ; 4..5. Sequential hg=0,1 SWA core -> ACT_XF16_OFF (+0 for hg=0, +0x10000 for hg=1!)
+    xor     ebp, ebp
+.t1_df2_datt_hg:
+    mov     eax, ebp
+    imul    eax, 5
+    add     eax, r14d
+    shl     eax, 7
+    lea     r15, [rel df2_gpu_layers]
+    add     r15, rax
+
+    EMIT_Q  k_df2_qk_norm_rope_ring_sm70, 20, 8, 32, 48, 0x400
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + DF2_QKV_F32_OFF]
+    test    ebp, ebp
+    jz      .t1_df2_dqkr_in
+    lea     r8, [rcx + ACT_BUFB_OFF]
+.t1_df2_dqkr_in:
+    mov     [rdx + 0x160], r8
+    lea     r8, [rcx + DF2_Q_BLK_F32_OFF]
+    mov     [rdx + 0x168], r8
+    lea     r8, [rcx + DF2_K_BLK_F16_OFF]
+    mov     [rdx + 0x170], r8
+    lea     r8, [rcx + DF2_V_BLK_F16_OFF]
+    mov     [rdx + 0x178], r8
+    mov     r8, [r15 + DF2_G_QNORM*8]
+    mov     [rdx + 0x180], r8
+    mov     r8, [r15 + DF2_G_KNORM*8]
+    mov     [rdx + 0x188], r8
+    lea     r8, [rcx + ACT_DF2_RCOS_BLK_OFF]
+    mov     [rdx + 0x190], r8
+    add     r8, 0x800
+    mov     [rdx + 0x198], r8
+    lea     r8, [rcx + ACT_STATE_OFF]
+    mov     [rdx + 0x1a0], r8
+    mov     dword [rdx + 0x1a8], 3
+    mov     dword [rdx + 0x1ac], 8
+    mov     dword [rdx + 0x1b0], 0
+%ifdef PROFILE_QMD
+    test    r14d, r14d
+    jnz     .t1_df2_dpm3
+    test    ebp, ebp
+    jnz     .t1_df2_dpm3
+    mov     edi, 3
+    call    mark_prof
+.t1_df2_dpm3:
+%endif
+
+    EMIT_Q  k_df2_swa_attn_b8_hmma_sm70, 4, DF2_SWA_SPLITK, 128, 96, 0x4800
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_SK_OFF]
+    mov     [rdx + 0x160], r8
+    lea     r8, [rcx + DF2_Q_BLK_F32_OFF]
+    mov     [rdx + 0x168], r8
+    mov     eax, r14d
+    shl     eax, 21
+    mov     r8, [r12 + G_DF2_AUX_VA]
+    test    ebp, ebp
+    jz      .t1_df2_dswa_ring
+    mov     r8, [rel g_tp1_df2_aux_va]
+.t1_df2_dswa_ring:
+    add     r8, rax
+    mov     [rdx + 0x170], r8
+    add     r8, DF2_RING_V_OFF
+    mov     [rdx + 0x178], r8
+    lea     r8, [rcx + DF2_K_BLK_F16_OFF]
+    mov     [rdx + 0x180], r8
+    lea     r8, [rcx + DF2_V_BLK_F16_OFF]
+    mov     [rdx + 0x188], r8
+    lea     r8, [rcx + ACT_STATE_OFF]
+    mov     [rdx + 0x190], r8
+    mov     dword [rdx + 0x198], 0
+    mov     dword [rdx + 0x19c], 0
+    mov     qword [rdx + 0x1a0], 0
+    mov     qword [rdx + 0x1a8], 0
+    mov     qword [rdx + 0x1b0], 0
+    mov     dword [rdx + 0x1b8], 0
+    mov     dword [rdx + 0x1bc], DF2_SWA_SPLITK
+    mov     dword [rdx + 0x1c0], 0
+
+%if DF2_SWA_SPLITK == 16
+    EMIT_Q  k_df2_swa_attn_b8_splitk_red_sm70, 16, 8, 32, 48, 0x400
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     qword [rdx + 0x160], 0
+    mov     qword [rdx + 0x168], 0
+    mov     qword [rdx + 0x170], 0
+    lea     r8, [rcx + ACT_SK_OFF]
+    mov     [rdx + 0x178], r8
+    lea     r8, [rcx + ACT_STATE_OFF]
+    mov     [rdx + 0x180], r8
+    mov     dword [rdx + 0x188], 0
+    mov     dword [rdx + 0x18c], 0
+    mov     qword [rdx + 0x190], 0
+    mov     qword [rdx + 0x198], 0
+    lea     r8, [rcx + ACT_XF16_OFF]
+    test    ebp, ebp
+    jz      .t1_df2_dred_out
+    add     r8, 0x10000                         ; disjoint 64 KiB offset (> 32 KiB!)
+.t1_df2_dred_out:
+    mov     [rdx + 0x1a0], r8
+%else
+    EMIT_Q  k_df2_swa_attn_b8_hmma_red_sm70, 16, 8, 32, 48, 0x400
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_X_OFF]
+    mov     [rdx + 0x160], r8
+    mov     qword [rdx + 0x168], 0
+    mov     qword [rdx + 0x170], 0
+    lea     r8, [rcx + ACT_SK_OFF]
+    mov     [rdx + 0x178], r8
+    lea     r8, [rcx + ACT_STATE_OFF]
+    mov     [rdx + 0x180], r8
+    mov     dword [rdx + 0x188], 0
+    mov     dword [rdx + 0x18c], 0
+    mov     dword [rdx + 0x190], DF2_SWA_SPLITK
+    mov     dword [rdx + 0x194], 0
+    mov     qword [rdx + 0x198], 0
+    mov     edi, 4
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     rsi, [rcx + ACT_XF16_OFF]
+    test    ebp, ebp
+    jz      .t1_df2_df16_out
+    add     rsi, 0x10000
+.t1_df2_df16_out:
+    lea     rdx, [rcx + ACT_X_OFF]
+    call    emit_df2_f32_to_f16
+%endif
+%ifdef PROFILE_QMD
+    test    r14d, r14d
+    jnz     .t1_df2_dpm4
+    test    ebp, ebp
+    jnz     .t1_df2_dpm4
+    mov     edi, 4
+    call    mark_prof
+.t1_df2_dpm4:
+%endif
+    inc     ebp
+    cmp     ebp, 2
+    jl      .t1_df2_datt_hg
+
+    ; 6 (Dual VFP6): o_proj [160x2]=320 CTAs -> TP1_PART0_OFF & TP1_PART1_OFF!
+    mov     eax, r14d
+    shl     eax, 7
+    lea     r15, [rel df2_gpu_layers]
+    add     r15, rax
+    EMIT_Q  k_gemv_bn8_vfp6_db_dual_sm70, 160, 2, 256, 64, 0x2400
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     r9,  [rel g_tp1_scratch_va]
+    lea     r8, [r9 + TP1_PART0_OFF]
+    mov     [rdx + 0x160], r8
+    mov     r8, [r15 + DF2_G_O*8]
+    mov     [rdx + 0x168], r8
+    lea     r8, [rcx + ACT_XF16_OFF]
+    mov     [rdx + 0x170], r8
+    mov     qword [rdx + 0x178], 0
+    mov     dword [rdx + 0x180], 5120
+    mov     dword [rdx + 0x184], 2048
+    mov     dword [rdx + 0x188], 5120
+    mov     dword [rdx + 0x18c], 0
+    mov     dword [rdx + 0x190], 1
+    mov     dword [rdx + 0x194], 0
+    mov     dword [rdx + 0x198], 8
+    lea     r8, [r9 + TP1_PART1_OFF]
+    mov     [rdx + 0x1a0], r8
+    mov     r8, [r15 + 5*128 + DF2_G_O*8]
+    mov     [rdx + 0x1a8], r8
+    lea     r8, [rcx + ACT_XF16_OFF + 0x10000]
+    mov     [rdx + 0x1b0], r8
+    jmp     .t1_df2_att_done
+.t1_df2_att_seq:
+%endif
     xor     ebp, ebp
 .t1_df2_att_hg:
     mov     eax, ebp
@@ -3255,6 +4167,7 @@ build_tp1_df2_graphs:
     inc     ebp
     cmp     ebp, 2
     jl      .t1_df2_att_hg
+.t1_df2_att_done:
 
     ; Restore half-0 / shared layer pointers for l = r14d
     mov     eax, r14d
@@ -3352,7 +4265,68 @@ build_tp1_df2_graphs:
 .t1_df2_pm6:
 %endif
 
-    ; 10..13. FFN halves hg = 0, 1 sequentially on GPU 0!
+    ; 10..13. FFN halves (Dual VFP6 SwiGLU + ffn_down or sequential hg=0,1!)
+%ifndef TP1_FULLWIDTH_LEGACY
+    cmp     dword [rel df2_mode], 1
+    jne     .t1_df2_ffn_seq
+    ; 10 (Dual VFP6): ffn_gate+up+SwiGLU [544x2]=1088 CTAs -> DF2_GATE_F32_OFF & DF2_UP_F32_OFF
+    EMIT_Q  k_gemv_bn8_ffn_swiglu_vfp6_dual_sm70, (8704 / 16), 2, 256, 64, 0x2400
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + DF2_GATE_F32_OFF]
+    mov     [rdx + 0x160], r8                   ; out0_va (136 KiB <= 320 KiB)
+    mov     r8, [r15 + DF2_G_GATE*8]
+    mov     [rdx + 0x168], r8                   ; w0a
+    mov     r8, [rel g_tp1_scratch_va]
+    add     r8, TP1_XNORM_OFF
+    mov     [rdx + 0x170], r8                   ; shared read-only X_norm
+    mov     qword [rdx + 0x178], 0
+    mov     dword [rdx + 0x180], 8704
+    mov     dword [rdx + 0x184], 5120
+    mov     dword [rdx + 0x188], 0
+    mov     dword [rdx + 0x198], 8
+    mov     r8, [r15 + DF2_G_UP*8]
+    mov     [rdx + 0x1a0], r8                   ; w1a
+    lea     r8, [rcx + DF2_UP_F32_OFF]
+    mov     [rdx + 0x1a8], r8                   ; out1_va (136 KiB <= 320 KiB unused!)
+    mov     r8, [r15 + 5*128 + DF2_G_GATE*8]
+    mov     [rdx + 0x1b0], r8                   ; w0b
+    mov     r8, [r15 + 5*128 + DF2_G_UP*8]
+    mov     [rdx + 0x1b8], r8                   ; w1b
+%ifdef PROFILE_QMD
+    test    r14d, r14d
+    jnz     .t1_df2_dffn_p7
+    mov     edi, 7
+    call    mark_prof
+.t1_df2_dffn_p7:
+%endif
+
+    ; 13 (Dual VFP6): ffn_down [160x2]=320 CTAs -> TP1_PART0_OFF & TP1_PART1_OFF!
+    EMIT_Q  k_gemv_bn8_vfp6_db_dual_sm70, 160, 2, 256, 64, 0x2400
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     r9,  [rel g_tp1_scratch_va]
+    lea     r8, [r9 + TP1_PART0_OFF]
+    mov     [rdx + 0x160], r8
+    mov     r8, [r15 + DF2_G_DOWN*8]
+    mov     [rdx + 0x168], r8
+    lea     r8, [rcx + DF2_GATE_F32_OFF]
+    mov     [rdx + 0x170], r8
+    mov     qword [rdx + 0x178], 0
+    mov     dword [rdx + 0x180], 5120
+    mov     dword [rdx + 0x184], 8704
+    mov     dword [rdx + 0x188], 5120
+    mov     dword [rdx + 0x18c], 0
+    mov     dword [rdx + 0x190], 1
+    mov     dword [rdx + 0x194], 0
+    mov     dword [rdx + 0x198], 8
+    lea     r8, [r9 + TP1_PART1_OFF]
+    mov     [rdx + 0x1a0], r8
+    mov     r8, [r15 + 5*128 + DF2_G_DOWN*8]
+    mov     [rdx + 0x1a8], r8
+    lea     r8, [rcx + DF2_UP_F32_OFF]
+    mov     [rdx + 0x1b0], r8
+    jmp     .t1_df2_ffn_done
+.t1_df2_ffn_seq:
+%endif
     xor     ebp, ebp
 .t1_df2_ffn_hg:
     mov     eax, ebp
@@ -3464,6 +4438,7 @@ build_tp1_df2_graphs:
     inc     ebp
     cmp     ebp, 2
     jl      .t1_df2_ffn_hg
+.t1_df2_ffn_done:
 
     ; Restore half-0 / shared layer ptr for l = r14d
     mov     eax, r14d
