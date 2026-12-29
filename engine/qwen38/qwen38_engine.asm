@@ -52,6 +52,7 @@ extern k_gemv_bn8_hmma_i8g64_8w_sm70
 extern k_lmhead_b8_hmma_i8g64_8w_sm70
 extern k_gemv_bn8_vfp6_bm32_multi_sm70
 extern k_gemv_bn8_i8g64_16w_sm70
+extern k_gemv_bn8_i8g64_16w_v2_sm70
 extern k_gemv_bn8_ffn_swiglu_i3g128_sm70
 extern k_gemv_bn8_i3g128_bm32_multi_sm70
 extern k_gemv_bn8_i3g128_16w_sm70
@@ -2021,7 +2022,11 @@ emit_bn8_gemm:
     jne     .bn8_i8g64_8w
     test    r8d, 511
     jnz     .bn8_i8g64_8w
+%ifdef I8G64_16W_LEGACY
     lea     rbx, [rel k_gemv_bn8_i8g64_16w_sm70]
+%else
+    lea     rbx, [rel k_gemv_bn8_i8g64_16w_v2_sm70]
+%endif
     mov     dword [rsp + 40], 512               ; 16 warps x 160 CTAs = 2 CTAs/SM = 32 warps/SM EXACT!
     mov     ebp, ecx
     shr     ebp, 5                              ; grid_x = 160
