@@ -3485,6 +3485,7 @@ pbt_emit_bn_gemm:
     mov     [rsp + 36], eax
 
     mov     ebx, [rdi + GSLOT_QTYPE]
+    mov     r15d, 0x4000                    ; default smem = 16 KiB
     cmp     eax, 16
     ja      .pbg_bn32
     cmp     ebx, QT_I8G64_RD32
@@ -3521,13 +3522,20 @@ pbt_emit_bn_gemm:
     lea     rsi, [rel k_gemv_bn16_hmma_i3g128_sm70]
     jmp     .pbg_go
 .pbg_bn32:
-    ; BN=32: regs=80, smem=0x4000
+    ; BN=32: default regs=80, smem=0x4000 (I8G64 / I3G128 / -DBN32_V2_LEGACY)
     mov     r14d, 80
     cmp     ebx, QT_I8G64_RD32
     je      .pbg_32_i8
     cmp     ebx, QT_I3G128_RD32
     je      .pbg_32_i3
+%ifdef BN32_V2_LEGACY
     lea     rsi, [rel k_gemv_bn32_hmma_vfp6_sm70]
+%else
+    ; Pipelined double-buffered 32 KiB BN=32 VFP6 (1 BAR.SYNC/SB + B<=24 C3 skip): regs=96, smem=0x8000
+    mov     r14d, 96
+    mov     r15d, 0x8000
+    lea     rsi, [rel k_gemv_bn32_hmma_vfp6_v2_sm70]
+%endif
     jmp     .pbg_go
 .pbg_32_i8:
     lea     rsi, [rel k_gemv_bn32_hmma_i8g64_sm70]
@@ -3540,7 +3548,7 @@ pbt_emit_bn_gemm:
     mov     ecx, 1                          ; split_k = 1
     mov     r8d, 256
     mov     r9d, r14d
-    push    qword 0x4000
+    push    r15
     call    pbt_emit_qmd
     add     rsp, 8
 
@@ -4192,11 +4200,7 @@ pbt_build_graph:
 
     ; ============== FULL ATTENTION LAYER (fa_idx 0..15) ==============
 .pbg_full_attn:
-%ifndef BN16_LEGACY
-%ifndef BN16_NO_MULTI
-    ; Fused 3-way BN=16 VFP6 att_q (6144) + att_k (512) + att_v (512) = 7168 rows (224 CTAs = 1.0 wave, -32 QMDs!)
-    cmp     dword [rsp + 20], 16
-    ja      .pbg_att_qkv_unfused
+    ; Fused 3-way VFP6 att_q (6144) + att_k (512) + att_v (512) = 7168 rows (224 CTAs, -32 QMDs!)
     mov     rdi, [rsp + 32]
     cmp     dword [rdi + SL_ATT_Q*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
     jne     .pbg_att_qkv_unfused
@@ -4204,7 +4208,24 @@ pbt_build_graph:
     jne     .pbg_att_qkv_unfused
     cmp     dword [rdi + SL_ATT_V*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
     jne     .pbg_att_qkv_unfused
+    cmp     dword [rsp + 20], 16
+    ja      .pbg_att_qkv_m32
+%ifndef BN16_LEGACY
+%ifndef BN16_NO_MULTI
     PBT_Q   k_gemv_bn16_vfp6_bm32_multi_sm70, 224, 1, 256, 80, 0x4000
+    jmp     .pbg_att_qkv_multi_cb
+%endif
+%endif
+    jmp     .pbg_att_qkv_unfused
+.pbg_att_qkv_m32:
+%ifndef BN32_V2_LEGACY
+%ifndef BN32_NO_MULTI
+    PBT_Q   k_gemv_bn32_vfp6_bm32_multi_sm70, 224, 1, 256, 96, 0x8000
+    jmp     .pbg_att_qkv_multi_cb
+%endif
+%endif
+    jmp     .pbg_att_qkv_unfused
+.pbg_att_qkv_multi_cb:
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_BUFA_OFF]
     mov     [rdx + 0x160], r8               ; Y0_va = att_q [B, 6144]
@@ -4235,8 +4256,6 @@ pbt_build_graph:
     mov     [rdx + 0x1c0], r8               ; Y2_va = att_v [B, 512]
     jmp     .pbg_att_qkv_done
 .pbg_att_qkv_unfused:
-%endif
-%endif
     ; 1. att_q (M=6144, K=5120) -> ACT_BUFA_OFF
     mov     eax, [rsp + 20]
     push    rax
@@ -5080,21 +5099,34 @@ pbt_build_graph:
     mov     dword [rdx + 0x1bc], 0
     mov     [rdx + 0x1c0], r13d
 
-%ifndef BN16_LEGACY
-%ifndef BN16_NO_FUSED_SWIGLU
-    ; Fused BN=16 VFP6 gate+up+SiLU(gate)*up -> FP16 in ACT_BUFA_OFF (-128 QMDs, 0 FP32 FFN traffic!)
-    cmp     dword [rsp + 20], 16
-    ja      .pbg_ffn_unfused
+    ; Fused VFP6 gate+up+SiLU(gate)*up -> FP16 in ACT_BUFA_OFF (-128 QMDs, 0 FP32 FFN traffic!)
     mov     rdi, [rsp + 32]
     cmp     dword [rdi + SL_FFN_GATE*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
     jne     .pbg_ffn_unfused
     cmp     dword [rdi + SL_FFN_UP*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
     jne     .pbg_ffn_unfused
+    cmp     dword [rsp + 20], 16
+    ja      .pbg_ffn_swi32
+%ifndef BN16_LEGACY
+%ifndef BN16_NO_FUSED_SWIGLU
 %ifdef BN16_SWIGLU_R80
     PBT_Q   k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70, (FFN_LOCAL / 16), 1, 256, 80, 0x4000
 %else
     PBT_Q   k_ffn_swiglu_bn16_r64_hmma_vfp6_f16_sm70, (FFN_LOCAL / 16), 1, 256, 64, 0x4000
 %endif
+    jmp     .pbg_ffn_swi_cb
+%endif
+%endif
+    jmp     .pbg_ffn_unfused
+.pbg_ffn_swi32:
+%ifndef BN32_V2_LEGACY
+%ifndef BN32_NO_FUSED_SWIGLU
+    PBT_Q   k_ffn_swiglu_bn32_hmma_vfp6_f16_sm70, (FFN_LOCAL / 16), 1, 256, 96, 0x8000
+    jmp     .pbg_ffn_swi_cb
+%endif
+%endif
+    jmp     .pbg_ffn_unfused
+.pbg_ffn_swi_cb:
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_BUFA_OFF]
     mov     [rdx + 0x160], r8               ; out_f16_va (disjoint from ACT_XF16_OFF!)
@@ -5115,8 +5147,6 @@ pbt_build_graph:
     lea     rdx, [rcx + ACT_BUFA_OFF]       ; ffn_down reads fused FP16 from ACT_BUFA_OFF
     jmp     .pbg_ffn_down_emit
 .pbg_ffn_unfused:
-%endif
-%endif
     ; FFN gate (M=8704, K=5120 -> ACT_BUFA_OFF)
     mov     eax, [rsp + 20]
     push    rax

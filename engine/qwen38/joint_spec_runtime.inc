@@ -3276,7 +3276,7 @@ jspec_df2_ms_emit_qmd:
 ; jspec_df2_ms_emit_vfp6_gemm(r13=rank, eax=split_k, rdi=out_va, rsi=w_va,
 ;                             rdx=x_f16_va, rcx=state_va, r8d=M, r9d=K,
 ;                             [rsp+8]=B_imm, [rsp+16]=sysmembar)
-;   Dispatches k_gemv_bn16_hmma_vfp6_pipe_sm70 (B<=16) or k_gemv_bn32_hmma_vfp6_sm70 (B>16).
+;   Dispatches k_gemv_bn16_hmma_vfp6_pipe_sm70 (B<=16) or k_gemv_bn32_hmma_vfp6_v2_sm70 (B>16).
 jspec_df2_ms_emit_vfp6_gemm:
     push    rbx
     sub     rsp, 48                         ; 1*8 + 8 + 48 = 64 (16B aligned)
@@ -3291,16 +3291,23 @@ jspec_df2_ms_emit_vfp6_gemm:
 
     mov     ebx, [rsp + 64]                 ; B_imm
     lea     rsi, [rel k_gemv_bn16_hmma_vfp6_pipe_sm70]
+    mov     r9d, 80                         ; regs = 80 (pipe BN16 / legacy BN32)
+    mov     r10d, 0x4000                    ; smem = 16 KiB
     cmp     ebx, 16
     jbe     .jmg_k_ok
+%ifdef BN32_V2_LEGACY
     lea     rsi, [rel k_gemv_bn32_hmma_vfp6_sm70]
+%else
+    lea     rsi, [rel k_gemv_bn32_hmma_vfp6_v2_sm70]
+    mov     r9d, 96                         ; regs = 96 (MaxR=R93, 2 CTAs/SM = 160/wave)
+    mov     r10d, 0x8000                    ; smem = 32 KiB double-buffered X
+%endif
 .jmg_k_ok:
     mov     edx, r8d
     shr     edx, 5                          ; grid_x = M / 32
     mov     ecx, eax                        ; grid_y = split_k
     mov     r8d, 256
-    mov     r9d, 80                         ; regs = 80 (both pipe BN16 & BN32!)
-    push    qword 0x4000                    ; smem = 16 KiB
+    push    r10                             ; smem
     call    jspec_df2_ms_emit_qmd
     add     rsp, 8
 
@@ -3791,7 +3798,7 @@ jspec_df2_ms_build_graph:
     lea     r8, [rcx + DF2MS_XF16_OFF]
     mov     [rdx + 0x1a8], r8
 
-    ; L.10 FFN gate + up + SwiGLU (fused 1-QMD BN=16 for U=2; BN=32 gate/up+SwiGLU for U=3..4)
+    ; L.10 FFN gate + up + SwiGLU (fused 1-QMD BN=16 for U=2; fused 1-QMD BN=32 for U=3..4!)
     cmp     dword [rsp + 16], 16
     ja      .jmb_ffn_bn32
 %ifdef BN16_SWIGLU_R80
@@ -3799,6 +3806,18 @@ jspec_df2_ms_build_graph:
 %else
     DF2MS_Q k_ffn_swiglu_bn16_r64_hmma_vfp6_f16_sm70, (FFN_LOCAL / 16), 1, 256, 64, 0x4000
 %endif
+    jmp     .jmb_ffn_fused_cb
+
+.jmb_ffn_bn32:
+%ifndef BN32_V2_LEGACY
+%ifndef BN32_NO_FUSED_SWIGLU
+    DF2MS_Q k_ffn_swiglu_bn32_hmma_vfp6_f16_sm70, (FFN_LOCAL / 16), 1, 256, 96, 0x8000
+    jmp     .jmb_ffn_fused_cb
+%endif
+%endif
+    jmp     .jmb_ffn_bn32_unfused
+
+.jmb_ffn_fused_cb:
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + DF2MS_MLP_F16_OFF]
     mov     [rdx + 0x160], r8
@@ -3818,7 +3837,7 @@ jspec_df2_ms_build_graph:
     add     rdx, DF2MS_MLP_F16_OFF
     jmp     .jmb_ffn_down
 
-.jmb_ffn_bn32:
+.jmb_ffn_bn32_unfused:
     mov     eax, [rsp + 16]
     push    qword 0
     push    rax
