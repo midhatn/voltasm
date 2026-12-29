@@ -75,6 +75,8 @@ sass_kernels_start:
 %undef BN16F_PART3_ONLY
 %include "kernels_gdn_multislot_v2_sm70.asm"
 %include "kernels_i8g64_16w_v2_sm70.asm"
+%include "kernels_bn32_v2_sm70.asm"
+%include "kernels_batch_top20_sm70.asm"
 
 S_PAD_256
 sass_kernels_end:
