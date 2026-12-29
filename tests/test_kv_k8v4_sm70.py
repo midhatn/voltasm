@@ -1454,11 +1454,22 @@ class TestKvK8V4Sm70(unittest.TestCase):
     # 14. CLI --help, exact 832 B/tok/L/GPU math, and fail-closed guards
     # ------------------------------------------------------------------
     def test_14_cli_help_and_fail_closed_guards(self) -> None:
-        # Layout & isolation invariants
+        # Layout & multi-slot / URC kv_mode=3 wiring invariants
         self.assertEqual(512 + 32 + 256 + 32, 832)
+        self.assertEqual(64 * 832, 53248)
+        self.assertEqual(16 * 53248, 851968)
         self.assertAlmostEqual((1.0 - 832.0 / 1088.0) * 100.0, 23.5294117, places=4)
         ssr = (REPO_ROOT / "engine" / "qwen38" / "serve_scale_runtime.inc").read_text(encoding="utf-8")
-        self.assertNotIn("g_kv_k8v4", ssr)
+        for sym in (
+            "g_kv_k8v4",
+            "k_kv_write_k8v4_sm70",
+            "k_fa_verify_hmma_k8v4_sm70",
+            "get_kv_v_center_layer_va",
+            "PFX_KV_MODE_K8V4",
+            ".pkb_k8v4_lp",
+            "m_pfx_k8v4",
+        ):
+            self.assertIn(sym, ssr)
 
         if not VOLTASM_EXE.is_file():
             self.skipTest("requires built ./voltasm")
@@ -1477,14 +1488,9 @@ class TestKvK8V4Sm70(unittest.TestCase):
             ["--kv-k8v4", "--kv-q8"],
             ["--kv-q8", "--kv-k8v4"],
             ["--kv-k8v4", "--loop-adapter", "nonexistent.dloop"],
-            ["--kv-k8v4", "--serve-slots", "2"],
-            ["--kv-k8v4", "--batch-max", "2"],
-            ["--kv-k8v4", "--bench-batch"],
-            ["--kv-k8v4", "--bench-joint-spec", "2"],
             ["--kv-k8v4", "--bench-hgca"],
             ["--kv-k8v4", "--hgca"],
             ["--kv-k8v4", "--df2-retrieve", "16k"],
-            ["--kv-k8v4", "--prefix-cache", "256"],
         ]
         for args in bad_combos:
             r = subprocess.run([str(VOLTASM_EXE), "-m", "nonexistent_model_dir", *args], capture_output=True, text=True)
@@ -1504,6 +1510,12 @@ class TestKvK8V4Sm70(unittest.TestCase):
             ["--kv-k8v4", "--max-seq", "262144"],
             ["--kv-k8v4", "--attn-dlsa"],
             ["--kv-k8v4", "--no-kv-v-center"],
+            ["--kv-k8v4", "--serve", "--dflash2", "/nonexistent_df2_path", "--serve-slots", "4"],
+            ["--kv-k8v4", "--batch-max", "4"],
+            ["--kv-k8v4", "--bench-joint-spec", "4"],
+            ["--kv-k8v4", "--bench-batch"],
+            ["--kv-k8v4", "--prefix-cache", "4096"],
+            ["--kv-k8v4", "--serve", "--dflash2", "/nonexistent_df2_path", "--serve-slots", "4", "--prefix-cache", "4096"],
         ):
             r_ok = subprocess.run(
                 [str(VOLTASM_EXE), "-m", "/nonexistent_k8v4_test_model_path", *ok_args],

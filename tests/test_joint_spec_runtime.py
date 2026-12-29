@@ -39,14 +39,20 @@ def _round_up_2m(n: int) -> int:
     return (n + 0x1FFFFF) & ~0x1FFFFF
 
 
-def _expected_vram_bytes(u_spec: int, b_max: int, max_seq: int, embed_host: int) -> int:
+def _expected_vram_bytes(
+    u_spec: int,
+    b_max: int,
+    max_seq: int,
+    embed_host: int,
+    kv_b_per_tok: int = 17408,
+) -> int:
     total = 12599 << 20
     if embed_host:
         total -= 1309032448
     total += 0x400000
     total += (b_max - 1) * 0x5000000
     total += _round_up_2m((u_spec - 1) * 0x2A80000)
-    total += b_max * max_seq * 17408
+    total += b_max * max_seq * kv_b_per_tok
     total += max_seq * 256 + 256
     return total
 
@@ -108,6 +114,7 @@ class TestJointSpecContracts(unittest.TestCase):
             "JSPEC_BASE_DF2_NO_KV_MIB": 12599,
             "JSPEC_EMBED_HOST_SAVE_B": 1309032448,
             "JSPEC_KV_Q8_B_PER_TOK": 17408,
+            "JSPEC_KV_K8V4_B_PER_TOK": 13312,
             "JSPEC_ROPE_B_PER_TOK": 256,
             "JSPEC_SAFE_VRAM_MIB_ECC_OFF": 15767,
             "JSPEC_SAFE_VRAM_MIB_ECC_ON": 14743,
@@ -166,6 +173,36 @@ class TestJointSpecContracts(unittest.TestCase):
         self.assertGreater(pos_drain, 0)
         self.assertGreater(pos_phase_b, pos_drain)
         self.assertIn("call    q38_df2_ingest_tap_slice", src[pos_drain:pos_phase_b])
+
+    def test_k8v4_bench_ref_uses_bn16_ragged_b1(self) -> None:
+        src = JSPEC_INC.read_text(encoding="utf-8")
+        scale = SCALE_INC.read_text(encoding="utf-8")
+        pos_ref = src.find(".rbj_ref_go:")
+        pos_pref = src.find(".rbj_pref_go:")
+        pos_fl = src.find(".rbj_fl_ver:")
+        pos_fail = src.find(".rbj_fail:")
+        self.assertGreater(pos_ref, 0)
+        self.assertGreater(pos_pref, pos_ref)
+        self.assertGreater(pos_fl, pos_pref)
+        self.assertGreater(pos_fail, pos_fl)
+        ref_body = src[pos_ref:pos_pref]
+        self.assertIn("cmp     dword [rel g_kv_k8v4], 0", ref_body)
+        self.assertIn("mov     dword [rel g_jspec_build_mode], 0", ref_body)
+        self.assertIn("mov     dword [rel g_pbt_want_t20], 0", ref_body)
+        self.assertIn("mov     dword [rel g_pbt_tap_ar512], 1", ref_body)
+        self.assertIn("call    q38_forward_batch", ref_body)
+        self.assertIn(".rbj_ref_tk_k8v4:", ref_body)
+        self.assertIn("call    q38_batch_forward_ragged", ref_body)
+        # Flush verification shares exact 5-tap AR512 symmetry under --kv-k8v4 and resets after
+        fl_body = src[pos_fl:pos_fail + 80]
+        self.assertIn("mov     [rel g_pbt_tap_ar512], eax", fl_body)
+        self.assertIn("mov     dword [rel g_pbt_tap_ar512], 0", fl_body)
+        # Non-speculative g_pbt_tap_ar512 emits AR512 on tap layers with tap_en=0 (no DF2_TAP write)
+        self.assertIn("or      eax, [rel g_pbt_tap_ar512]", scale)
+        self.assertIn("g_pbt_cache_tap512", scale)
+        pat_pos = src.find("pbt_emit_ar2_tap_qmd:")
+        pat_body = src[pat_pos:pat_pos + 1600]
+        self.assertIn("je      .pat_wr_tap", pat_body)
 
     def test_cli_flag_and_usage_wired(self) -> None:
         src = MAIN_ASM.read_text(encoding="utf-8")
@@ -380,6 +417,83 @@ _start:
             if 2 <= u <= 4 and u <= bm <= 16 and 1 <= ms <= 1048576:
                 exp_mib = (_expected_vram_bytes(u, bm, ms, eh) + 0xFFFFF) >> 20
                 self.assertEqual(est_mib, exp_mib, f"case {idx} est_mib mismatch")
+
+    def test_vram_admission_k8v4_vs_q8_native(self) -> None:
+        """Verify jspec_check_vram_admission switches 17,408 -> 13,312 B/tok when g_kv_k8v4 != 0."""
+        def exact_max(u, bmax, eh, ceil_mib, kv_bpt):
+            lo, hi = 1, 500000
+            cb = ceil_mib << 20
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if _expected_vram_bytes(u, bmax, mid, eh, kv_bpt) <= cb:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            return lo
+
+        m_u4_q8 = exact_max(4, 4, 0, 15767, 17408)
+        m_u4_k8 = exact_max(4, 4, 0, 15767, 13312)
+        m_u4_k8_eh = exact_max(4, 4, 1, 15767, 13312)
+        m_u4_k8_ecc = exact_max(4, 4, 0, 14743, 13312)
+        # K8V4 must yield >= +30% longer concurrent context than Q8 at identical VRAM ceiling
+        self.assertGreater(m_u4_k8, int(m_u4_q8 * 1.30))
+
+        cases = [
+            # (k8v4, u, bmax, max_seq, eh, ceil_mib, exp_rc)
+            (0, 4, 4, 16384, 0, 15767, 0),
+            (1, 4, 4, 16384, 0, 15767, 0),
+            (0, 4, 4, m_u4_q8, 0, 15767, 0),
+            (0, 4, 4, m_u4_q8 + 1, 0, 15767, -1),
+            (1, 4, 4, m_u4_q8 + 1, 0, 15767, 0),
+            (1, 4, 4, m_u4_k8, 0, 15767, 0),
+            (1, 4, 4, m_u4_k8 + 1, 0, 15767, -1),
+            (1, 4, 4, m_u4_k8_eh, 1, 15767, 0),
+            (1, 4, 4, m_u4_k8_eh + 1, 1, 15767, -1),
+            (1, 4, 4, m_u4_k8_ecc, 0, 14743, 0),
+            (1, 4, 4, m_u4_k8_ecc + 1, 0, 14743, -1),
+        ]
+        calls = []
+        for idx, (k8, u, bm, ms, eh, cm, _) in enumerate(cases):
+            calls.append(
+                f"    mov dword [rel g_kv_k8v4], {k8}\n"
+                f"    mov edi, {u}\n"
+                f"    mov esi, {bm}\n"
+                f"    mov edx, {ms}\n"
+                f"    mov ecx, {eh}\n"
+                f"    mov r8d, {cm}\n"
+                f"    lea r9, [r12 + {idx * 16 + 8}]\n"
+                f"    mov qword [r9], 0\n"
+                f"    call jspec_check_vram_admission\n"
+                f"    movsxd rax, eax\n"
+                f"    mov [r12 + {idx * 16}], rax\n"
+            )
+        asm = f"""
+section .bss
+out_buf: resb {len(cases) * 16}
+section .text
+_start:
+    lea     r12, [rel out_buf]
+{''.join(calls)}
+    mov     eax, 1
+    mov     edi, 1
+    mov     rsi, r12
+    mov     edx, {len(cases) * 16}
+    syscall
+    mov     eax, 60
+    xor     edi, edi
+    syscall
+"""
+        raw = _build_and_run_harness(asm)
+        est_by_idx = {}
+        for idx, (k8, u, bm, ms, eh, cm, exp_rc) in enumerate(cases):
+            rc, est_mib = struct.unpack_from("<qQ", raw, idx * 16)
+            est_by_idx[idx] = est_mib
+            self.assertEqual(rc, exp_rc, f"k8v4 case {idx} {(k8, u, bm, ms, eh, cm)}: rc={rc} est={est_mib}")
+            kv_bpt = 13312 if k8 else 17408
+            exp_mib = (_expected_vram_bytes(u, bm, ms, eh, kv_bpt) + 0xFFFFF) >> 20
+            self.assertEqual(est_mib, exp_mib, f"k8v4 case {idx} est_mib={est_mib} != {exp_mib}")
+        # Exact 256 MiB/GPU savings at U=4, max_seq=16384 (4 * 16384 * (17408 - 13312) = 256 MiB)
+        self.assertEqual(est_by_idx[0] - est_by_idx[1], 256)
 
     def test_pack_slot_plan_accept_and_post_verify_commit(self) -> None:
         asm = r"""

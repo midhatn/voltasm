@@ -84,6 +84,17 @@
 %define PFX_SLF_HAS_DF2_RING    (1 << 5)    ; slot DDR4 tail contains valid DFlash2 5-layer KV ring snapshot
 %define PFX_SLF_COALESCE        (1 << 6)    ; in-flight prefill coalescing divergence checkpoint
 
+; --- URC KV Cache Modes, Per-Layer 64-Token Block Bytes & Domain Salt ---
+%define PFX_KV_MODE_FP16        0
+%define PFX_KV_MODE_Q8          1
+%define PFX_KV_MODE_FP4_NOPE    2
+%define PFX_KV_MODE_K8V4        3
+%define PFX_KV_BLK_FP16_L       131072      ; 64 * (1024 K + 1024 V)
+%define PFX_KV_BLK_Q8_L         69632       ; 64 * (512 K_q8 + 32 K_sc + 512 V_q8 + 32 V_sc)
+%define PFX_KV_BLK_FP4_L        40960       ; 64 * (128+8+192+24 K + 256+32 V)
+%define PFX_KV_BLK_K8V4_L       53248       ; 64 * (512 K_q8 + 32 K_sc + 256 V_fp4 + 32 V_sc)
+%define PFX_K8V4_SALT_TAG       0x4b3856345f555243  ; "K8V4_URC" namespace domain tag
+
 ; --- FNV-1a 64-bit & SplitMix64 Constants ---
 %define PFX_FNV_OFFSET          0xcbf29ce484222325
 %define PFX_FNV_PRIME           0x00000100000001b3
@@ -3507,6 +3518,53 @@ pfx_get_namespace_salt:
     ret
 .pgns_z:
     xor     eax, eax
+    ret
+
+; u32 pfx_kv_blk_bytes_per_layer(u32 kv_mode [edi]) -> eax
+; Returns exact 64-token KV block byte count per full-attention layer per rank:
+;   0 (FP16)     -> 131,072 B (64 * 2,048)
+;   1 (Q8_0_64)  ->  69,632 B (64 * 1,088)
+;   2 (FP4-NoPE) ->  40,960 B (64 *   640)
+;   3 (K8V4)     ->  53,248 B (64 *   832 = 32768 K_q8 + 2048 K_sc + 16384 V_fp4 + 2048 V_sc)
+pfx_kv_blk_bytes_per_layer:
+    cmp     edi, PFX_KV_MODE_FP16
+    je      .pkb_fp16
+    cmp     edi, PFX_KV_MODE_Q8
+    je      .pkb_q8
+    cmp     edi, PFX_KV_MODE_FP4_NOPE
+    je      .pkb_fp4
+    cmp     edi, PFX_KV_MODE_K8V4
+    je      .pkb_k8v4
+    xor     eax, eax
+    ret
+.pkb_fp16:
+    mov     eax, PFX_KV_BLK_FP16_L
+    ret
+.pkb_q8:
+    mov     eax, PFX_KV_BLK_Q8_L
+    ret
+.pkb_fp4:
+    mov     eax, PFX_KV_BLK_FP4_L
+    ret
+.pkb_k8v4:
+    mov     eax, PFX_KV_BLK_K8V4_L
+    ret
+
+; u64 pfx_mix_kv_salt(u64 base_salt [rdi], u32 kv_mode [esi], u64 v_center_hash [rdx]) -> rax
+; Isolates URC kv_mode=3 (K8V4) namespaces from Q8_0_64, FP4-NoPE, and between
+; uncentered (v_center_hash == 0) vs centered (v_center_hash != 0) K8V4 runs.
+; Preserves exact legacy salt (base_salt ^ v_center_hash) for kv_mode 0..2.
+pfx_mix_kv_salt:
+    cmp     esi, PFX_KV_MODE_K8V4
+    jne     .pmks_legacy
+    mov     rax, PFX_K8V4_SALT_TAG
+    xor     rdi, rax
+    xor     rdi, rdx
+    mov     esi, PFX_KV_MODE_K8V4
+    jmp     pfx_hash_finalize
+.pmks_legacy:
+    mov     rax, rdi
+    xor     rax, rdx
     ret
 
 ; void pfx_set_rope_delta(PfxCtx *ctx [rdi], i32 rope_delta [esi])
