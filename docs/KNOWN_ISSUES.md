@@ -89,14 +89,14 @@ implemented, isolated, and evaluated via thermally-balanced 6-sample `ABBA` on D
 
 Running `toolchain/sass.py verify --arch SM70 build/kernels_all_q38.o` reports **`0` errors**,
 **`23` advisory warnings** (down from `97` after dead-kernel pruning passes), and
-**`721` register-bank notes** (down from `1,453`) across `208` kernels / `111,088`
-instruction slots (`+0` warnings/notes added by PR `#72` and PR `#75`).
+**`721` register-bank notes** (down from `1,453`) across `213` kernels / `113,952`
+instruction slots (`+0` warnings/notes added by PRs `#72`, `#75`, `#77`, `#78`, and `#79`).
 
 - **Cause:** `toolchain/hazards.py` performs conservative static fixpoint analysis without
   tracking predicate correlations or cross-iteration loop-entry barrier invariants in deeply
   double-buffered unrolled K-loops, and uses a conservative `24`-cycle tensor issue-window
   estimate (`TENSOR_LATENCY = 24`).
-- **Verification:** All `208` kernels pass `audit_sass_sm70.py` (`0` errors),
+- **Verification:** All `213` kernels pass `audit_sass_sm70.py` (`0` errors),
   `check_raw_sm70.py` (`0` CFG fixed-latency RAW errors, `0` CFG MIO addr/src WAR errors),
   and real Dual-V100 lossless text + vision + continuous-batching parity + `156.9 MiB` bitwise-deterministic GDN state checks.
   Refining predicate-correlated double-buffer tracking in `toolchain/hazards.py` to separate
@@ -215,15 +215,18 @@ instruction slots (`+0` warnings/notes added by PR `#72` and PR `#75`).
     (`--kv-fp4-nope`, unlocking `--max-seq 524288` on `2× V100-16GB`) is supported across `B=1..8`,
     `DFlash2`, and Hybrid URC, but combining `--loop-adapter` with `--kv-fp4-nope` is **rejected
     fail-closed at launch**; looped inference requires `Q8_0_64` (`--kv-q8`) or FP16 (`--kv-fp16`) KV.
-  - **`--kv-k8v4` multi-slot & Hybrid URC `kv_mode=3` scope (post-PR `#74`, `17febf9`):** Asymmetric
+  - **`--kv-k8v4` multi-slot & Hybrid URC `kv_mode=3` scope (post-PRs `#74`, `#77`):** Asymmetric
     `Q8_0_64 K + centered FP4-E2M1 V` (`-23.53%` KV VRAM, `832 B/tok/layer/GPU`) supports
     single-stream `B=1..8`, `DFlash2`, `--single-card`, multi-slot `--serve-slots 2..4`,
     `--batch-max >= 2`, `--bench-batch`, `--bench-joint-spec` (`-256 MiB/GPU` at `U=4, 16K`), and
     `--prefix-cache` (DDR4 Hybrid URC `kv_mode=3`, `53,248 B/blk/layer`, `851,968 B/blk/rank`, `64`
-    DMAs, isolated namespace salt), with Stage-1 per-slot K8V4 attention trading `-3.0%` greedy /
-    `-11.3%` mixed `T8` `16K` throughput for `-256 MiB/GPU` VRAM savings; fails closed at startup if
-    combined with `--loop-adapter`, `--hgca`/`--bench-hgca`, `--df2-retrieve`, or conflicting KV
-    flags (`--kv-q8`, `--kv-fp16q`, `--kv-fp4-nope`, `--kv-fp16`).
+    DMAs, isolated namespace salt). PR `#77` (`39dc8fe`) replaced Stage-1 serial per-slot K8V4
+    full-attention (`1,024`/`256` QMDs) with `48` batched multi-slot QMDs/GPU and dynamic
+    `active_sk` `grid_y` trimming, eliminating the prior throughput gap (`T9_k8v4 B=16` `723.23 ->
+    918.15 tok/s` [`+26.95%`] stacked with PR `#78`, matching `Q8` `918.47 tok/s` at `-256 MiB/GPU`;
+    `T7_k8v4` `526.44 tok/s`, `T8a_k8v4 16K` `419.09 tok/s`); fails closed at startup if combined
+    with `--loop-adapter`, `--hgca`/`--bench-hgca`, `--df2-retrieve`, or conflicting KV flags
+    (`--kv-q8`, `--kv-fp16q`, `--kv-fp4-nope`, `--kv-fp16`).
   - **`--single-card` (`TP=1`) scope (post-PR `#69`, `6f29453`):** Supports Diamond safetensors
     checkpoints and Diamond safetensors `--dflash2` drafters (`220.59 tok/s` mean on `Diamond v3` +
     `dflash2/` at `14,789 / 0 MiB`, `128/128` bit-exact), all KV modes, solo `--serve`,
@@ -257,4 +260,25 @@ prescaling). Verified exhaustively against live Tesla V100-SXM2-16GB (`SM 7.0`) 
 each for `RCP`, `EX2`, `LG2`, `SIN_RAW`, `COS_RAW`, `SIN_PTX`, `COS_PTX`, `RSQ`, `SQRT`, `4.065 s`
 total), **`0 / 921,600`** direct Python `emu_sm70` stratified cross-check (`102,400`/op), and
 **`65,536`** 1-bit fault-injection mismatches detected (`tests/test_emu_mufu_sm70.py`).
+
+---
+
+## `K13` `[closed / negative result]` — Single-Wave `grid=(48,1)` `k_gdn_decode_fused_b8_v2_sm70` Pruned After Silicon Ablation
+
+A candidate single-wave `grid=(48,1,1)` (`512` threads/CTA, `64` V-cols/CTA in one pass, `+720`
+SM70 slots / `+11,520 B` `.rodata`) replacement for `k_gdn_decode_fused_b8_sm70` (`grid=(96,1)`
+2-wave + global spinlocks) was evaluated on live Dual Tesla V100 (`1,147/1,120 MHz`) via symmetric
+8-leg palindrome ablation alongside `k_gemv_bn8_i8g64_16w_v2_sm70`.
+
+- **Measured result:** Regressed `T3` `DFlash2` **`-0.31%`** (`296.25 -> 295.33 tok/s`, every
+  candidate leg slower than every control leg) and `S2` single-card `DFlash2` **`-0.26%`**
+  (`219.10 -> 218.55 tok/s`, verify `+0.075 ms`), with negligible gains on `T2` (`+0.36%`, `-47 µs`)
+  and `S1` (`+0.08%`, `-16 µs`). Hardware GPU 0 QMD timestamps confirmed `48x gdn_ab_b8` was
+  flat-to-slower (`T2` `619 -> 619 µs`, `S1` `619 -> 629 µs`, `S2` `1,416 -> 1,419 µs`): launching
+  only `48` CTAs on an `80`-SM GV100 leaves **`32/80` SMs (`40%`) idle**, reducing HBM2 MSHR
+  parallelism across the `1.50 MiB` `ssm_state` read/write and cancelling the eliminated Wave-2
+  tail and spinlock savings.
+- **Resolution:** Cleanly pruned before PR `#79` (`0d6cf03`) rather than spending `+720` SASS
+  slots on a regressive kernel; only the silicon-verified `k_gemv_bn8_i8g64_16w_v2_sm70` (`+3.08%`
+  `T2`, `+1.28%` `T3`, `+416` slots) shipped.
 

@@ -4,7 +4,74 @@ All notable milestones in `voltasm` are documented here. Every release builds as
 zero-libc, zero-CUDA static ELF64 executable (`nasm` + `ld` only) and passes strict
 128-bit SM70 instruction round-trip and static CFG hazard verification.
 
-## Unreleased — Post-`v0.1` Upgrades (`TP=1` `DFlash2`, Mixed Sampled `--serve-slots 2..4`, Bit-Accurate V100 `HMMA.884` & `MUFU` ROMs, `DFlash2` Host-DMA Overlap, `BN=16` 3-Way ATT Fusion, Offline Emulator C99 Accelerator, Multi-Slot `--kv-k8v4` + URC `kv_mode=3`, Pure-ASM `--check-hw` & Docs Audit)
+## Unreleased — Post-`v0.2` Wave-2 Silicon Upgrades (Batched Multi-Slot `K8V4` Full-Attention, `regs<=64` 4-CTA/SM FFN SwiGLU + Pipelined GDN Multi-Slot v2, 2-Pair Pipelined 16w `I8G64` GEMV & Docs Sync)
+
+Builds on `v0.2` (`4f070fa`) with `+5` tail-appended audited SM70 SASS kernels (`213` kernels, `43`
+modules, `113,952` instruction slots, `1,823,232 B` kernel `.rodata` SHA-256
+`4d04a850fc88fec7cb0557f7b3d82894667bdf5fed30c054afddf23501e0dfbf`, `2,302,752 B` stripped static
+ELF `./voltasm`, `623` disjoint tests = `167` `test-core` + `456` strict `-W error` `emu-ci` across
+`43` files, `+0 MiB/GPU` VRAM Δ across all suites):
+
+### Added & Improved
+- **2-Pair Pipelined 16-Warp `I8G64` GEMV Kernel (`0d6cf03`, PR `#79`):**
+  - Tail-appends `k_gemv_bn8_i8g64_16w_v2_sm70` (`engine/kernels/kernels_i8g64_16w_v2_sm70.asm`,
+    `+416` slots / `+6,656 B` `.rodata`, `QMD regs=64`, `MaxR=R61 <= 61`, `smem=0x4800`, `0` spills,
+    `0` hazards/warnings/notes, `0` SMEM bank conflicts, `+0 B` VRAM, byte-identical `212`-kernel
+    prefix `f80551d2...`) wired into `emit_bn8_gemm` (`qwen38_engine.asm`) for `M=5120, K%512==0`
+    `I8G64` projections (`48x gdn_out` + `16x att_o` across `TP=2` & `TP=1`, `-DI8G64_16W_LEGACY`
+    fallback), plus `tests/test_i8g64_16w_v2_sm70.py` (`+5` `emu-ci` 0-ULP parity tests including
+    `SMEM[0x47F0]` regression guard).
+  - Verified via CUDA `12.9.2` `nvdisasm` (`213/213` kernels, `0` errors) and symmetric 8-leg
+    palindrome Dual-V100 silicon ablation (`1,147/1,120 MHz`, `0 MiB` VRAM Δ): `T2` `B=1` jumped
+    **`76.19 -> 78.46 tok/s` (`-0.380 ms/tok`, `+2.98%`)**, `T3` `DFlash2` `296.25 -> 298.73 tok/s`
+    (`ver -0.160 ms`, `+0.84%`), `T4` `+0.91%`, `T5` `+0.98%`, `S1`/`S2` zero-regression, `100%`
+    bit-exact. A companion single-wave `grid=(48,1)` `k_gdn_decode_fused_b8_v2_sm70` candidate was
+    **pruned** after regressing `T3` (`-0.31%`) and `S2` (`-0.26%`) (see `K13` in
+    [`docs/KNOWN_ISSUES.md`](docs/KNOWN_ISSUES.md)).
+- **`regs<=64` 4-CTA/SM FFN SwiGLU (`BN=16`) + Pipelined Triple-Overlapped GDN Multi-Slot v2 (`0563d49`, PR `#78`):**
+  - Tail-appends two audited SM70 kernels (`+1,152` slots / `+18,432 B` `.rodata`, byte-identical
+    `210`-kernel prefix `abcbe673...`, `+0 B` VRAM, `0` spills/hazards/bank conflicts):
+    1. `k_ffn_swiglu_bn16_r64_hmma_vfp6_f16_sm70` (`BN16F_PART3_ONLY` in `kernels_bn16_fused_sm70.asm`,
+       `400` slots, `181`-slot inner loop, `regs=64`, `MaxR=R61`, `smem=0x4000`, `4 CTAs/SM = 320/wave`
+       → `2` waves `320+224` vs `3` waves `240+240+64`, `-DBN16_SWIGLU_R80` fallback).
+    2. `k_gdn_decode_fused_multislot_v2_sm70` (`engine/kernels/kernels_gdn_multislot_v2_sm70.asm`,
+       `752` slots `< 768` L0I$, `regs=64`, `MaxR=R61`, `smem=0x5100`, early Stage-0 `half=0` S prefetch,
+       fused `16/16`-warp Stage 1A+1B at `B=1`, 2x ping-pong `W_ab`, `-28.6%` to `-37.0%` `BAR.SYNC`s,
+       triple-overlapped `half=0 STG` + `half=1 LDG` + `z`/`SiLU(z)` pre-stage, zero-`LDG` Stage 3,
+       `-DGDN_MS_V1` fallback).
+  - Verified via CUDA `12.9.2` `nvdisasm` (`212/212`, `0` errors) and 8-leg palindrome Dual-V100
+    ablation (both independently positive, `98.5%` additive): `T9_q8 B=16` **`885.22 -> 919.22 tok/s`**
+    (`-0.670 ms`, **`+3.84%`**; `9a` `+2.89%`, `9b` `+0.97%`), `B=8/4/2/1` `+4.31%/+5.05%/+4.94%/+4.29%`,
+    `TETRIS` `+2.46%`, `T7_q8` **`437.18 -> 450.67 tok/s`** (`+3.09%`, `512/512 PASS`), `T8a_q8`
+    `+1.43%`, `T8b_q8` `+2.89%`, `100%` bit-exact.
+- **Batched Multi-Slot `--kv-k8v4` Full-Attention & Dynamic `active_sk` Trim (`39dc8fe`, PR `#77`):**
+  - Tail-appends two audited SM70 kernels (`engine/kernels/kernels_k8v4_attn_ms_sm70.asm`, `+1,296`
+    slots / `+20,736 B` `.rodata`, byte-identical `208`-kernel prefix `90ebb11f...`, `+0 B` VRAM,
+    `0` spills/hazards/bank conflicts): `k_qk_norm_rope_kv_write_k8v4_ms_sm70` (`336` slots, `regs=48`,
+    `MaxR=R43`) and `k_fa_verify_hmma_k8v4_ms_sm70` (`960` slots, `588`-slot inner loop `< 768` L0I$,
+    `regs=96`, `MaxR=R91`, `smem=0xFB00`), wired with existing `k_flash_decode_q8_0_64_red_ms_sm70` into
+    `pbt_build_graph` (`serve_scale_runtime.inc`, `-DATTN_MULTISLOT_LEGACY` fallback), collapsing
+    `1,024` (`B=16`) / `256` (`U=4`) serial QMDs into `48` batched QMDs/GPU with dynamic `active_sk`
+    `grid_y` trimming, plus `tests/test_k8v4_attn_ms.py` (`+6` `emu-ci` 0-ULP parity tests).
+  - Verified via CUDA `12.9.2` `nvdisasm` (`210/210`, `0` errors) and interleaved Dual-V100 `ABBA`:
+    `T9_k8v4 B=16` **`723.90 -> 884.03 tok/s` (`-4.01 ms`, `+22.12%`)**, `Sarathi` **`+13.41%`**,
+    `TETRIS` **`+9.73%`**, `T7_k8v4 4K/16K` **`+3.93%` / `+3.91%`** (`513.58` / `512.09 tok/s`,
+    `512/512 PASS`), `T8a_k8v4` **`395.71 -> 415.02 tok/s` (`+4.88%`)**, `T8b_k8v4` **`+2.71%`**,
+    untouched `Q8`/`T2`/`T3`/`S2`/`URC` bit-exact zero-regression.
+- **Final Cumulative Wave-2 Sweep (`v0.2 4f070fa` → `main 0d6cf03` @ `1,147/1,120 MHz`, `0 MiB` VRAM Δ) & Docs Sync:**
+  - `T9_k8v4 B=16` **`723.23 -> 918.15 tok/s` (`+26.95%`, matching `Q8` `918.47 tok/s` at `-256 MiB/GPU`)**,
+    `T9_k8v4 Sarathi` **`+15.88%`** (`705.69`), `T9_k8v4 TETRIS` **`+15.15%`** (`18.09 ms`),
+    `T9_q8 B=16` **`+4.00%`** (`918.47`), `T7_k8v4` **`494.65 -> 526.44 tok/s` (`+6.43%`)**,
+    `T7_q8` **`438.44 -> 451.04 tok/s` (`+2.87%`)**, `T8a/T8b_k8v4` **`+5.40%` / `+7.74%`** (`419.09` /
+    `339.55`), `T8a/T8b_q8` **`+3.59%` / `+1.56%`** (`422.23` / `370.37`), `T2` **`76.17 -> 78.52 tok/s`
+    (`+3.08%`)**, `T3` **`296.12 -> 299.90 tok/s` (`+1.28%`)**, `T4` **`+1.11%`** (`245.66`),
+    `T5` **`+1.58%`** (`218.21`), all `100%` bit-exact. Synced `README.md`, `CHANGELOG.md`,
+    `docs/BENCHMARKS.md`, `docs/KNOWN_ISSUES.md` (adding `K13` negative result),
+    `docs/KERNEL_ARCHITECTURE.md`, `docs/RECIPES.md`, and `docs/TESTS.md`.
+
+---
+
+## `v0.2` (`4f070fa`) — Post-`v0.1` Upgrades (`TP=1` `DFlash2`, Mixed Sampled `--serve-slots 2..4`, Bit-Accurate V100 `HMMA.884` & `MUFU` ROMs, `DFlash2` Host-DMA Overlap, `BN=16` 3-Way ATT Fusion, Offline Emulator C99 Accelerator, Multi-Slot `--kv-k8v4` + URC `kv_mode=3`, Pure-ASM `--check-hw` & Docs Audit)
 
 Builds on locked `v0.1` (`11b6756`) with `+4` audited SM70 SASS kernels (`208` kernels, `40` modules,
 `111,088` instruction slots, `1,777,408 B` kernel `.rodata` SHA-256
