@@ -55,7 +55,8 @@ KERNEL_SRCS := \
 	engine/kernels/kernels_diamond_v3_fast_sm70.asm \
 	engine/kernels/kernels_diamond_v3_decode_sm70.asm \
 	engine/kernels/kernels_tp1_sm70.asm \
-	engine/kernels/kernels_hw_sdc_sm70.asm
+	engine/kernels/kernels_hw_sdc_sm70.asm \
+	engine/kernels/kernels_k8v4_attn_ms_sm70.asm
 
 COMMON_OBJS := \
 	$(BUILD)/nvrm.o \
@@ -190,7 +191,8 @@ EMU_CI_TESTS := \
 	tests/test_diamond_v3_decode_sm70.py \
 	tests/test_tp1_single_card_sm70.py \
 	tests/test_dflash2_host_trim.py \
-	tests/test_hw_sdc_sm70.py
+	tests/test_hw_sdc_sm70.py \
+	tests/test_k8v4_attn_ms.py
 
 # Auto-discover all non-emu-ci tests so CORE_TESTS + EMU_CI_TESTS partitions tests/test_*.py with 0 duplicates.
 CORE_TESTS := $(sort $(filter-out $(EMU_CI_TESTS),$(wildcard tests/test_*.py)))
@@ -280,7 +282,7 @@ help:
 	@echo "  make test-core     Run non-emu-ci unit/runtime/auditor tests, .sass examples & provenance"
 	@echo "  make emu-c         Build optional C99 offline accelerator for toolchain/emu_sm70.py"
 	@echo "  make emu-ci        Zero-GPU SM70 SASS emulator, Ampere QMD v3.0, sandbox, sampler & upgrade tests (-W error)"
-	@echo "  make audit-cpu     Zero-CUDA 111,088-slot SM70 round-trip + all 3 CFG hazard auditors"
+	@echo "  make audit-cpu     Zero-CUDA 112,384-slot SM70 round-trip + all 3 CFG hazard auditors"
 	@echo "  make audit         CUDA 12.x nvdisasm independent differential oracle audit (fail-closed)"
 	@echo "  make hygiene       Verify LICENSE/NOTICE, zero leaked paths/IPs, valid doc links"
 	@echo "  make clean         Remove build/ directory and ./voltasm"
