@@ -607,6 +607,7 @@ g_t20_last_B:   resd 1
 g_no_b1_qmd_trim:    resd 1             ; 1 = --no-b1-qmd-trim (keep unfused QK-norm/KV-write, L63 AR2+norm, GPU remap)
 g_b8_perm_lut_ready: resd 1             ; 1 = g_b8_perm_host_lut populated from st_perm_host_ptr
 g_b8_host_remap_active: resd 1          ; 1 = B<=8/SPEC graphs skip k_frspec_remap_top16_sm70 (CPU remaps via LUT)
+g_t20_host_remap_active: resd 1         ; 1 = t20_graph skips k_frspec_remap_top16_sm70 (CPU remaps [B*20] via LUT)
 alignb 64
 g_b8_perm_host_lut: resd VOCAB_SIZE     ; resident host mirror of GPU-layout st_gpu_perm_lut (993,280 B)
 alignb 8
@@ -2654,6 +2655,8 @@ q38_engine_reset:
     mov     qword [rel g_df2_acc_total], 0
     mov     qword [rel g_df2_draft_ns], 0
     mov     qword [rel g_df2_verify_ns], 0
+    call    df2_reset_spec_patch_cache
+    mov     dword [rel g_t20_last_B], 0
     call    q38_vision_restore_rope1d
     call    q38_loop_reset
     call    q38_df2_far_reset
@@ -3262,6 +3265,7 @@ q38_engine_init:
     mov     qword [rel g_t20_last_qmd], 0
     mov     dword [rel g_b8_perm_lut_ready], 0
     mov     dword [rel g_b8_host_remap_active], 0
+    mov     dword [rel g_t20_host_remap_active], 0
     mov     dword [rel g_lmh_t20_patched], 0
     mov     dword [rel g_t20_last_B], 0
 
@@ -7047,7 +7051,7 @@ q38_engine_init:
 .graphs_built:
     mov     dword [rel g_last_patched_B], 0
     mov     dword [rel g_last_b8_patched_B], 0
-    mov     dword [rel g_last_spec_patched_B], 0
+    call    df2_reset_spec_patch_cache
     mov     dword [rel g_df2_call_seq], 0
     call    q38_build_t20_graph
     call    q38_dlsa_build_rebuild_graph
@@ -8879,10 +8883,21 @@ q38_build_t20_graph:
     mov     dword [rdx + 0x1a0], 0
     mov     r14, rbx                            ; last_qmd = QMD 0
 
-    ; Optional QMD 1 on Diamond (st_gpu_perm_lut[0] != 0): remap [B*20] IDs in-place to canonical vocab IDs!
+    ; Optional QMD 1 on Diamond (st_gpu_perm_lut[0] != 0):
+    ; Default trims GPU k_frspec_remap_top16_sm70 (-1 QMD, -1 SYSMEMBAR) and remaps
+    ; [B*20] <= 160 u32 IDs on host CPU via resident g_b8_perm_host_lut (<0.15 us).
+    ; --no-b1-qmd-trim (or missing host LUT) retains the GPU QMD 1 fallback cleanly.
+    mov     dword [rel g_t20_host_remap_active], 0
     mov     r13, [rel st_gpu_perm_lut + GSLOT_VA]
     test    r13, r13
     jz      .bt20_rel0
+    cmp     dword [rel g_no_b1_qmd_trim], 0
+    jne     .bt20_gpu_remap
+    cmp     dword [rel g_b8_perm_lut_ready], 0
+    je      .bt20_gpu_remap
+    mov     dword [rel g_t20_host_remap_active], 1
+    jmp     .bt20_rel0
+.bt20_gpu_remap:
     mov     eax, [r12 + G_NQMD]
     inc     dword [r12 + G_NQMD]
     shl     rax, 10
@@ -9171,6 +9186,15 @@ q38_run_target_top20_merge:
     test    rax, rax
     js      .rt20_err
     lfence
+    cmp     dword [rel g_t20_host_remap_active], 0
+    je      .rt20_ok
+    mov     rdi, [r12 + G_CTRL_VA]
+    add     rdi, CTRL_T20_ID_OFF
+    imul    esi, ebx, 20
+    lea     rdx, [rel g_b8_perm_host_lut]
+    mov     ecx, VOCAB_SIZE
+    call    q38_t20_remap_ids_cpu
+.rt20_ok:
     xor     eax, eax
     pop     r12
     pop     rbx
@@ -9179,6 +9203,35 @@ q38_run_target_top20_merge:
     mov     eax, -1
     pop     r12
     pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; q38_t20_remap_ids_cpu(rdi = u32 *ids, esi = u32 n_ids,
+;                       rdx = const u32 *perm_lut, ecx = u32 vocab_size)
+; In-place host CPU perm_to_vocab remap matching k_frspec_remap_top16_sm70
+; bit-for-bit: NULL ids/perm_lut or n_ids==0 is a safe no-op; OOB entries
+; (pid >= vocab_size, including 0xFFFFFFFF pad) are preserved verbatim.
+; ----------------------------------------------------------------------------
+q38_t20_remap_ids_cpu:
+    test    rdi, rdi
+    jz      .t20rc_ret
+    test    rdx, rdx
+    jz      .t20rc_ret
+    test    esi, esi
+    jz      .t20rc_ret
+    xor     r8d, r8d
+.t20rc_lp:
+    cmp     r8d, esi
+    jae     .t20rc_ret
+    mov     eax, [rdi + r8*4]
+    cmp     eax, ecx
+    jae     .t20rc_nxt
+    mov     eax, [rdx + rax*4]
+    mov     [rdi + r8*4], eax
+.t20rc_nxt:
+    inc     r8d
+    jmp     .t20rc_lp
+.t20rc_ret:
     ret
 
 ; q38_sample_target_row(edi = B, esi = row_idx) -> eax = sampled token_id (or -1)

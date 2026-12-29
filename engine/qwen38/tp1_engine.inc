@@ -3811,12 +3811,13 @@ build_tp1_df2_graphs:
     call    mark_prof
 %endif
 
-    ; 3. Merge half-0 + half-1 Top-16 locally -> DF2_LOGITS_OFF (ZERO NVLink barrier!)
+    ; 3. Merge half-0 + half-1 Top-16 directly into CPU-cached G_CTRL_VA[0] (0 D2H DMAs, 0 NVLink!)
     EMIT_Q  k_df2_top16_merge_sm70, 7, 1, 256, 48, 0x8400
-    mov     rcx, [r12 + G_ACT_VA]
-    lea     r8, [rcx + DF2_LOGITS_OFF]
+    mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
+    mov     rcx, [r12 + G_CTRL_VA]
+    lea     r8, [rcx + CTRL_DF2_T16_VAL_OFF]    ; host-mapped out_unary_va   (448 B)
     mov     [rdx + 0x160], r8
-    lea     r8, [rcx + DF2_LOGITS_OFF + 0x1000]
+    lea     r8, [rcx + CTRL_DF2_T16_ID_OFF]     ; host-mapped out_cand_id_va (448 B)
     mov     [rdx + 0x168], r8
     mov     r9, [rel g_tp1_scratch_va]
     lea     r8, [r9 + TP1_DF2_T16A_VAL_OFF]
@@ -3840,15 +3841,16 @@ build_tp1_df2_graphs:
     mov     dword [rdx + 0x19c], 0
     mov     [rdx + 0x1a0], ecx
 
-    ; Optional remap of 7x16 merged IDs when full 248K persistent lm_head used FR-Spec perm_lut
+    ; Optional remap of 7x16 merged IDs in-place in G_CTRL_VA[0] when full 248K persistent lm_head used FR-Spec perm_lut
     cmp     r14d, VOCAB_HALF
     jb      .t1_p2c_no_remap
     mov     r9, [rel st_gpu_perm_lut + GSLOT_VA]
     test    r9, r9
     jz      .t1_p2c_no_remap
     EMIT_Q  k_frspec_remap_top16_sm70, 1, 1, 128, 32, 0
-    mov     rcx, [r12 + G_ACT_VA]
-    lea     r8, [rcx + DF2_LOGITS_OFF + 0x1000]
+    mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
+    mov     rcx, [r12 + G_CTRL_VA]
+    lea     r8, [rcx + CTRL_DF2_T16_ID_OFF]     ; host-mapped [7, 16] u32 in-place!
     mov     [rdx + 0x160], r8
     mov     [rdx + 0x168], r8
     mov     r8, [rel st_gpu_perm_lut + GSLOT_VA]
@@ -3864,8 +3866,8 @@ build_tp1_df2_graphs:
     mov     r8, [rel g_tp1_scratch_va]
     add     r8, TP1_DF2_SUCC_EMB_OFF
     mov     [rdx + 0x160], r8
-    mov     rcx, [r12 + G_ACT_VA]
-    lea     r8, [rcx + DF2_LOGITS_OFF + 0x1000]
+    mov     rcx, [r12 + G_CTRL_VA]
+    lea     r8, [rcx + CTRL_DF2_T16_ID_OFF]     ; host-mapped cand_id[112] (L2-hot!)
     mov     [rdx + 0x168], r8
     mov     r8, [rel df2_gpu_sel_succ]
     mov     [rdx + 0x170], r8
@@ -3875,13 +3877,13 @@ build_tp1_df2_graphs:
     EMIT_Q  k_df2_selector_walk_fast_sm70, 1, 1, 256, 48, 0x1000
     mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
     mov     r8, [r12 + G_CTRL_VA]
-    add     r8, CTRL_DF2_VERIFY_OFF
-    mov     [rdx + 0x160], r8
+    lea     r9, [r8 + CTRL_DF2_VERIFY_OFF]
+    mov     [rdx + 0x160], r9
+    lea     r9, [r8 + CTRL_DF2_T16_VAL_OFF]     ; host-mapped unary[7, 16] (L2-hot!)
+    mov     [rdx + 0x168], r9
+    lea     r9, [r8 + CTRL_DF2_T16_ID_OFF]      ; host-mapped cand_id[7, 16] (L2-hot!)
+    mov     [rdx + 0x170], r9
     mov     rcx, [r12 + G_ACT_VA]
-    lea     r8, [rcx + DF2_LOGITS_OFF]
-    mov     [rdx + 0x168], r8
-    lea     r8, [rcx + DF2_LOGITS_OFF + 0x1000]
-    mov     [rdx + 0x170], r8
     lea     r8, [rcx + DF2_H_PROJ_OFF]
     xor     r9d, r9d
 %if DF2_SELH_SK > 1

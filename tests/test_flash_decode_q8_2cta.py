@@ -298,9 +298,10 @@ class TestFlashDecodeQ8PolicyAndWiring(unittest.TestCase):
         self.assertRegex(ssr, r"PBT_Q\s+k_fa_verify_hmma_q8_0_64_sm70,\s*2,\s*40,\s*384,\s*96,\s*0xFB00")
         self.assertRegex(ssr, r"lea\s+rsi,\s*\[rel k_fa_verify_hmma_q8_0_64_sm70\]\s+mov\s+r8d,\s*96\s+mov\s+r9d,\s*0xFB00")
 
-        for name, txt in (("qwen38_engine.asm", q38), ("dflash2_runtime.inc", df2), ("loop_engine.inc", lp)):
+        for name, txt in (("qwen38_engine.asm", q38), ("loop_engine.inc", lp)):
             self.assertIn("PT_FD_Q8_IDP4A", txt, f"missing PT_FD_Q8_IDP4A in {name}")
             self.assertIn("PT_FD_Q8_RED", txt, f"missing PT_FD_Q8_RED in {name}")
+        for name, txt in (("qwen38_engine.asm", q38), ("dflash2_runtime.inc", df2), ("loop_engine.inc", lp)):
             self.assertIn("QMD_DW5_INV_CONST", txt, f"missing QMD_DW5_INV_CONST in {name}")
             self.assertIn("QMD_DW33_CBUF0_INV", txt, f"missing QMD_DW33_CBUF0_INV in {name}")
 

@@ -14,8 +14,8 @@ and native Linux x86-64 ELF64 execution via ctypes (`nasm -Werror -f elf64`
   - Losslessness draw-independence: varying random draws x_j across 50 seeds
     yields bit-identical B*, plus 40,000-trial Pearson chi-squared check with
     `pr7_df2_reject_sample` confirming exact unbiased target recovery
-  - Even-B in {2, 4, 6, 8} selection, monotonicity in p and pos, tie-breaking,
-    tail clamping (rem < 8), and switch-cost hysteresis
+  - Full B in {2..8} selection (even + odd), monotonicity in p and pos,
+    tie-breaking, tail clamping (rem < 8), and switch-cost hysteresis
   - Complete `ev_tau_gate_check` bypass matrix (--no-ev-tau, --kv-fp16q,
     --kv-fp4-nope, --kv-fp16, loop_active, M8-SAM mode==1, plain mode==0,
     T=0 pos < 2048 vs >= 2048, T>0 all pos)
@@ -135,9 +135,7 @@ def _ref_select_b(
         p = 1.0 if math.isnan(p) else max(0.0, min(1.0, p))
         surv *= p
         etok.append(etok[-1] + surv)
-    cands = [b for b in (2, 4, 6, 8) if b <= mb]
-    if mb & 1:
-        cands.append(mb)
+    cands = list(range(2, mb + 1))
     best_b = mb
     best_rate = -1.0
     for b in cands:
@@ -505,7 +503,7 @@ class TestEvTauX86(unittest.TestCase):
         t16_all = F112(*(q_d_logits * 7))
         dp_all = F140(*(q_d * 7))
         b_eff = self.lib.ev_tau_decide_from_logits(t16_all, dp_all, 8, 11000, 1, 0)
-        self.assertIn(b_eff, (2, 4, 6, 8))
+        self.assertIn(b_eff, (2, 3, 4, 5, 6, 7, 8))
 
         st = Pr7RngState()
         self.lib.pr7_rng_seed(ctypes.byref(st), 424242)
@@ -571,7 +569,7 @@ class TestEvTauX86(unittest.TestCase):
         positions = (64, 1024, 2048, 8192, 11000, 32768)
         ps_grid = [round(0.10 + 0.05 * i, 2) for i in range(18)] + [0.99]
 
-        # Monotonicity in p (non-decreasing) and strictly even B in {2,4,6,8}
+        # Monotonicity in p (non-decreasing) across full B in {2..8}
         table: dict[tuple[int, float], int] = {}
         for pos in positions:
             prev_sel = 2
@@ -580,7 +578,7 @@ class TestEvTauX86(unittest.TestCase):
                 got = self.lib.ev_tau_select_b(D7(*vec), 8, pos, 1, 0)
                 exp = _ref_select_b(vec, 8, pos, 1, 0)
                 self.assertEqual(got, exp)
-                self.assertIn(got, (2, 4, 6, 8))
+                self.assertIn(got, (2, 3, 4, 5, 6, 7, 8))
                 self.assertGreaterEqual(got, prev_sel, f"non-monotone in p at pos={pos}, p={p}")
                 prev_sel = got
                 table[(pos, p)] = got
