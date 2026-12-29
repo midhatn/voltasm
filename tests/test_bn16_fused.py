@@ -1,35 +1,37 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """Zero-GPU SM70 SASS emulator & static-auditor tests for pipelined BN=16
-V100-FP6 (QT_VFP6_RD32) GEMM and fused gate+up+SwiGLU -> FP16 kernels:
+V100-FP6 (QT_VFP6_RD32) fused kernels:
 
   - k_gemv_bn16_hmma_vfp6_pipe_sm70
   - k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70
+  - k_gemv_bn16_vfp6_bm32_multi_sm70
 
 Covers:
-  1. Source hygiene, MIT SPDX, BN16F_-prefix isolation, 0 bar-6, 0 IMNMX, 0 CRLF.
+  1. Source hygiene, MIT SPDX, BN16F_-prefix isolation, 0 bar-6, 0 IMNMX, 0 CRLF,
+     engine/runtime wiring, ablation flags, and uniform 0x11 carveout invariant.
   2. All 4 static SM70 auditors (codec 128-bit round-trip, hazards.py with
      0 errors / 0 warnings / 0 notes, audit_sass_sm70.audit_blob builtin,
      check_raw_sm70.analyze_kernel), max_reg <= R77 (regs=80 -> 3 CTAs/SM),
-     and L0I$ Law 5 inner K-loop < 768 slots.
+     and L0I$ Law 5 inner loop < 768 slots.
   3. Exhaustive all-64 FP6-E2M3 code verification (incl. all 14 e=0 subnormals,
      +0.0, and -0.0) in QT_VFP6_RD32 Distance-8 non-FTZ packing.
   4. k_gemv_bn16_hmma_vfp6_pipe_sm70 with check_scoreboard=True & 0 bank conflicts:
      - B in {0, 1, 5, 8, 9, 12, 15, 16, 20(clamped)} + state_va override + OOB canaries.
-     - K in {64, 128, 256, 512, 768} (noting QT_VFP6_RD32 uses 256-K tiles so
-       K<256 yields n_sb=0 matching legacy, plus active-64 & active-128 g=64 checks).
-     - Exact bit parity vs legacy k_gemv_bn16_hmma_vfp6_sm70 and FP64 <= 1e-3.
-     - out_flag in {0 (FP32), 1 (FP32 accum), 2 (FP16)}, custom out_stride,
-       M_active < M early exit, split_k in {2, 3}, and >4 GiB 64-bit VA carry.
+     - K in {64, 128, 256, 512, 768}, exact bit parity vs legacy, out_flag={0,1,2},
+       custom out_stride, M_active < M early exit, split_k in {2, 3}, >4 GiB VA.
   5. k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70 with check_scoreboard=True & 0 bank conflicts:
      - B in {0, 1, 4, 8, 9, 13, 16, 24(clamped)} + state_va override + OOB canaries.
-     - half=0 & half=1 split-lane tiles, M=64 multi-CTA, K in {64, 128, 256, 512}.
-     - swap_gu in {0, 1} and extreme gate inputs (-50, 0, +50, -100, +100).
-     - FP16 output vs FP64 f16(silu(X@Wg^T) * (X@Wu^T)) (<= 1 ULP / <= 1e-3).
-  6. Dynamic warp_steps & bar_syncs comparison vs legacy k_gemv_bn16_hmma_vfp6_sm70.
+     - half=0 & half=1 split-lane tiles, M=64, K in {64, 128, 256, 512}, swap_gu={0,1},
+       extreme gate inputs (-100, -50, 0, +50, +100).
+  6. k_gemv_bn16_vfp6_bm32_multi_sm70 with check_scoreboard=True & 0 bank conflicts:
+     - 1-way, 2-way, and 3-way FA layouts, B in {0, 1, 8, 9, 16, 20(clamped)},
+       state_va, out_flag={0,1,2}, padded/truncated ldY, OOB canaries, >4 GiB VA,
+       exact bit parity vs separate k_gemv_bn16_hmma_vfp6_pipe_sm70 launches.
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -301,6 +303,53 @@ def _run_gemm_grid(
     return sim.run_grid(grid=grid, block=(256, 1, 1))
 
 
+def _run_multi_vfp6_grid(
+    code: bytes,
+    *,
+    grid,
+    Y0_va: int,
+    W0_va: int,
+    x_va: int,
+    state_va: int,
+    M_total: int,
+    K: int,
+    ldY0: int,
+    out_flag: int,
+    bm_split1: int,
+    bm_split2: int,
+    B_imm: int,
+    W1_va: int,
+    Y1_va: int,
+    ldY1: int,
+    ldY2: int,
+    W2_va: int,
+    Y2_va: int,
+    gmem: emu_sm70.GlobalMemory,
+):
+    cbuf = emu_sm70.ConstantMemory()
+    cbuf.write_u64(0x160, Y0_va)
+    cbuf.write_u64(0x168, W0_va)
+    cbuf.write_u64(0x170, x_va)
+    cbuf.write_u64(0x178, state_va)
+    cbuf.write_u32(0x180, M_total)
+    cbuf.write_u32(0x184, K)
+    cbuf.write_u32(0x188, ldY0)
+    cbuf.write_u32(0x18C, out_flag)
+    cbuf.write_u32(0x190, bm_split1)
+    cbuf.write_u32(0x194, bm_split2)
+    cbuf.write_u32(0x198, B_imm)
+    cbuf.write_u64(0x1A0, W1_va)
+    cbuf.write_u64(0x1A8, Y1_va)
+    cbuf.write_u32(0x1B0, ldY1)
+    cbuf.write_u32(0x1B4, ldY2)
+    cbuf.write_u64(0x1B8, W2_va)
+    cbuf.write_u64(0x1C0, Y2_va)
+    sim = emu_sm70.Sm70Emulator(
+        code, cbuf=cbuf, gmem=gmem, smem_size=0x4000, check_scoreboard=True
+    )
+    return sim.run_grid(grid=grid, block=(256, 1, 1))
+
+
 def _run_swiglu_grid(
     code: bytes,
     *,
@@ -341,6 +390,7 @@ class TestBn16FusedSourceInvariants(unittest.TestCase):
         self.assertTrue(src.startswith("; SPDX-License-Identifier: MIT\n"))
         self.assertIn("global k_gemv_bn16_hmma_vfp6_pipe_sm70", src)
         self.assertIn("global k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70", src)
+        self.assertIn("global k_gemv_bn16_vfp6_bm32_multi_sm70", src)
         # Every macro & define must use BN16F_ prefix
         for m in re.finditer(r"^\s*%(?:macro|define)\s+([A-Za-z_][A-Za-z0-9_]*)", src, re.M):
             self.assertTrue(
@@ -365,13 +415,37 @@ class TestBn16FusedSourceInvariants(unittest.TestCase):
         self.assertIn('%include "kernels_bn16_fused_sm70.asm"', all_src)
         eng_src = (REPO_ROOT / "engine/qwen38/qwen38_engine.asm").read_text(encoding="utf-8")
         self.assertIn("extern k_gemv_bn16_hmma_vfp6_pipe_sm70, k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70", eng_src)
+        self.assertIn("extern k_gemv_bn16_vfp6_bm32_multi_sm70", eng_src)
         ssr_src = (REPO_ROOT / "engine/qwen38/serve_scale_runtime.inc").read_text(encoding="utf-8")
         self.assertIn("lea     rsi, [rel k_gemv_bn16_hmma_vfp6_pipe_sm70]", ssr_src)
         self.assertIn("cmp     dword [rsp + 24], 7680", ssr_src)
         self.assertIn("ja      .pbg_16_vfp6_leg", ssr_src)
         self.assertIn("PBT_Q   k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70, (FFN_LOCAL / 16), 1, 256, 80, 0x4000", ssr_src)
+        self.assertIn("PBT_Q   k_gemv_bn16_vfp6_bm32_multi_sm70, 224, 1, 256, 80, 0x4000", ssr_src)
         self.assertIn("%ifdef BN16_LEGACY", ssr_src)
+        self.assertIn("%ifndef BN16_NO_MULTI", ssr_src)
+        self.assertIn("or      eax, (0x11 << 18)", ssr_src)
+        self.assertNotIn("0x09 << 18", ssr_src)
         self.assertIn("lea     rdx, [rcx + ACT_BUFA_OFF]", ssr_src)
+
+        # Prefix-invariance check on built kernels_all_q38.o: first 204 kernels (1,762,816 B)
+        # remain 100% byte-identical and k_gemv_bn16_vfp6_bm32_multi_sm70 appends cleanly at tail.
+        obj = REPO_ROOT / "build" / "kernels_all_q38.o"
+        if obj.is_file() and shutil.which("objcopy"):
+            with tempfile.TemporaryDirectory() as td:
+                ro_p = Path(td) / "ro.bin"
+                subprocess.check_call(["objcopy", "-O", "binary", "-j", ".rodata", str(obj), str(ro_p)])
+                ro = ro_p.read_bytes()
+            prior_bytes = 1_762_816
+            prior_sha = "977916ef2de64a6345cb2c127a6d234d05a0bdd13c2adf9df9fa6df3197460dd"
+            self.assertGreaterEqual(len(ro), prior_bytes + 6_912)
+            self.assertEqual(hashlib.sha256(ro[:prior_bytes]).hexdigest(), prior_sha)
+            ks = emu_sm70.load_elf_rodata_kernels(obj)
+            self.assertGreaterEqual(
+                ks["k_gemv_bn16_vfp6_bm32_multi_sm70"].offset,
+                prior_bytes,
+                "k_gemv_bn16_vfp6_bm32_multi_sm70 not appended at tail",
+            )
 
     def test_vfp6_distance8_all_64_codes_math(self) -> None:
         """All 64 E2M3 codes (incl. 14 subnormals & -0.0) reconstruct with 0.0 error."""
@@ -403,6 +477,7 @@ class TestBn16FusedSm70Emulator(unittest.TestCase):
             "k_gemv_bn16_hmma_vfp6_sm70",
             "k_gemv_bn16_hmma_vfp6_pipe_sm70",
             "k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70",
+            "k_gemv_bn16_vfp6_bm32_multi_sm70",
         }
         candidates = []
         for env_key in ("VOLTASM_BN16_OBJ", "VOLTASM_KERNELS_OBJ"):
@@ -432,7 +507,11 @@ class TestBn16FusedSm70Emulator(unittest.TestCase):
 
     def test_all_four_static_auditors_zero_findings(self) -> None:
         """codec round-trip, hazards.py (0 err/warn/note), audit_sass_sm70, check_raw_sm70."""
-        for name in ("k_gemv_bn16_hmma_vfp6_pipe_sm70", "k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70"):
+        for name in (
+            "k_gemv_bn16_hmma_vfp6_pipe_sm70",
+            "k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70",
+            "k_gemv_bn16_vfp6_bm32_multi_sm70",
+        ):
             k = self._kernels[name]
             # 1. Exact 128-bit round-trip (sass.py verify core)
             insns = list(codec.instructions(k.code, base=k.offset, arch="SM70"))
@@ -941,6 +1020,155 @@ class TestBn16FusedSm70Emulator(unittest.TestCase):
                 st_pipe.bar_syncs, st_leg.bar_syncs - 1,
                 f"B={B}: expected 1 fewer BAR.SYNC (pipe={st_pipe.bar_syncs}, leg={st_leg.bar_syncs})",
             )
+
+    def test_multi_vfp6_1way_2way_and_3way_fa_hi64_va(self) -> None:
+        """k_gemv_bn16_vfp6_bm32_multi_sm70: 1-way, 2-way GDN, 3-way FA, B={0,1,8,9,16,20}, >4GiB."""
+        rng = random.Random(3213)
+        canary_u32 = 0xBAD0CAFE
+
+        # 1) 1-way mode (bm_split1=0, bm_split2=0, ldY0=0 -> M_total), B=9, K=512
+        M0, K, B = 64, 512, 9
+        w0_slab, _ = make_random_vfp6(rng, M0, K)
+        x_raw, _ = make_random_x_f16(rng, B, K)
+        gmem1 = emu_sm70.GlobalMemory()
+        gmem1.map_region(0x100000, B * M0 * 4)
+        gmem1.map_region(0x120000, B * M0 * 4)
+        gmem1.map_region(0x200000, w0_slab, readonly=True)
+        gmem1.map_region(0x300000, x_raw, readonly=True)
+        st1 = _run_multi_vfp6_grid(
+            self._kernels["k_gemv_bn16_vfp6_bm32_multi_sm70"].code,
+            grid=(M0 // 32 + 1, 1, 1),  # +1 OOB CTA early-exit test
+            Y0_va=0x100000, W0_va=0x200000, x_va=0x300000, state_va=0,
+            M_total=M0, K=K, ldY0=0, out_flag=0, bm_split1=0, bm_split2=0,
+            B_imm=B, W1_va=0, Y1_va=0, ldY1=0, ldY2=0, W2_va=0, Y2_va=0, gmem=gmem1,
+        )
+        _run_gemm_grid(
+            self._kernels["k_gemv_bn16_hmma_vfp6_pipe_sm70"].code,
+            grid=(M0 // 32, 1, 1), out_va=0x120000, w_va=0x200000, x_va=0x300000,
+            state_va=0, M=M0, K=K, out_stride=0, out_flag=0, split_k=1, M_active=0,
+            B_imm=B, gmem=gmem1,
+        )
+        self.assertEqual(st1.smem_bank_conflicts, 0)
+        self.assertEqual(gmem1.read_raw(0x100000, B * M0 * 4), gmem1.read_raw(0x120000, B * M0 * 4))
+
+        # 2) 2-way GDN pattern (M0=64, M1=32 -> bm_split1=2, bm_split2=0) across B={0,1,8,16,20}
+        M0, M1, K = 64, 32, 256
+        w0_slab, _ = make_random_vfp6(rng, M0, K)
+        w1_slab, _ = make_random_vfp6(rng, M1, K)
+        x_raw_16, _ = make_random_x_f16(rng, 16, K)
+        for B_req in (0, 1, 8, 16, 20):
+            B_eff = min(B_req, 16)
+            use_state = B_req in (0, 8, 20)
+            y0_m, y1_m, y0_r, y1_r = 0x100000, 0x120000, 0x140000, 0x160000
+            w0_va, w1_va, x_va, st_va = 0x200000, 0x240000, 0x300000, 0x400000
+            rows_alloc = 18
+            gmem2 = emu_sm70.GlobalMemory()
+            gmem2.map_region(y0_m, struct.pack(f"<{rows_alloc * M0}I", *([canary_u32] * (rows_alloc * M0))))
+            gmem2.map_region(y1_m, struct.pack(f"<{rows_alloc * M1}I", *([canary_u32] * (rows_alloc * M1))))
+            gmem2.map_region(y0_r, struct.pack(f"<{rows_alloc * M0}I", *([canary_u32] * (rows_alloc * M0))))
+            gmem2.map_region(y1_r, struct.pack(f"<{rows_alloc * M1}I", *([canary_u32] * (rows_alloc * M1))))
+            gmem2.map_region(w0_va, w0_slab, readonly=True)
+            gmem2.map_region(w1_va, w1_slab, readonly=True)
+            gmem2.map_region(x_va, x_raw_16[: max(B_eff, 1) * K * 2], readonly=True)
+            if use_state:
+                sb = bytearray(64)
+                struct.pack_into("<I", sb, 16, B_req)
+                gmem2.map_region(st_va, bytes(sb), readonly=True)
+
+            st2 = _run_multi_vfp6_grid(
+                self._kernels["k_gemv_bn16_vfp6_bm32_multi_sm70"].code,
+                grid=((M0 + M1) // 32, 1, 1),
+                Y0_va=y0_m, W0_va=w0_va, x_va=x_va, state_va=(st_va if use_state else 0),
+                M_total=M0 + M1, K=K, ldY0=M0, out_flag=0, bm_split1=M0 // 32, bm_split2=0,
+                B_imm=(4 if use_state else B_req),
+                W1_va=w1_va, Y1_va=y1_m, ldY1=M1, ldY2=0, W2_va=0, Y2_va=0, gmem=gmem2,
+            )
+            self.assertEqual(st2.smem_bank_conflicts, 0, f"2-way B={B_req}")
+            _run_gemm_grid(
+                self._kernels["k_gemv_bn16_hmma_vfp6_pipe_sm70"].code,
+                grid=(M0 // 32, 1, 1), out_va=y0_r, w_va=w0_va, x_va=x_va,
+                state_va=(st_va if use_state else 0), M=M0, K=K, out_stride=M0,
+                out_flag=0, split_k=1, M_active=0, B_imm=(4 if use_state else B_req), gmem=gmem2,
+            )
+            _run_gemm_grid(
+                self._kernels["k_gemv_bn16_hmma_vfp6_pipe_sm70"].code,
+                grid=(M1 // 32, 1, 1), out_va=y1_r, w_va=w1_va, x_va=x_va,
+                state_va=(st_va if use_state else 0), M=M1, K=K, out_stride=M1,
+                out_flag=0, split_k=1, M_active=0, B_imm=(4 if use_state else B_req), gmem=gmem2,
+            )
+            self.assertEqual(gmem2.read_raw(y0_m, rows_alloc * M0 * 4), gmem2.read_raw(y0_r, rows_alloc * M0 * 4))
+            self.assertEqual(gmem2.read_raw(y1_m, rows_alloc * M1 * 4), gmem2.read_raw(y1_r, rows_alloc * M1 * 4))
+
+        # 3) 3-way FA pattern (M0=64, M1=32, M2=32 -> bm_split1=2, bm_split2=3), padded ldY,
+        #    out_flag={0, 1, 2}, and >4 GiB 64-bit VA carry!
+        M0, M1, M2, K, B = 64, 32, 32, 512, 16
+        ld0, ld1, ld2 = 80, 48, 32  # padded ldY0 & ldY1 + exact ldY2
+        w0_slab, w0_deq = make_random_vfp6(rng, M0, K)
+        w1_slab, w1_deq = make_random_vfp6(rng, M1, K)
+        w2_slab, w2_deq = make_random_vfp6(rng, M2, K)
+        x_raw, x_vals = make_random_x_f16(rng, B, K)
+        ref0 = ref_gemm_f64(x_vals, w0_deq)
+        ref1 = ref_gemm_f64(x_vals, w1_deq)
+        ref2 = ref_gemm_f64(x_vals, w2_deq)
+
+        base_hi = 0xFFFF_E000
+        y0_va, y1_va, y2_va = base_hi + 0x0000, base_hi + 0x10000, base_hi + 0x20000
+        w0_va, w1_va, w2_va = base_hi + 0x40000, base_hi + 0x80000, base_hi + 0xC0000
+        x_va = base_hi + 0x100000
+
+        for out_flag in (0, 1, 2):
+            elem_b = 2 if out_flag == 2 else 4
+            gmem3 = emu_sm70.GlobalMemory()
+            b0 = [rng.uniform(-1.0, 1.0) for _ in range(B * ld0)]
+            b1 = [rng.uniform(-1.0, 1.0) for _ in range(B * ld1)]
+            b2 = [rng.uniform(-1.0, 1.0) for _ in range(B * ld2)]
+            if out_flag == 2:
+                gmem3.map_region(y0_va, struct.pack(f"<{B * ld0}H", *([0x5A5A] * (B * ld0))))
+                gmem3.map_region(y1_va, struct.pack(f"<{B * ld1}H", *([0x5A5A] * (B * ld1))))
+                gmem3.map_region(y2_va, struct.pack(f"<{B * ld2}H", *([0x5A5A] * (B * ld2))))
+            else:
+                gmem3.map_region(y0_va, struct.pack(f"<{B * ld0}f", *b0))
+                gmem3.map_region(y1_va, struct.pack(f"<{B * ld1}f", *b1))
+                gmem3.map_region(y2_va, struct.pack(f"<{B * ld2}f", *b2))
+            gmem3.map_region(w0_va, w0_slab, readonly=True)
+            gmem3.map_region(w1_va, w1_slab, readonly=True)
+            gmem3.map_region(w2_va, w2_slab, readonly=True)
+            gmem3.map_region(x_va, x_raw, readonly=True)
+
+            st3 = _run_multi_vfp6_grid(
+                self._kernels["k_gemv_bn16_vfp6_bm32_multi_sm70"].code,
+                grid=((M0 + M1 + M2) // 32, 1, 1),
+                Y0_va=y0_va, W0_va=w0_va, x_va=x_va, state_va=0,
+                M_total=M0 + M1 + M2, K=K, ldY0=ld0, out_flag=out_flag,
+                bm_split1=M0 // 32, bm_split2=(M0 + M1) // 32, B_imm=B,
+                W1_va=w1_va, Y1_va=y1_va, ldY1=ld1, ldY2=ld2,
+                W2_va=w2_va, Y2_va=y2_va, gmem=gmem3,
+            )
+            self.assertEqual(st3.smem_bank_conflicts, 0, f"3-way out_flag={out_flag}")
+            for y_va, M_k, ld_k, ref_k, bias_k in (
+                (y0_va, M0, ld0, ref0, b0),
+                (y1_va, M1, ld1, ref1, b1),
+                (y2_va, M2, ld2, ref2, b2),
+            ):
+                raw_y = gmem3.read_raw(y_va, B * ld_k * elem_b)
+                if out_flag == 2:
+                    got_h = struct.unpack(f"<{B * ld_k}H", raw_y)
+                    for t in range(B):
+                        for c in range(ld_k):
+                            if c < M_k:
+                                self.assertLessEqual(f16_ulp_dist(got_h[t * ld_k + c], f32_to_f16_bits(ref_k[t][c])), 1)
+                            else:
+                                self.assertEqual(got_h[t * ld_k + c], 0x5A5A)
+                else:
+                    got_f = struct.unpack(f"<{B * ld_k}f", raw_y)
+                    for t in range(B):
+                        for c in range(ld_k):
+                            idx = t * ld_k + c
+                            if c < M_k:
+                                want = ref_k[t][c] + (bias_k[idx] if out_flag == 1 else 0.0)
+                                self.assertLessEqual(abs(got_f[idx] - want), 1e-3)
+                            else:
+                                self.assertEqual(got_f[idx], struct.unpack("<f", struct.pack("<f", bias_k[idx]))[0])
 
 
 if __name__ == "__main__":

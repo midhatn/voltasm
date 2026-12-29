@@ -1,10 +1,11 @@
 ; SPDX-License-Identifier: MIT
 ; ============================================================================
-; kernels_bn16_fused_sm70.asm - Pipelined BN=16 V100-FP6 (E2M3) RD32 GEMM
-;   & Fused gate+up+SwiGLU -> FP16 for NVIDIA Volta SM70 (GV100: Tesla V100).
+; kernels_bn16_fused_sm70.asm - Pipelined BN=16 V100-FP6 (E2M3) RD32 GEMM,
+;   Fused gate+up+SwiGLU -> FP16, and 1/2/3-Way BM=32 Multi-Projection GEMV
+;   for NVIDIA Volta SM70 (GV100: Tesla V100).
 ;   Pure NASM -> Native Volta SM70 SASS Machine Code (zero nvcc/ptxas/libc).
 ;
-; Two Standalone, Co-Include-Safe Volta SM70 Kernels (100% BN16F_-prefixed):
+; Three Standalone, Co-Include-Safe Volta SM70 Kernels (100% BN16F_-prefixed):
 ;
 ;   1. k_gemv_bn16_hmma_vfp6_pipe_sm70
 ;      - Drop-in pipelined replacement for k_gemv_bn16_hmma_vfp6_sm70.
@@ -53,6 +54,16 @@
 ;          0x198 u32 B_imm       immediate active batch B (1..16; state_va==0)
 ;          0x1a0 u64 w1_va       up_proj QT_VFP6_RD32 slab (when swap_gu==0)
 ;
+;   3. k_gemv_bn16_vfp6_bm32_multi_sm70
+;      - 1/2/3-way fused BM=32 V100-FP6 (QT_VFP6_RD32) pipelined GEMV for B<=16.
+;      - 3-way FA (att_q 6144 + att_k 512 + att_v 512 = 7168 rows = 224 CTAs <=
+;        240 CTAs/wave on 80 SMs) reads X ONCE in 1.0 wave and eliminates 32
+;        QMDs/step + 32 tiny 16-CTA att_k/att_v waves. (GDN 2-way 256 CTAs > 240
+;        spills into a 16-CTA tail wave and is intentionally kept unfused.)
+;      - Grid: (M_total / 32, 1, 1), Block: 256 (8w), Regs: 80 (MaxR=R77),
+;        SMEM: 0x4000 (16.00 KiB), 3 CTAs/SM under 0x11 carveout.
+;      - Exact drop-in cbuf0 ABI matching k_gemv_bn8_vfp6_bm32_multi_sm70 (0x160..0x1c4).
+;
 ; Hardware Invariants:
 ;   - Barriers 0..5 only (barrier 6 never used), zero XU/SFU barrier reuse.
 ;   - 0 SMEM bank conflicts (XOR-swizzled X, +16B padded 144B/tok epilogue).
@@ -60,6 +71,9 @@
 ;   - Inner K-loop strictly < 768 slots (12 KiB L0I$ budget).
 ;   - Non-FTZ HMUL2 Distance-8 E2M3 unpack (0.0 error on all 64 FP6 codes).
 ; ============================================================================
+
+%ifndef BN16F_MACROS_DEFINED
+%define BN16F_MACROS_DEFINED
 
 %define BN16F_F32_ZERO          0x00000000      ; +0.0f
 %define BN16F_F32_ONE           0x3f800000      ; +1.0f
@@ -72,9 +86,6 @@
         %endif
     %endrep
 %endmacro
-
-global k_gemv_bn16_hmma_vfp6_pipe_sm70
-global k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70
 
 ; ============================================================================
 ; SHARED BN16F_ HELPER MACROS (100% self-contained, zero external deps)
@@ -177,6 +188,36 @@ global k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70
     S_IMAD_WIDE_U32_I   R40, R25, 1, R40, CTRL_ALU(6)           ; lo4_ptr
 %endmacro
 
+; Compute pre-swizzled 0-way bank-conflict-free X SMEM offsets only.
+; Inputs: R17=warp_id (O), R18=lane (E). Clobbers R21, R23, R24, R25.
+; Outputs: R69=s_x_st (O), R70=s_x_ld (E), R71=1 (O).
+%macro BN16F_SETUP_X_SMEM_OFFSETS 0
+    ; s_x_st (R69) = (lane>>3)*1024 + warp_id*128 + (((lane&7) ^ warp_id) << 4)
+    S_SHF_R_U32_I       R24, R18, 3, CTRL_ALU(1)                ; chunk64_x
+    S_LOP3_I            R25, R18, 7, LOP3_AND, CTRL_ALU(6)      ; c8_x
+    S_LOP3_R            R25, R25, R17, LOP3_XOR, CTRL_ALU(1)
+    S_SHL_I             R24, R24, 10, CTRL_ALU(1)
+    S_SHL_I             R23, R17, 7,  CTRL_ALU(6)
+    S_SHL_I             R25, R25, 4,  CTRL_ALU(6)
+    S_IADD3_R           R69, R24, R23, RZ, CTRL_ALU(6)
+    S_IADD3_R           R69, R69, R25, RZ, CTRL_ALU(1)
+
+    ; Pre-swizzled 0-way X LDS base (R70) for (buf=0, g=0, c=0)
+    S_LOP3_I            R24, R18, 3, LOP3_AND, CTRL_ALU(1)
+    S_SHF_R_U32_I       R25, R18, 4, CTRL_ALU(1)
+    S_SHF_R_U32_I       R23, R17, 1, CTRL_ALU(1)                ; chunk64 (0..3)
+    S_LOP3_I            R21, R17, 1, LOP3_AND, CTRL_ALU(6)      ; half32 (0..1)
+    S_IMAD_I            R24, R25, 4, R24, CTRL_ALU(1)           ; x_row (0..7)
+    S_SHL_I             R21, R21, 2, CTRL_ALU(6)                ; h4 (0 or 4)
+    S_SHL_I             R70, R23, 10, CTRL_ALU(1)               ; chunk64 * 1024
+    S_LOP3_I            R25, R24, 7, LOP3_AND, CTRL_ALU(6)
+    S_LOP3_R            R25, R25, R21, LOP3_XOR, CTRL_ALU(4)
+    S_SHF_R_U32_2R      R25, RZ, 28, R25, CTRL_ALU(1)           ; swz_x << 4
+    S_IMAD_I            R70, R24, 128, R70, CTRL_ALU(6)
+    S_LOP3_R            R70, R70, R25, LOP3_OR, CTRL_ALU(1)
+    S_MOV_I             R71, 1, CTRL_ALU(1)                     ; R_one (ODD)
+%endmacro
+
 ; Compute pre-swizzled 0-way bank-conflict-free X SMEM offsets & rolling x_ptr_g0/g1.
 ; Inputs: R17=warp_id (O), R18=lane (E), R20=K (E), R22=B (E), R30=sb_start (E)
 ; Outputs:
@@ -202,30 +243,7 @@ global k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70
     S_IMAD_WIDE_U32_I   R52, R24, 2,   R52, CTRL_ALU(6)         ; x_ptr_g0
     S_IMAD_WIDE_U32_I   R54, R20, 16,  R52, CTRL_ALU(1)         ; x_ptr_g1
 
-    ; s_x_st (R69) = (lane>>3)*1024 + warp_id*128 + (((lane&7) ^ warp_id) << 4)
-    S_SHF_R_U32_I       R24, R18, 3, CTRL_ALU(1)                ; chunk64_x
-    S_LOP3_I            R25, R18, 7, LOP3_AND, CTRL_ALU(6)      ; c8_x
-    S_LOP3_R            R25, R25, R17, LOP3_XOR, CTRL_ALU(1)
-    S_SHL_I             R24, R24, 10, CTRL_ALU(1)
-    S_SHL_I             R23, R17, 7,  CTRL_ALU(6)
-    S_SHL_I             R25, R25, 4,  CTRL_ALU(6)
-    S_IADD3_R           R69, R24, R23, RZ, CTRL_ALU(6)
-    S_IADD3_R           R69, R69, R25, RZ, CTRL_ALU(1)
-
-    ; Pre-swizzled 0-way X LDS base (R70) for (buf=0, g=0, c=0)
-    S_LOP3_I            R24, R18, 3, LOP3_AND, CTRL_ALU(1)
-    S_SHF_R_U32_I       R25, R18, 4, CTRL_ALU(1)
-    S_SHF_R_U32_I       R23, R17, 1, CTRL_ALU(1)                ; chunk64 (0..3)
-    S_LOP3_I            R21, R17, 1, LOP3_AND, CTRL_ALU(6)      ; half32 (0..1)
-    S_IMAD_I            R24, R25, 4, R24, CTRL_ALU(1)           ; x_row (0..7)
-    S_SHL_I             R21, R21, 2, CTRL_ALU(6)                ; h4 (0 or 4)
-    S_SHL_I             R70, R23, 10, CTRL_ALU(1)               ; chunk64 * 1024
-    S_LOP3_I            R25, R24, 7, LOP3_AND, CTRL_ALU(6)
-    S_LOP3_R            R25, R25, R21, LOP3_XOR, CTRL_ALU(4)
-    S_SHF_R_U32_2R      R25, RZ, 28, R25, CTRL_ALU(1)           ; swz_x << 4
-    S_IMAD_I            R70, R24, 128, R70, CTRL_ALU(6)
-    S_LOP3_R            R70, R70, R25, LOP3_OR, CTRL_ALU(1)
-    S_MOV_I             R71, 1, CTRL_ALU(1)                     ; R_one (ODD)
+    BN16F_SETUP_X_SMEM_OFFSETS
 %endmacro
 
 ; ============================================================================
@@ -373,6 +391,12 @@ global k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70
     S_FADD_R            R52, R52, R54, CTRL_ALU(6)
     S_FADD_R            R48, R48, R52, CTRL_ALU(6)
 %endmacro
+
+%endif ; BN16F_MACROS_DEFINED
+
+%ifndef BN16F_PART2_ONLY
+global k_gemv_bn16_hmma_vfp6_pipe_sm70
+global k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70
 
 ; ============================================================================
 ; 1. k_gemv_bn16_hmma_vfp6_pipe_sm70
@@ -727,3 +751,198 @@ k_ffn_swiglu_bn16_hmma_vfp6_f16_sm70:
     S_BRA               .bn16f_swi_ep_red, PRED_PT, CTRL_ALU(5)
     S_END_KERNEL
     BN16F_PAD_256
+%endif ; !BN16F_PART2_ONLY
+
+%ifndef BN16F_PART1_ONLY
+global k_gemv_bn16_vfp6_bm32_multi_sm70
+
+; ============================================================================
+; 3. k_gemv_bn16_vfp6_bm32_multi_sm70
+;    1/2/3-Way Fused BM=32 V100-FP6 (QT_VFP6_RD32) Pipelined GEMV for B <= 16.
+;    Drop-in cbuf0 ABI matching k_gemv_bn8_vfp6_bm32_multi_sm70 (0x160..0x1c4).
+;    grid=(M_total/32, 1, 1), block=256 (8w), regs=80 (MaxR=R77), smem=0x4000
+; ============================================================================
+align 256
+k_gemv_bn16_vfp6_bm32_multi_sm70:
+    S_S2R               R26, SR_TID_X,   CTRL_WR(0, 1)          ; tid (E)
+    S_S2R               R28, SR_CTAID_X, CTRL_WR(1, 1)          ; bm_glob (E)
+    S_S2R               R18, SR_LANEID,  CTRL_WR(2, 1)          ; lane (E)
+
+    %assign _bn16m_z 0
+    %rep 16
+        S_MOV_I         _bn16m_z, BN16F_F32_ZERO, CTRL_ALU(1)
+        %assign _bn16m_z (_bn16m_z + 1)
+    %endrep
+
+    S_MOV_C0            R30, 0x178, CTRL_ALU(1)                 ; state_va lo
+    S_MOV_C0            R31, 0x17c, CTRL_ALU(1)                 ; state_va hi
+    S_MOV_C0            R20, 0x184, CTRL_ALU(1)                 ; K (mult of 256) (E)
+    S_MOV_C0            R22, 0x198, CTRL_ALU(1)                 ; B_imm (E)
+    S_MOV_C0            R23, 0x180, CTRL_ALU(6)                 ; M_total (O)
+
+    S_LOP3_R            R25, R30, R31, LOP3_OR, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_NE, P2, R25, 0, CTRL_YLD(13)
+    S_LDG_E             R22, R30, 16, CTRL_WR(4, 2), PRED_P2    ; B = state[+16] (bar 4)
+    ; Wait S2R(0..2 = mask 7) + B(bar 4 = mask 16) -> mask 23
+    S_SHF_R_U32_2R      R25, RZ, 27, R28, CTRL_WAIT(23, 6)      ; bm_glob * 32
+    S_ISETP_U32_R       CMP_GE, P3, R25, R23, CTRL_ALU(1)       ; bm_glob * 32 >= M_total?
+    S_ISETP_U32_I       CMP_EQ, P2, R22, 0, CTRL_YLD(13)        ; B == 0?
+    S_EXIT              PRED_P3, CTRL_ALU(4)
+    S_EXIT              PRED_P2, CTRL_ALU(4)
+    S_ISETP_U32_I       CMP_LE, P2, R22, 16, CTRL_YLD(13)
+    S_SEL_I             R22, R22, 16, P2, CTRL_ALU(6)           ; clamp B <= 16
+
+    S_SHF_R_U32_I       R27, R20, 8, CTRL_ALU(1)                ; n_sb = K / 256 (O)
+    S_MOV_I             R30, 0, CTRL_ALU(1)                     ; sb_start = 0 (E)
+    S_SHF_R_U32_I       R17, R26, 5, CTRL_ALU(4)                ; warp_id (O)
+    S_MOV_R             R68, R27, CTRL_ALU(1)                   ; sb_rem = n_sb (E)
+
+    ; Set up X ptrs (R52:53, R54:55), P0/P1/P3/P4, SMEM (R69, R70, R71=1)
+    BN16F_SETUP_X_SMEM_AND_PTRS
+
+    ; 1/2/3-way projection select -> R40:41 = W_cur_va, R24 = local_bm (uses P2, P5; preserves P0/P1/P3/P4!)
+    S_MOV_C0            R40, 0x168, CTRL_ALU(1)                 ; W0_va lo (E)
+    S_MOV_C0            R41, 0x16c, CTRL_ALU(1)                 ; W0_va hi (O)
+    S_MOV_C0            R20, 0x190, CTRL_ALU(1)                 ; bm_split1 (E)
+    S_MOV_C0            R21, 0x194, CTRL_ALU(1)                 ; bm_split2 (O)
+    S_MOV_C0            R22, 0x1a0, CTRL_ALU(1)                 ; W1_va lo (E)
+    S_MOV_C0            R23, 0x1a4, CTRL_ALU(1)                 ; W1_va hi (O)
+    S_MOV_R             R24, R28,   CTRL_ALU(6)                 ; local_bm = bm_glob (E)
+    S_ISETP_U32_I       CMP_NE, P2, R20, 0, CTRL_YLD(13)
+    S_ISETP_U32_R       CMP_GE, P2, R28, R20, CTRL_ALU(1), PRED_P2
+    S_ISUB_R            R25, R28, R20, CTRL_YLD(12)             ; bm_glob - bm_split1 (O)
+    S_SEL_R             R40, R22, R40, P2, CTRL_ALU(1)
+    S_SEL_R             R41, R23, R41, P2, CTRL_ALU(1)
+    S_SEL_R             R24, R25, R24, P2, CTRL_ALU(1)
+    S_MOV_C0            R22, 0x1b8, CTRL_ALU(1)                 ; W2_va lo (E)
+    S_MOV_C0            R23, 0x1bc, CTRL_ALU(1)                 ; W2_va hi (O)
+    S_ISETP_U32_I       CMP_NE, P5, R21, 0, CTRL_YLD(13)
+    S_ISETP_U32_R       CMP_GE, P5, R28, R21, CTRL_ALU(1), PRED_P5
+    S_ISUB_R            R25, R28, R21, CTRL_YLD(12)             ; bm_glob - bm_split2 (O)
+    S_SEL_R             R40, R22, R40, P5, CTRL_ALU(1)
+    S_SEL_R             R41, R23, R41, P5, CTRL_ALU(1)
+    S_SEL_R             R24, R25, R24, P5, CTRL_ALU(6)
+
+    ; tile_base (R40:41) = W_cur_va + (local_bm * n_sb) * 6400
+    S_IMAD_R            R24, R24, R27, RZ, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R40, R24, 6400, R40, CTRL_ALU(6)
+
+    ; Rolling VFP6 RD32 pointers: lo4(R40:41), hi2(R42:43), sc(R50:51)
+    BN16F_CALC_SLOT     R28, R18, R25, R26, R27
+    BN16F_VFP6_SETUP_PTRS R28
+
+    ; Shared true double-buffered X+W + ping-pong LDS VFP6 K-loop (176 slots)
+    BN16F_VFP6_PIPE_KLOOP bn16f_m32
+
+.bn16f_m32_ep:
+    ; Drain all barriers (0..5) + satisfy >= 24c HMMA tensor-latency window before STS.64
+    S_BAR_SYNC          CTRL_WAIT(63, 6)
+    S_NOP               CTRL_YLD(15)
+    S_NOP               CTRL_ALU(10)
+
+    S_S2R               R32, SR_TID_X,   CTRL_WR(0, 1)          ; tid (E)
+    S_S2R               R33, SR_LANEID,  CTRL_WR(1, 1)          ; lane (O)
+    S_S2R               R35, SR_CTAID_X, CTRL_WR(2, 1)          ; bm_glob (O)
+
+    S_MOV_C0            R38, 0x160, CTRL_ALU(1)                 ; Y0_va lo (E)
+    S_MOV_C0            R39, 0x164, CTRL_ALU(1)                 ; Y0_va hi (O)
+    S_MOV_C0            R56, 0x178, CTRL_ALU(1)                 ; state_va lo (E)
+    S_MOV_C0            R57, 0x17c, CTRL_ALU(1)                 ; state_va hi (O)
+    S_MOV_C0            R40, 0x180, CTRL_ALU(1)                 ; M_total (E)
+    S_MOV_C0            R41, 0x188, CTRL_ALU(1)                 ; ldY0 (O)
+    S_MOV_C0            R42, 0x18c, CTRL_ALU(1)                 ; out_flag (E)
+    S_MOV_C0            R44, 0x198, CTRL_ALU(6)                 ; B_imm (E)
+
+    S_LOP3_R            R59, R56, R57, LOP3_OR, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_NE, P3, R41, 0, CTRL_ALU(4)
+    S_ISETP_U32_I       CMP_NE, P2, R59, 0, CTRL_YLD(12)
+    S_LDG_E             R44, R56, 16, CTRL_WR(4, 2), PRED_P2    ; B = state[+16] (bar 4)
+    S_SEL_R             R41, R41, R40, P3, CTRL_WAIT(7, 6)      ; ldY0 = nz ? ldY0 : M_total; wait S2R(0..2)
+
+    ; 1/2/3-way output select -> Y_cur_va (R38:39), ldY_cur (R41), local_bm (R43)
+    S_MOV_R             R43, R35,   CTRL_ALU(1)                 ; local_bm = bm_glob (O)
+    S_MOV_C0            R48, 0x190, CTRL_ALU(1)                 ; bm_split1 (E)
+    S_MOV_C0            R49, 0x194, CTRL_ALU(1)                 ; bm_split2 (O)
+    S_MOV_C0            R50, 0x1a8, CTRL_ALU(1)                 ; Y1_va lo (E)
+    S_MOV_C0            R51, 0x1ac, CTRL_ALU(1)                 ; Y1_va hi (O)
+    S_MOV_C0            R52, 0x1b0, CTRL_ALU(6)                 ; ldY1 (E)
+    S_ISETP_U32_I       CMP_NE, P2, R48, 0, CTRL_YLD(13)
+    S_ISETP_U32_R       CMP_GE, P2, R35, R48, CTRL_ALU(1), PRED_P2
+    S_ISUB_R            R53, R35, R48, CTRL_YLD(12)
+    S_SEL_R             R38, R50, R38, P2, CTRL_ALU(1)
+    S_SEL_R             R39, R51, R39, P2, CTRL_ALU(1)
+    S_SEL_R             R41, R52, R41, P2, CTRL_ALU(1)
+    S_SEL_R             R43, R53, R43, P2, CTRL_ALU(1)
+    S_MOV_C0            R50, 0x1c0, CTRL_ALU(1)                 ; Y2_va lo (E)
+    S_MOV_C0            R51, 0x1c4, CTRL_ALU(1)                 ; Y2_va hi (O)
+    S_MOV_C0            R52, 0x1b4, CTRL_ALU(6)                 ; ldY2 (E)
+    S_ISETP_U32_I       CMP_NE, P3, R49, 0, CTRL_YLD(13)
+    S_ISETP_U32_R       CMP_GE, P3, R35, R49, CTRL_ALU(1), PRED_P3
+    S_ISUB_R            R53, R35, R49, CTRL_YLD(12)
+    S_SEL_R             R38, R50, R38, P3, CTRL_ALU(1)
+    S_SEL_R             R39, R51, R39, P3, CTRL_ALU(1)
+    S_SEL_R             R41, R52, R41, P3, CTRL_ALU(1)
+    S_SEL_R             R43, R53, R43, P3, CTRL_ALU(6)
+
+    BN16F_EP_SMEM_OFFSETS
+    S_IMAD_I            R45, R43, 32, R33, CTRL_ALU(1)          ; local_row = local_bm*32 + lane (O)
+
+    S_ISETP_U32_I       CMP_LE, P2, R44, 16, CTRL_WAIT_YLD(16, 13) ; wait B bar 4
+    S_SEL_I             R44, R44, 16, P2, CTRL_ALU(6)           ; clamp B <= 16
+    S_ISETP_U32_I       CMP_EQ, P2, R44, 0, CTRL_YLD(13)
+    S_EXIT              PRED_P2, CTRL_ALU(4)
+
+    ; --- Pass 0: Group 0 (R0..R7, tokens 0..7) ---
+    S_STS_64            R37, 0,   R0, CTRL_RD(5, 1)
+    S_STS_64            R37, 16,  R4, CTRL_RD(5, 1)
+    S_STS_64            R37, 288, R2, CTRL_RD(5, 1)
+    S_STS_64            R37, 304, R6, CTRL_RD(5, 2)
+    S_MOV_I             R60, 0, CTRL_ALU(6)                     ; group g = 0
+
+.bn16f_m32_ep_red:
+    S_BAR_SYNC          CTRL_WAIT(32, 6)
+    S_IMAD_I            R47, R60, 8, R34, CTRL_ALU(6)           ; tok = g*8 + warp_id (O)
+    S_ISETP_U32_R       CMP_GE, P2, R47, R44, CTRL_ALU(1)       ; tok >= B?
+    S_ISETP_U32_R       CMP_GE, P3, R45, R41, CTRL_YLD(12)      ; local_row >= ldY_cur?
+    S_BRA               .bn16f_m32_ep_next, PRED_P2, CTRL_ALU(5)
+    S_BRA               .bn16f_m32_ep_next, PRED_P3, CTRL_ALU(5)
+
+    BN16F_EP_REDUCE_8W
+
+    ; Direct output: Y_cur[tok * ldY_cur + local_row] (split avoids 3-odd bank note on R47,R41,R45)
+    S_IMAD_R            R58, R47, R41, RZ,  CTRL_ALU(6)
+    S_IADD3_R           R58, R58, R45, RZ,  CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_EQ, P4, R42, 2, CTRL_YLD(13)
+    S_BRA               .bn16f_m32_f16, PRED_P4, CTRL_ALU(5)
+    S_IMAD_WIDE_U32_I   R56, R58, 4, R38, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_NE, P5, R42, 0, CTRL_YLD(13)
+    S_LDG_E             R59, R56, 0, CTRL_WR(2, 2), PRED_P5
+    S_NOP               CTRL_WAIT(4, 1)
+    S_FADD_R            R48, R48, R59, CTRL_ALU(6), PRED_P5
+    S_STG_E             R56, 0, R48, CTRL_RD(5, 2)
+    S_BRA               .bn16f_m32_ep_next, PRED_PT, CTRL_WAIT(32, 5)
+
+.bn16f_m32_f16:
+    S_IMAD_WIDE_U32_I   R56, R58, 2, R38, CTRL_ALU(6)
+    S_F2F_F16_F32       R48, R48, CTRL_WR(3, 4)                 ; XU F2F strict stall >= 4
+    S_STG_E_U16         R56, 0, R48, CTRL_RD_WAIT(5, 8, 2)
+    S_NOP               CTRL_WAIT(32, 1)
+
+.bn16f_m32_ep_next:
+    ; Uniform CTA-wide early exit before inter-pass BAR.SYNC (saves 1 BAR.SYNC!)
+    S_WARPSYNC_ALL      CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_NE, P2, R60, 0, CTRL_ALU(1)         ; pass 1 already done?
+    S_ISETP_U32_I       CMP_LE, P3, R44, 8, CTRL_YLD(12)        ; B <= 8 (no pass 1)?
+    S_EXIT              PRED_P2, CTRL_ALU(4)
+    S_EXIT              PRED_P3, CTRL_ALU(4)
+    ; --- Pass 1: Group 1 (R8..R15, tokens 8..15) ---
+    S_BAR_SYNC          CTRL_ALU(6)
+    S_STS_64            R37, 0,   R8,  CTRL_RD(5, 1)
+    S_STS_64            R37, 16,  R12, CTRL_RD(5, 1)
+    S_STS_64            R37, 288, R10, CTRL_RD(5, 1)
+    S_STS_64            R37, 304, R14, CTRL_RD(5, 2)
+    S_MOV_I             R60, 1, CTRL_ALU(6)                     ; group g = 1
+    S_BRA               .bn16f_m32_ep_red, PRED_PT, CTRL_ALU(5)
+    S_END_KERNEL
+    BN16F_PAD_256
+%endif ; !BN16F_PART1_ONLY
