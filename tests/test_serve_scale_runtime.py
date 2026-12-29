@@ -3083,6 +3083,885 @@ _start:
             res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
             self.assertEqual(res.returncode, 0, f"vision DMA/cache test failed rc={res.returncode}: {res.stderr}")
 
+    @unittest.skipUnless(shutil.which("nasm") and shutil.which("ld"), "requires nasm and ld")
+    def test_urc_kv_mode3_blk_size_and_namespace_salt_separation(self):
+        """Native x86-64 verification of URC kv_mode=3 (K8V4) 53,248 B/blk/layer
+        (851,968 B/blk/rank) and namespace salt separation vs Q8, FP4-NoPE, and
+        uncentered vs centered K8V4."""
+        asm_src = r"""
+bits 64
+default rel
+%include "prefix_cache_x86.inc"
+
+global _start
+
+section .bss
+alignb 64
+g_cfg:      resb PFX_CFG_SIZE
+g_ctx:      resb 512
+g_toks:     resd 128
+g_matched:  resd 1
+alignb 8
+out_u64:    resq 20
+
+section .text
+_start:
+    lea     r12, [rel out_u64]
+
+    ; 1. Per-layer 64-token KV block byte counts for kv_mode 0..4
+    xor     ebx, ebx
+.blp:
+    mov     edi, ebx
+    call    pfx_kv_blk_bytes_per_layer
+    mov     [r12 + rbx*8], rax
+    inc     ebx
+    cmp     ebx, 5
+    jb      .blp
+
+    ; 2. Namespace salts across Q8, uncentered K8V4, centered K8V4 (H1/H2), FP4-NoPE (H1), vision+K8V4
+    xor     edi, edi
+    mov     esi, PFX_KV_MODE_Q8
+    xor     edx, edx
+    call    pfx_mix_kv_salt
+    mov     [r12 + 5*8], rax                ; s_q8
+
+    xor     edi, edi
+    mov     esi, PFX_KV_MODE_K8V4
+    xor     edx, edx
+    call    pfx_mix_kv_salt
+    mov     [r12 + 6*8], rax                ; s_k8_unc
+
+    xor     edi, edi
+    mov     esi, PFX_KV_MODE_K8V4
+    mov     rdx, 0x1122334455667788
+    call    pfx_mix_kv_salt
+    mov     [r12 + 7*8], rax                ; s_k8_c1
+
+    xor     edi, edi
+    mov     esi, PFX_KV_MODE_K8V4
+    mov     rdx, 0x8877665544332211
+    call    pfx_mix_kv_salt
+    mov     [r12 + 8*8], rax                ; s_k8_c2
+
+    xor     edi, edi
+    mov     esi, PFX_KV_MODE_FP4_NOPE
+    mov     rdx, 0x1122334455667788
+    call    pfx_mix_kv_salt
+    mov     [r12 + 9*8], rax                ; s_fp4_c1
+
+    mov     rdi, 0xAABBCCDDEEFF0011
+    mov     esi, PFX_KV_MODE_K8V4
+    mov     rdx, 0x1122334455667788
+    call    pfx_mix_kv_salt
+    mov     [r12 + 10*8], rax               ; s_k8_vis
+
+    ; Deterministic repeat check for s_k8_c1
+    xor     edi, edi
+    mov     esi, PFX_KV_MODE_K8V4
+    mov     rdx, 0x1122334455667788
+    call    pfx_mix_kv_salt
+    mov     [r12 + 11*8], rax               ; s_k8_c1_rep
+
+    ; 3. Full URC context with kv_mode=3 exact block size = 16 * 53,248 = 851,968 B/rank
+    lea     rbx, [rel g_cfg]
+    mov     qword [rbx + PFX_CFG_RAM_BUDGET], 0
+    mov     qword [rbx + PFX_CFG_ARENA_PTR], 0
+    mov     qword [rbx + PFX_CFG_GDN_BYTES], 64
+    mov     edi, PFX_KV_MODE_K8V4
+    call    pfx_kv_blk_bytes_per_layer
+    shl     eax, 4                          ; 16 * 53,248 = 851,968 B
+    mov     [rbx + PFX_CFG_KV_BLK_BYTES], eax
+    mov     dword [rbx + PFX_CFG_BLK_TOKS], 64
+    mov     dword [rbx + PFX_CFG_MAX_SLOTS], 4
+    mov     dword [rbx + PFX_CFG_MAX_KV_BLKS], 4
+    mov     dword [rbx + PFX_CFG_MAX_BLKS_SLOT], 16
+    mov     dword [rbx + PFX_CFG_MAX_TOKS_SLOT], 512
+    mov     dword [rbx + PFX_CFG_N_RANKS], 2
+    mov     dword [rbx + PFX_CFG_FLAGS], PFX_CFGF_NO_HUGETLB
+    mov     dword [rbx + PFX_CFG_STRIDE], 2048
+    mov     dword [rbx + PFX_CFG_SEM_TOK], 248046
+
+    lea     rdi, [rel g_ctx]
+    mov     rsi, rbx
+    xor     edx, edx
+    call    pfx_init
+    test    rax, rax
+    js      .die
+    mov     rax, [rel g_ctx + PFX_CTX_KV_RAW_BYTES]
+    mov     [r12 + 12*8], rax               ; expect 851968
+
+    xor     ecx, ecx
+    lea     rdi, [rel g_toks]
+.ft:
+    lea     eax, [ecx + 2000]
+    mov     [rdi + rcx*4], eax
+    inc     ecx
+    cmp     ecx, 128
+    jb      .ft
+
+    ; Insert 128-tok checkpoint under centered K8V4 salt (s_k8_c1)
+    lea     rdi, [rel g_ctx]
+    mov     rsi, [r12 + 7*8]
+    call    pfx_set_namespace_salt
+    lea     rdi, [rel g_ctx]
+    lea     rsi, [rel g_toks]
+    mov     edx, 128
+    mov     ecx, 2
+    xor     r8d, r8d
+    mov     r9d, PFX_INVALID_ID
+    push    qword PFX_SLF_PROMPT_END
+    call    pfx_insert_checkpoint_cow
+    add     rsp, 8
+    movsxd  rax, eax
+    mov     [r12 + 13*8], rax               ; inserted slot_id (>= 0)
+
+    ; Lookup under matching s_k8_c1 -> HIT (slot_id, matched=128)
+    lea     rdi, [rel g_ctx]
+    lea     rsi, [rel g_toks]
+    mov     edx, 128
+    lea     rcx, [rel g_matched]
+    call    pfx_lookup_longest
+    movsxd  rax, eax
+    mov     [r12 + 14*8], rax
+    mov     eax, [rel g_matched]
+    mov     [r12 + 15*8], rax
+
+    ; Lookup under Q8 salt -> MUST MISS (-4)
+    lea     rdi, [rel g_ctx]
+    mov     rsi, [r12 + 5*8]
+    call    pfx_set_namespace_salt
+    lea     rdi, [rel g_ctx]
+    lea     rsi, [rel g_toks]
+    mov     edx, 128
+    lea     rcx, [rel g_matched]
+    call    pfx_lookup_longest
+    movsxd  rax, eax
+    mov     [r12 + 16*8], rax
+
+    ; Lookup under uncentered K8V4 salt -> MUST MISS (-4)
+    lea     rdi, [rel g_ctx]
+    mov     rsi, [r12 + 6*8]
+    call    pfx_set_namespace_salt
+    lea     rdi, [rel g_ctx]
+    lea     rsi, [rel g_toks]
+    mov     edx, 128
+    lea     rcx, [rel g_matched]
+    call    pfx_lookup_longest
+    movsxd  rax, eax
+    mov     [r12 + 17*8], rax
+
+    ; Lookup under alt-centered K8V4 salt (s_k8_c2) -> MUST MISS (-4)
+    lea     rdi, [rel g_ctx]
+    mov     rsi, [r12 + 8*8]
+    call    pfx_set_namespace_salt
+    lea     rdi, [rel g_ctx]
+    lea     rsi, [rel g_toks]
+    mov     edx, 128
+    lea     rcx, [rel g_matched]
+    call    pfx_lookup_longest
+    movsxd  rax, eax
+    mov     [r12 + 18*8], rax
+
+    ; Lookup under centered FP4-NoPE salt (s_fp4_c1) -> MUST MISS (-4)
+    lea     rdi, [rel g_ctx]
+    mov     rsi, [r12 + 9*8]
+    call    pfx_set_namespace_salt
+    lea     rdi, [rel g_ctx]
+    lea     rsi, [rel g_toks]
+    mov     edx, 128
+    lea     rcx, [rel g_matched]
+    call    pfx_lookup_longest
+    movsxd  rax, eax
+    mov     [r12 + 19*8], rax
+
+    lea     rdi, [rel g_ctx]
+    call    pfx_destroy
+
+    mov     eax, 1
+    mov     edi, 1
+    mov     rsi, r12
+    mov     edx, 20*8
+    syscall
+    xor     edi, edi
+    mov     eax, 231
+    syscall
+.die:
+    mov     edi, 1
+    mov     eax, 231
+    syscall
+"""
+        with tempfile.TemporaryDirectory() as td:
+            _, exe = _build_nasm_exe(Path(td), "test_urc_k8v4", asm_src)
+            res = subprocess.run([str(exe)], capture_output=True, timeout=15)
+            self.assertEqual(res.returncode, 0, f"URC kv_mode=3 test failed rc={res.returncode}")
+            vals = struct.unpack("<13Q7q", res.stdout)
+            # Per-layer 64-tok block bytes: FP16, Q8, FP4-NoPE, K8V4, invalid
+            self.assertEqual(vals[0:5], (131072, 69632, 40960, 53248, 0))
+            # Salt separation
+            s_q8, s_k8_unc, s_k8_c1, s_k8_c2, s_fp4_c1, s_k8_vis, s_k8_c1_rep = vals[5:12]
+            self.assertEqual(s_q8, 0)
+            self.assertEqual(s_fp4_c1, 0x1122334455667788)
+            self.assertEqual(s_k8_c1, s_k8_c1_rep)
+            distinct_salts = {s_q8, s_k8_unc, s_k8_c1, s_k8_c2, s_fp4_c1, s_k8_vis}
+            self.assertEqual(len(distinct_salts), 6, f"salt collision detected: {vals[5:11]}")
+            # URC raw block bytes & lookup isolation
+            self.assertEqual(vals[12], 16 * 53248)
+            slot_id = vals[13]
+            self.assertGreaterEqual(slot_id, 0)
+            self.assertEqual(vals[14], slot_id)
+            self.assertEqual(vals[15], 128)
+            # All 4 cross-mode / cross-centering lookups must return PFX_ERR_NOTFOUND (-4)
+            self.assertEqual(vals[16:20], (-4, -4, -4, -4))
+
+    @unittest.skipUnless(
+        shutil.which("nasm")
+        and shutil.which("ld")
+        and (REPO_ROOT / "build/qwen38_engine.o").is_file(),
+        "requires nasm, ld, and built engine objects",
+    )
+    def test_k8v4_multislot_kv_ptrs_urc_dma_and_pbt_graph_native(self):
+        """Native x86-64 test linking real build/qwen38_engine.o to verify:
+        1. pbt_fill_slot_kv_q8 exact Q8 vs K8V4 4-plane pointer layout across slots 0..3 & ranks 0..1.
+        2. q38_pfx_effective_ns_salt separation across Q8, uncentered K8V4, centered K8V4, FP4-NoPE.
+        3. pr4_pfx_ce_submit_kv_blk exact 64-DMA NVC3B5 pushbuffer (2,336 B <= 12 KiB, 53,248 B/L)
+           for both D2H and H2D at blk_idx=0 and blk_idx=5.
+        4. pbt_build_graph Stage-1 K8V4 U=4 R=4 B_tot=16 QMD emission: exact kernel IDs, grid dims,
+           per-slot K8V4 pointers, and v_center_va at 0x1b8 (kv_write) & 0x190 (red) on both ranks."""
+        harness_asm = r"""
+bits 64
+default rel
+
+global _start
+global g_gpu, g_gpu1, g_peer_enabled, g_gpu_poisoned, g_gpu_wait_poll_fn, g_nvl_abort_ptrs
+global gpu_init, gpu_init_peer, gpu_set_active, gpu_get_fb_size, gpu_alloc, gpu_free
+global gpu_submit_compute, gpu_submit_copy, gpu_wait_u64, gpu_fill_qmd_base, gpu_dma_copy
+global sys_write_str, sys_print_u64, sys_print_hex64
+global g_decode_raw, g_decode_compact
+
+extern pbt_fill_slot_kv_q8, pbt_build_graph
+extern pr4_pfx_ce_submit_kv_blk, q38_pfx_effective_ns_salt
+extern g_dev, g_async_ce, g_max_seq, g_kv_q8, g_kv_k8v4, g_kv_fp4_nope
+extern g_kv_q8_layer_bytes, g_rope_sin_off, g_kv_v_center_va, g_kv_v_center_hash
+extern g_pbt_kv_va, g_pbt_kv_slot_bytes, g_pbt_qmd_va, g_pbt_st_va, g_pbt_nqmd
+extern sass_kernels_start
+extern k_qk_norm_rope_kv_256_batch_q38, k_kv_write_k8v4_sm70
+extern k_fa_verify_hmma_k8v4_sm70, k_flash_decode_q8_0_64_red_sm70
+extern k_kv_write_q8_0_64_sm70, k_fa_verify_hmma_q8_0_64_sm70
+extern k_qk_norm_rope_kv_write_q8_0_64_ms_sm70, k_fa_verify_hmma_q8_0_64_ms_sm70
+extern k_flash_decode_q8_0_64_red_ms_sm70
+
+%define G_PROG_VA           0
+%define G_CTRL_VA           16
+%define G_WF16_VA           24
+%define G_ACT_VA            32
+%define G_ST_VA             40
+%define G_PEER_VA           56
+%define G_ROPE_VA           64
+%define G_KV_Q8_VA          216
+%define G_STRIDE            256
+%define QSLOT_STRIDE        0x400
+%define QSLOT_CBUF_OFF      0x100
+%define ACE_GPFIFO_VA       48
+%define ACE_PB_VA           56
+%define ACE_PUT             64
+%define ACE_GPU_CTX         80
+%define PFX_ACE_PB_OFF      0x5000
+
+section .rodata
+align 4
+pbt_slots:  dd 0, 1, 2, 3
+pbt_ks:     dd 4, 4, 4, 4
+
+section .bss
+alignb 64
+g_gpu:              resb 256
+g_gpu1:             resb 256
+g_mmio_dummy:       resb 4096
+g_peer_enabled:     resd 1
+g_gpu_poisoned:     resd 1
+g_decode_raw:       resd 1
+g_decode_compact:   resd 1
+alignb 8
+g_gpu_wait_poll_fn: resq 1
+g_nvl_abort_ptrs:   resq 2
+
+alignb 4096
+g_ace_pb_buf:       resb 65536
+g_ace_gpfifo_buf:   resb 0x100000
+g_ctrl_buf0:        resb 65536
+g_ctrl_buf1:        resb 65536
+g_qmd_buf0:         resb 0x400000
+g_qmd_buf1:         resb 0x400000
+
+alignb 64
+; Output packet written to stdout:
+;   0..23   u64[24] = 6 calls x 4 ptrs from pbt_fill_slot_kv_q8 (192 B)
+;   24..28  u64[5]  = 5 effective ns salts (40 B)
+;   29..32  u64[4]  = GPFIFO entries for D2H blk0, H2D blk0, D2H blk5, H2D blk5 (32 B)
+;   33..41  u64[9]  = expected kernel offsets (9 kernels relative to sass_kernels_start) (72 B)
+;   42..43  u64[2]  = nqmd[0], nqmd[1] (16 B)
+; Total header = 44 * 8 = 352 B
+; Followed by:
+;   pb_d2h_b0  (2336 B)
+;   pb_h2d_b0  (2336 B)
+;   pb_d2h_b5  (2336 B)
+;   pb_h2d_b5  (2336 B)
+;   compact QMD records for rank 0 + rank 1:
+;     Each QMD record = 16 u64s (128 B):
+;       [0]=prog_off, [1]=(gx | gy<<32), [2]=(gz | bx<<32),
+;       [3..15]=c0[0x160..0x1c0] (13 u64s)
+out_hdr:            resq 44
+out_pb_d2h0:        resb 2336
+out_pb_h2d0:        resb 2336
+out_pb_d2h5:        resb 2336
+out_pb_h2d5:        resb 2336
+out_qmds:           resb (2 * 1024 * 128)
+cbuf_tmp:           resb 64
+
+section .text
+gpu_init:
+gpu_init_peer:
+gpu_set_active:
+gpu_get_fb_size:
+gpu_alloc:
+gpu_free:
+gpu_submit_compute:
+gpu_submit_copy:
+gpu_wait_u64:
+gpu_dma_copy:
+sys_write_str:
+sys_print_u64:
+sys_print_hex64:
+    xor     eax, eax
+    ret
+
+; Mock gpu_fill_qmd_base(rdi=qmd, rsi=prog_va, rdx=cbuf_sz, rcx=cbuf_va, r8d=regs, r9d=smem)
+gpu_fill_qmd_base:
+    push    rdi
+    cld
+    xor     eax, eax
+    mov     ecx, 64                         ; zero 256 B QMD header
+    rep     stosd
+    pop     rdi
+    mov     [rdi + 48*4], esi               ; PROGRAM_ADDRESS_LOWER
+    mov     rax, rsi
+    shr     rax, 32
+    and     eax, 0x1ffff
+    mov     [rdi + 49*4], eax               ; PROGRAM_ADDRESS_UPPER
+    ret
+
+write_exact:
+    push    rbx
+    push    r12
+    mov     rbx, rdi
+    mov     r12, rsi
+.wlp:
+    test    r12, r12
+    jz      .wdn
+    mov     eax, 1
+    mov     edi, 1
+    mov     rsi, rbx
+    mov     rdx, r12
+    syscall
+    test    rax, rax
+    jle     .werr
+    add     rbx, rax
+    sub     r12, rax
+    jmp     .wlp
+.wdn:
+    pop     r12
+    pop     rbx
+    ret
+.werr:
+    mov     edi, 97
+    mov     eax, 231
+    syscall
+
+; copy_2336(rdi=dst, rsi=src)
+copy_2336:
+    cld
+    mov     ecx, 2336 / 8
+    rep     movsq
+    ret
+
+; pack_qmds(rdi=dst, rsi=qmd_base, edx=nqmd, rcx=prog_base) -> rax = bytes written
+pack_qmds:
+    xor     r8d, r8d
+.pql:
+    cmp     r8d, edx
+    jae     .pqd
+    mov     r9, r8
+    shl     r9, 10
+    add     r9, rsi                         ; qmd_ptr
+    mov     eax, [r9 + 48*4]
+    mov     r10d, [r9 + 49*4]
+    shl     r10, 32
+    or      rax, r10
+    sub     rax, rcx                        ; prog_off
+    mov     [rdi + 0], rax
+    mov     eax, [r9 + 12*4]                ; gx
+    mov     r10d, [r9 + 13*4]               ; gy
+    shl     r10, 32
+    or      rax, r10
+    mov     [rdi + 8], rax
+    mov     eax, [r9 + 14*4]                ; gz
+    mov     r10d, [r9 + 18*4]               ; (bx << 16) | ver
+    shr     r10d, 16
+    shl     r10, 32
+    or      rax, r10
+    mov     [rdi + 16], rax
+    ; Copy 13 u64s from cbuf0 + 0x160..0x1c0
+    lea     r10, [r9 + QSLOT_CBUF_OFF + 0x160]
+    xor     r11d, r11d
+.c0l:
+    mov     rax, [r10 + r11*8]
+    mov     [rdi + 24 + r11*8], rax
+    inc     r11d
+    cmp     r11d, 13
+    jb      .c0l
+    add     rdi, 128
+    inc     r8d
+    jmp     .pql
+.pqd:
+    mov     eax, edx
+    shl     rax, 7
+    ret
+
+_start:
+    ; --- Setup mock device bases ---
+    mov     qword [rel g_dev + G_KV_Q8_VA],            0x10000000
+    mov     qword [rel g_dev + G_STRIDE + G_KV_Q8_VA], 0x20000000
+    mov     qword [rel g_pbt_kv_va],                   0x30000000
+    mov     qword [rel g_pbt_kv_va + 8],               0x40000000
+    mov     dword [rel g_kv_q8], 1
+    mov     dword [rel g_kv_fp4_nope], 0
+
+    ; --- 1. pbt_fill_slot_kv_q8: 3 Q8 cases (M=4096) + 3 K8V4 cases (M=16384) ---
+    mov     dword [rel g_kv_k8v4], 0
+    mov     dword [rel g_max_seq], 4096
+    mov     rax, 4096 * 1088
+    mov     [rel g_kv_q8_layer_bytes], rax
+    shl     rax, 4
+    mov     [rel g_pbt_kv_slot_bytes], rax
+
+    ; Case 0: Q8 rank=0 slot=0 fa=0
+    xor     r13d, r13d
+    xor     edi, edi
+    xor     ebp, ebp
+    lea     rdx, [rel out_hdr + 0*8]
+    xor     esi, esi
+    call    pbt_fill_slot_kv_q8
+    ; Case 1: Q8 rank=0 slot=3 fa=15
+    xor     r13d, r13d
+    mov     edi, 3
+    mov     ebp, 15
+    lea     rdx, [rel out_hdr + 4*8]
+    xor     esi, esi
+    call    pbt_fill_slot_kv_q8
+    ; Case 2: Q8 rank=1 slot=2 fa=7
+    mov     r13d, 1
+    mov     edi, 2
+    mov     ebp, 7
+    lea     rdx, [rel out_hdr + 8*8]
+    xor     esi, esi
+    call    pbt_fill_slot_kv_q8
+
+    ; Switch to K8V4, M=16384
+    mov     dword [rel g_kv_k8v4], 1
+    mov     dword [rel g_max_seq], 16384
+    mov     rax, 16384 * 832
+    mov     [rel g_kv_q8_layer_bytes], rax
+    shl     rax, 4
+    mov     [rel g_pbt_kv_slot_bytes], rax
+
+    ; Case 3: K8V4 rank=0 slot=0 fa=0
+    xor     r13d, r13d
+    xor     edi, edi
+    xor     ebp, ebp
+    lea     rdx, [rel out_hdr + 12*8]
+    xor     esi, esi
+    call    pbt_fill_slot_kv_q8
+    ; Case 4: K8V4 rank=0 slot=3 fa=15
+    xor     r13d, r13d
+    mov     edi, 3
+    mov     ebp, 15
+    lea     rdx, [rel out_hdr + 16*8]
+    xor     esi, esi
+    call    pbt_fill_slot_kv_q8
+    ; Case 5: K8V4 rank=1 slot=2 fa=7
+    mov     r13d, 1
+    mov     edi, 2
+    mov     ebp, 7
+    lea     rdx, [rel out_hdr + 20*8]
+    xor     esi, esi
+    call    pbt_fill_slot_kv_q8
+
+    ; --- 2. q38_pfx_effective_ns_salt across Q8 / K8V4 unc / K8V4 c1 / K8V4 c2 / FP4 c1 ---
+    mov     dword [rel g_kv_fp4_nope], 0
+    mov     dword [rel g_kv_k8v4], 0
+    mov     dword [rel g_kv_q8], 1
+    mov     qword [rel g_kv_v_center_hash], 0
+    xor     edi, edi
+    call    q38_pfx_effective_ns_salt
+    mov     [rel out_hdr + 24*8], rax
+
+    mov     dword [rel g_kv_k8v4], 1
+    mov     qword [rel g_kv_v_center_hash], 0
+    xor     edi, edi
+    call    q38_pfx_effective_ns_salt
+    mov     [rel out_hdr + 25*8], rax
+
+    mov     rax, 0x1122334455667788
+    mov     [rel g_kv_v_center_hash], rax
+    xor     edi, edi
+    call    q38_pfx_effective_ns_salt
+    mov     [rel out_hdr + 26*8], rax
+
+    mov     rax, 0x8877665544332211
+    mov     [rel g_kv_v_center_hash], rax
+    xor     edi, edi
+    call    q38_pfx_effective_ns_salt
+    mov     [rel out_hdr + 27*8], rax
+
+    mov     dword [rel g_kv_k8v4], 0
+    mov     dword [rel g_kv_q8], 0
+    mov     dword [rel g_kv_fp4_nope], 1
+    mov     rax, 0x1122334455667788
+    mov     [rel g_kv_v_center_hash], rax
+    xor     edi, edi
+    call    q38_pfx_effective_ns_salt
+    mov     [rel out_hdr + 28*8], rax
+
+    ; --- 3. pr4_pfx_ce_submit_kv_blk under K8V4 (M=4096, layer_bytes=4096*832) ---
+    mov     dword [rel g_kv_fp4_nope], 0
+    mov     dword [rel g_kv_q8], 1
+    mov     dword [rel g_kv_k8v4], 1
+    mov     dword [rel g_max_seq], 4096
+    mov     rax, 4096 * 832
+    mov     [rel g_kv_q8_layer_bytes], rax
+    shl     rax, 4
+    mov     [rel g_pbt_kv_slot_bytes], rax
+    mov     qword [rel g_rope_sin_off], 4096 * 128
+
+    lea     rax, [rel g_mmio_dummy]
+    mov     [rel g_gpu + 88], rax
+    lea     rax, [rel g_ace_gpfifo_buf]
+    mov     [rel g_async_ce + ACE_GPFIFO_VA], rax
+    lea     rax, [rel g_ace_pb_buf]
+    mov     [rel g_async_ce + ACE_PB_VA], rax
+    lea     rax, [rel g_gpu]
+    mov     [rel g_async_ce + ACE_GPU_CTX], rax
+    mov     qword [rel g_async_ce + ACE_PUT], 0
+
+    ; D2H blk_idx=0
+    xor     edi, edi
+    mov     rsi, 0x50000000
+    xor     edx, edx
+    xor     ecx, ecx
+    call    pr4_pfx_ce_submit_kv_blk
+    mov     rax, [rel g_ace_gpfifo_buf + 0*8]
+    mov     [rel out_hdr + 29*8], rax
+    lea     rdi, [rel out_pb_d2h0]
+    lea     rsi, [rel g_ace_pb_buf + PFX_ACE_PB_OFF]
+    call    copy_2336
+
+    ; H2D blk_idx=0
+    xor     edi, edi
+    mov     rsi, 0x50000000
+    xor     edx, edx
+    mov     ecx, 1
+    call    pr4_pfx_ce_submit_kv_blk
+    mov     rax, [rel g_ace_gpfifo_buf + 1*8]
+    mov     [rel out_hdr + 30*8], rax
+    lea     rdi, [rel out_pb_h2d0]
+    lea     rsi, [rel g_ace_pb_buf + PFX_ACE_PB_OFF]
+    call    copy_2336
+
+    ; D2H blk_idx=5
+    xor     edi, edi
+    mov     rsi, 0x50000000
+    mov     edx, 5
+    xor     ecx, ecx
+    call    pr4_pfx_ce_submit_kv_blk
+    mov     rax, [rel g_ace_gpfifo_buf + 2*8]
+    mov     [rel out_hdr + 31*8], rax
+    lea     rdi, [rel out_pb_d2h5]
+    lea     rsi, [rel g_ace_pb_buf + PFX_ACE_PB_OFF]
+    call    copy_2336
+
+    ; H2D blk_idx=5
+    xor     edi, edi
+    mov     rsi, 0x50000000
+    mov     edx, 5
+    mov     ecx, 1
+    call    pr4_pfx_ce_submit_kv_blk
+    mov     rax, [rel g_ace_gpfifo_buf + 3*8]
+    mov     [rel out_hdr + 32*8], rax
+    lea     rdi, [rel out_pb_h2d5]
+    lea     rsi, [rel g_ace_pb_buf + PFX_ACE_PB_OFF]
+    call    copy_2336
+
+    ; --- 4. pbt_build_graph under K8V4 (U=4, ks=[4,4,4,4], B_tot=16) ---
+    mov     qword [rel g_dev + G_PROG_VA],            0x01000000
+    mov     qword [rel g_dev + G_STRIDE + G_PROG_VA], 0x02000000
+    lea     rax, [rel g_ctrl_buf0]
+    mov     [rel g_dev + G_CTRL_VA], rax
+    lea     rax, [rel g_ctrl_buf1]
+    mov     [rel g_dev + G_STRIDE + G_CTRL_VA], rax
+    mov     qword [rel g_dev + G_WF16_VA],            0x03000000
+    mov     qword [rel g_dev + G_STRIDE + G_WF16_VA], 0x04000000
+    mov     qword [rel g_dev + G_ACT_VA],             0x05000000
+    mov     qword [rel g_dev + G_STRIDE + G_ACT_VA],  0x06000000
+    mov     qword [rel g_dev + G_ST_VA],              0x07000000
+    mov     qword [rel g_dev + G_STRIDE + G_ST_VA],   0x08000000
+    mov     qword [rel g_dev + G_PEER_VA],            0x09000000
+    mov     qword [rel g_dev + G_STRIDE + G_PEER_VA], 0x0A000000
+    mov     qword [rel g_dev + G_ROPE_VA],            0x0B000000
+    mov     qword [rel g_dev + G_STRIDE + G_ROPE_VA], 0x0C000000
+    lea     rax, [rel g_qmd_buf0]
+    mov     [rel g_pbt_qmd_va], rax
+    lea     rax, [rel g_qmd_buf1]
+    mov     [rel g_pbt_qmd_va + 8], rax
+    mov     qword [rel g_pbt_st_va],                  0x50000000
+    mov     qword [rel g_pbt_st_va + 8],              0x60000000
+    mov     rax, 0x0000000290000000
+    mov     [rel g_kv_v_center_va], rax
+    mov     rax, 0x0000000291000000
+    mov     [rel g_kv_v_center_va + 8], rax
+
+    lea     rdi, [rel pbt_slots]
+    lea     rsi, [rel pbt_ks]
+    mov     edx, 4
+    mov     ecx, 16
+    call    pbt_build_graph
+
+    ; Record expected kernel offsets relative to sass_kernels_start
+    lea     rcx, [rel sass_kernels_start]
+    lea     rax, [rel k_qk_norm_rope_kv_256_batch_q38]
+    sub     rax, rcx
+    mov     [rel out_hdr + 33*8], rax
+    lea     rax, [rel k_kv_write_k8v4_sm70]
+    sub     rax, rcx
+    mov     [rel out_hdr + 34*8], rax
+    lea     rax, [rel k_fa_verify_hmma_k8v4_sm70]
+    sub     rax, rcx
+    mov     [rel out_hdr + 35*8], rax
+    lea     rax, [rel k_flash_decode_q8_0_64_red_sm70]
+    sub     rax, rcx
+    mov     [rel out_hdr + 36*8], rax
+    lea     rax, [rel k_kv_write_q8_0_64_sm70]
+    sub     rax, rcx
+    mov     [rel out_hdr + 37*8], rax
+    lea     rax, [rel k_fa_verify_hmma_q8_0_64_sm70]
+    sub     rax, rcx
+    mov     [rel out_hdr + 38*8], rax
+    lea     rax, [rel k_qk_norm_rope_kv_write_q8_0_64_ms_sm70]
+    sub     rax, rcx
+    mov     [rel out_hdr + 39*8], rax
+    lea     rax, [rel k_fa_verify_hmma_q8_0_64_ms_sm70]
+    sub     rax, rcx
+    mov     [rel out_hdr + 40*8], rax
+    lea     rax, [rel k_flash_decode_q8_0_64_red_ms_sm70]
+    sub     rax, rcx
+    mov     [rel out_hdr + 41*8], rax
+
+    mov     eax, [rel g_pbt_nqmd]
+    mov     [rel out_hdr + 42*8], rax
+    mov     eax, [rel g_pbt_nqmd + 4]
+    mov     [rel out_hdr + 43*8], rax
+
+    ; Pack compact QMD summaries for rank 0 and rank 1
+    lea     rdi, [rel out_qmds]
+    lea     rsi, [rel g_qmd_buf0]
+    mov     edx, [rel g_pbt_nqmd]
+    mov     rcx, 0x01000000
+    call    pack_qmds
+    mov     r14, rax
+
+    lea     rdi, [rel out_qmds]
+    add     rdi, r14
+    lea     rsi, [rel g_qmd_buf1]
+    mov     edx, [rel g_pbt_nqmd + 4]
+    mov     rcx, 0x02000000
+    call    pack_qmds
+    add     r14, rax
+
+    ; Write header + 4 PBs + packed QMDs
+    lea     rdi, [rel out_hdr]
+    mov     rsi, (44 * 8 + 4 * 2336)
+    call    write_exact
+    lea     rdi, [rel out_qmds]
+    mov     rsi, r14
+    call    write_exact
+
+    xor     edi, edi
+    mov     eax, 231
+    syscall
+"""
+        engine_objs = tuple(
+            REPO_ROOT / "build" / obj
+            for obj in (
+                "qwen38_engine.o",
+                "kernels_all_q38.o",
+                "gguf_qwen38.o",
+                "gguf_dflash2.o",
+                "safetensors_vfp6.o",
+                "tokenizer_gguf.o",
+                "syscalls.o",
+                "tokenizer.o",
+                "pretok.o",
+                "math.o",
+            )
+        )
+        with tempfile.TemporaryDirectory() as td:
+            _, exe = _build_nasm_exe(Path(td), "test_k8v4_multislot_urc", harness_asm, extra_objs=engine_objs)
+            res = subprocess.run([str(exe)], capture_output=True, timeout=15)
+            self.assertEqual(res.returncode, 0, f"K8V4 engine test failed rc={res.returncode}: {res.stderr}")
+            data = res.stdout
+            hdr = struct.unpack_from("<44Q", data, 0)
+
+            # 1. Verify pbt_fill_slot_kv_q8 Q8 vs K8V4 exact 4-plane pointers
+            def exp_kv_ptrs(rank: int, slot: int, fa: int, max_seq: int, k8v4: bool):
+                bpt = 832 if k8v4 else 1088
+                lb = max_seq * bpt
+                sb = 16 * lb
+                slot_base = (0x10000000 if rank == 0 else 0x20000000) if slot == 0 else (
+                    (0x30000000 if rank == 0 else 0x40000000) + (slot - 1) * sb
+                )
+                base = slot_base + fa * lb
+                k_q8 = base
+                k_sc = k_q8 + max_seq * 512
+                v_q = k_sc + max_seq * 32
+                v_sc = v_q + max_seq * (256 if k8v4 else 512)
+                return (k_q8, k_sc, v_q, v_sc)
+
+            ptr_cases = [
+                (0, 0, 0, 4096, False),
+                (0, 3, 15, 4096, False),
+                (1, 2, 7, 4096, False),
+                (0, 0, 0, 16384, True),
+                (0, 3, 15, 16384, True),
+                (1, 2, 7, 16384, True),
+            ]
+            for i, args in enumerate(ptr_cases):
+                got = hdr[i * 4 : (i + 1) * 4]
+                self.assertEqual(got, exp_kv_ptrs(*args), f"pbt_fill_slot_kv_q8 mismatch case {i} {args}")
+
+            # 2. Verify q38_pfx_effective_ns_salt separation
+            salts = hdr[24:29]
+            self.assertEqual(salts[0], 0)
+            self.assertEqual(salts[4], 0x1122334455667788)
+            self.assertEqual(len(set(salts)), 5, f"effective ns salt collision: {salts}")
+
+            # 3. Verify pr4_pfx_ce_submit_kv_blk 64-DMA NVC3B5 pushbuffers (D2H/H2D x blk 0/5)
+            pb_off = 44 * 8
+            for idx, (is_h2d, blk_idx) in enumerate(((0, 0), (1, 0), (0, 5), (1, 5))):
+                gp_entry = hdr[29 + idx]
+                ndwords = (gp_entry >> 42) & 0x1FFFFF
+                self.assertEqual(ndwords, 584, f"unexpected PB dwords for idx={idx}")
+                self.assertEqual(ndwords * 4, 2336)
+                self.assertLessEqual(ndwords * 4, 12288)
+                pb = data[pb_off + idx * 2336 : pb_off + (idx + 1) * 2336]
+                stage_cur = 0x50000000
+                max_seq = 4096
+                lb = max_seq * 832
+                for fa in range(16):
+                    layer_base = 0x10000000 + fa * lb
+                    planes = (
+                        (layer_base + blk_idx * 32768, 32768),
+                        (layer_base + max_seq * 512 + blk_idx * 2048, 2048),
+                        (layer_base + max_seq * 544 + blk_idx * 16384, 16384),
+                        (layer_base + max_seq * 800 + blk_idx * 2048, 2048),
+                    )
+                    for p_i, (vram_va, nbytes) in enumerate(planes):
+                        off = (fa * 4 + p_i) * 36
+                        dws = struct.unpack_from("<9I", pb, off)
+                        src_va = (dws[1] << 32) | dws[2]
+                        dst_va = (dws[3] << 32) | dws[4]
+                        line_len = dws[6]
+                        launch = dws[8]
+                        self.assertEqual(line_len, nbytes)
+                        self.assertEqual(launch, 0x00000182)  # NVC3B5_DMA_1D_NP
+                        if is_h2d:
+                            self.assertEqual(src_va, stage_cur)
+                            self.assertEqual(dst_va, vram_va)
+                        else:
+                            self.assertEqual(src_va, vram_va)
+                            self.assertEqual(dst_va, stage_cur)
+                        stage_cur += nbytes
+                self.assertEqual(stage_cur - 0x50000000, 16 * 53248)
+
+            # 4. Verify pbt_build_graph Stage-1 K8V4 QMDs on both ranks (U=4, ks=[4,4,4,4], B_tot=16)
+            (
+                k_qonly,
+                k_kvw_k8v4,
+                k_fav_k8v4,
+                k_red_s1,
+                k_kvw_q8,
+                k_fav_q8,
+                k_ms_kvw_q8,
+                k_ms_fav_q8,
+                k_ms_red_q8,
+            ) = hdr[33:42]
+            nqmd0, nqmd1 = hdr[42], hdr[43]
+            self.assertEqual(nqmd0, nqmd1)
+            self.assertGreater(nqmd0, 500)
+            self.assertLess(nqmd0, 3712)
+            forbidden_q8 = {k_kvw_q8, k_fav_q8, k_ms_kvw_q8, k_ms_fav_q8, k_ms_red_q8}
+
+            q_off = 44 * 8 + 4 * 2336
+            for rank in range(2):
+                nq = nqmd0 if rank == 0 else nqmd1
+                v_center_base = 0x0000000290000000 if rank == 0 else 0x0000000291000000
+                qonly_list, kvw_list, fav_list, red_list = [], [], [], []
+                for qi in range(nq):
+                    rec = struct.unpack_from("<16Q", data, q_off + qi * 128)
+                    poff = rec[0]
+                    gx, gy = rec[1] & 0xFFFFFFFF, rec[1] >> 32
+                    gz, bx = rec[2] & 0xFFFFFFFF, rec[2] >> 32
+                    c0 = rec[3:]  # c0[0x160 + j*8] for j=0..12
+                    self.assertNotIn(poff, forbidden_q8, f"forbidden Q8 attn kernel emitted on rank {rank} qmd {qi}")
+                    if poff == k_qonly:
+                        qonly_list.append((gx, gy, gz, bx, c0))
+                    elif poff == k_kvw_k8v4:
+                        kvw_list.append((gx, gy, gz, bx, c0))
+                    elif poff == k_fav_k8v4:
+                        fav_list.append((gx, gy, gz, bx, c0))
+                    elif poff == k_red_s1:
+                        red_list.append((gx, gy, gz, bx, c0))
+                q_off += nq * 128
+
+                self.assertEqual(len(qonly_list), 64)
+                self.assertEqual(len(kvw_list), 64)
+                self.assertEqual(len(fav_list), 64)
+                self.assertEqual(len(red_list), 64)
+
+                for fa in range(16):
+                    exp_vc = v_center_base + fa * 2048
+                    for slot in range(4):
+                        idx = fa * 4 + slot
+                        exp_ptrs = exp_kv_ptrs(rank, slot, fa, 4096, True)
+                        # (a) Q-only norm+RoPE
+                        gx, gy, gz, bx, c0 = qonly_list[idx]
+                        self.assertEqual((gx, gy, gz, bx), (12, 4, 1, 32))
+                        self.assertEqual(c0[4], 0)
+                        self.assertEqual(c0[5], 0)
+                        # (b) k_kv_write_k8v4_sm70: 0x170..0x188 = c0[2..5], 0x1b8 = c0[11]
+                        gx, gy, gz, bx, c0 = kvw_list[idx]
+                        self.assertEqual((gx, gy, gz, bx), (2, 4, 1, 128))
+                        self.assertEqual(c0[2:6], exp_ptrs)
+                        self.assertEqual(c0[11], exp_vc)
+                        # (c) k_fa_verify_hmma_k8v4_sm70: 0x170..0x188 = c0[2..5], 0x198 = split_k=40
+                        gx, gy, gz, bx, c0 = fav_list[idx]
+                        self.assertEqual((gx, gy, gz, bx), (2, 40, 1, 384))
+                        self.assertEqual(c0[2:6], exp_ptrs)
+                        self.assertEqual(c0[7] & 0xFFFFFFFF, 40)
+                        # (d) k_flash_decode_q8_0_64_red_sm70: 0x180 = split_k=40 (c0[4]), 0x190 = v_center (c0[6])
+                        gx, gy, gz, bx, c0 = red_list[idx]
+                        self.assertEqual((gx, gy, gz, bx), (12, 4, 1, 32))
+                        self.assertEqual(c0[4] & 0xFFFFFFFF, 40)
+                        self.assertEqual(c0[6], exp_vc)
+
 
 if __name__ == "__main__":
     unittest.main()

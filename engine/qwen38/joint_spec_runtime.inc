@@ -24,6 +24,7 @@
 %define JSPEC_BASE_DF2_NO_KV_MIB    12599               ; 12668 - 68 KV(4K) - 1 RoPE(4K)
 %define JSPEC_EMBED_HOST_SAVE_B     1309032448          ; 155200*8448 - 2 MiB UVM PTE
 %define JSPEC_KV_Q8_B_PER_TOK       17408               ; 16 * 1088 B/tok/slot/GPU
+%define JSPEC_KV_K8V4_B_PER_TOK     13312               ; 16 * 832 B/tok/slot/GPU
 %define JSPEC_ROPE_B_PER_TOK        256                 ; 2 * 32 * 4 B/tok/GPU
 %define JSPEC_MAX_SEQ_CAP           1048576             ; overflow guard
 %define JSPEC_SAFE_VRAM_MIB_ECC_OFF 15767               ; 16384 - 617 MiB safe margin
@@ -159,6 +160,10 @@
 %ifndef QMD_DW33_CBUF0_INV
 %define QMD_DW33_CBUF0_INV          0x00040000
 %endif
+global g_kv_k8v4
+section .bss
+alignb 4
+g_kv_k8v4:      resd 1
 %endif ; JSPEC_PURE_ONLY
 
 global jspec_default_width, jspec_is_tap_layer
@@ -304,11 +309,16 @@ jspec_check_vram_admission:
     and     r10, ~JSPEC_HUGEPAGE_2M_MASK
     add     rax, r10
 
-    ; b_max * max_seq * 17,408 B (Q8_0_64 KV across all slots)
+    ; b_max * max_seq * (13,312 B K8V4 or 17,408 B Q8_0_64) KV across all slots
     mov     r10d, esi
     mov     r11d, edx
     imul    r10, r11
-    imul    r10, JSPEC_KV_Q8_B_PER_TOK
+    mov     rcx, JSPEC_KV_Q8_B_PER_TOK
+    cmp     dword [rel g_kv_k8v4], 0
+    je      .jva_kv_bpt
+    mov     rcx, JSPEC_KV_K8V4_B_PER_TOK
+.jva_kv_bpt:
+    imul    r10, rcx
     add     rax, r10
 
     ; Shared G_ROPE_VA: max_seq * 256 B + 256 B inv_freq_f64
@@ -1195,6 +1205,10 @@ pbt_emit_ar2_tap_qmd:
     mov     qword [rdx + 0x1a0], 0
     lea     ecx, [r14d*2 + 2]
     mov     [rdx + 0x1a8], ecx
+    xor     r8d, r8d
+    xor     r9d, r9d
+    cmp     dword [rel g_jspec_build_mode], 0
+    je      .pat_wr_tap
     mov     [rsp + 0], rdx
     mov     edi, r14d
     mov     esi, r13d
@@ -1202,6 +1216,7 @@ pbt_emit_ar2_tap_qmd:
     mov     r8, rax
     mov     r9d, edx
     mov     rdx, [rsp + 0]
+.pat_wr_tap:
     mov     [rdx + 0x1b0], r8
     mov     [rdx + 0x1b8], r9d
     xor     ecx, ecx
@@ -2513,8 +2528,22 @@ q38_run_bench_joint_spec:
     jmp     .rbj_enc_lp
 
     ; 2. Sequential single-slot B=1 greedy reference (ref[s][0..n_gen])
+    ;    Under --kv-k8v4, generate the unspeculated B=1 reference through single-slot
+    ;    q38_batch_forward_ragged (slot=[0], ks=[1], n_active=1, g_jspec_build_mode=0,
+    ;    g_pbt_tap_ar512=1) so ref, JointSpec, and post-flush verification share the exact
+    ;    BN16 8-warp I8G64 K-reduction order AND the exact 5-tap AR512 RMSNorm trees on
+    ;    layers [5,19,33,47,61] (zero cross-graph reduction-tree drift).
+    ;    Default Q8_0_64 keeps the legacy cross-graph q38_forward_batch ref_b1 untouched.
 .rbj_ref_go:
     mov     qword [rsp + 96], 0
+    cmp     dword [rel g_kv_k8v4], 0
+    je      .rbj_ref_start
+    mov     dword [rel g_jspec_build_mode], 0
+    mov     dword [rel g_pbt_want_t20], 0
+    mov     dword [rel g_pbt_tap_ar512], 1
+    mov     dword [rsp + 32], 0             ; slot_ids[0] = 0
+    mov     dword [rsp + 48], 1             ; ks[0] = 1
+.rbj_ref_start:
     xor     ebx, ebx
 .rbj_ref_sl:
     cmp     ebx, [rsp + 0]
@@ -2536,13 +2565,21 @@ q38_run_bench_joint_spec:
     lea     r13, [rel g_jspec_b_ref]
     add     r13, r12
     mov     [r13 + 0], eax
-
+    cmp     dword [rel g_kv_k8v4], 0
+    je      .rbj_ref_clk
+    mov     [rel g_pbt_slot_pos], r14d
+    mov     eax, [rel g_conv_parity]
+    mov     [rel g_pbt_slot_cpar], eax
+    mov     dword [rel g_pbt_slot_cseq], 0
+.rbj_ref_clk:
     call    sys_clock_ns
     mov     [rsp + 16], rax
     mov     ebp, 1                          ; k = 1..n_gen (incl. post-flush check!)
 .rbj_ref_tk:
     cmp     ebp, [rsp + 8]
     ja      .rbj_ref_tdn
+    cmp     dword [rel g_kv_k8v4], 0
+    jne     .rbj_ref_tk_k8v4
     lea     rdi, [r13 + rbp*4 - 4]
     mov     esi, 1
     mov     edx, r14d
@@ -2550,6 +2587,17 @@ q38_run_bench_joint_spec:
     test    eax, eax
     js      .rbj_fail
     mov     [r13 + rbp*4], eax
+    jmp     .rbj_ref_tk_nx
+.rbj_ref_tk_k8v4:
+    lea     rdi, [rsp + 32]                 ; slot_ids = {0}
+    lea     rsi, [r13 + rbp*4 - 4]          ; tok_ids = &ref[s][k-1]
+    lea     rdx, [rsp + 48]                 ; k_per_slot = {1}
+    mov     ecx, 1                          ; n_active = 1
+    lea     r8,  [r13 + rbp*4]              ; out_toks = &ref[s][k]
+    call    q38_batch_forward_ragged
+    test    eax, eax
+    js      .rbj_fail
+.rbj_ref_tk_nx:
     inc     ebp
     inc     r14d
     jmp     .rbj_ref_tk
@@ -2562,6 +2610,7 @@ q38_run_bench_joint_spec:
 
     ; 3. Prefill slots in reverse order s = U-1 .. 0 (Slot 0 stages prefill)
 .rbj_pref_go:
+    mov     dword [rel g_pbt_tap_ar512], 0
     call    df2_supp_reset
     mov     ebx, [rsp + 0]
     dec     ebx
@@ -2640,6 +2689,7 @@ q38_run_bench_joint_spec:
     mov     [rel g_pbt_cache_btot], eax
     mov     dword [rel g_pbt_cache_jspec], 1
     mov     dword [rel g_pbt_cache_t20], 0
+    mov     dword [rel g_pbt_cache_tap512], 0
     mov     dword [rel g_pbt_cache_valid], 1
 
     ; 4. Timed joint speculative decode loop until all U slots reach n_gen
@@ -2746,12 +2796,15 @@ q38_run_bench_joint_spec:
     jmp     .rbj_fl_lp
 .rbj_fl_ver:
     mov     dword [rel g_jspec_build_mode], 0
+    mov     eax, [rel g_kv_k8v4]
+    mov     [rel g_pbt_tap_ar512], eax
     lea     rdi, [rsp + 32]
     lea     rsi, [rel g_jspec_packed_toks]
     lea     rdx, [rsp + 48]
     mov     ecx, [rsp + 0]
     lea     r8,  [rel g_jspec_target_toks]
     call    q38_batch_forward_ragged
+    mov     dword [rel g_pbt_tap_ar512], 0
     test    eax, eax
     js      .rbj_fail
     mov     dword [rsp + 88], 0
@@ -3014,6 +3067,7 @@ q38_run_bench_joint_spec:
     lea     rdi, [rel m_js_fail]
     call    sys_write_str
 .rbj_fail:
+    mov     dword [rel g_pbt_tap_ar512], 0
     mov     eax, -1
 .rbj_ret:
     add     rsp, 120

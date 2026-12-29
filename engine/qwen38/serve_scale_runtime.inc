@@ -93,6 +93,10 @@ global g_dec_inv_all
 global q38_pr4_init, q38_pr4_shutdown, q38_check_host_ram_and_auto_embed
 global q38_pfx_lookup_and_restore, q38_pfx_peek_longest, q38_pfx_save_checkpoint, q38_pfx_save_checkpoint_async
 global q38_pfx_async_fence, q38_async_kv_poll_hook, q38_pfx_print_stats
+global q38_pfx_effective_ns_salt, pr4_pfx_ce_submit_kv_blk
+global pbt_fill_slot_kv_q8, pbt_build_graph
+global g_pbt_kv_va, g_pbt_kv_slot_bytes, g_pbt_qmd_va, g_pbt_st_va, g_pbt_nqmd, g_pbt_first_qmd, g_pbt_last_qmd
+global g_kv_v_center_va
 global q38_batch_reset_slot, q38_batch_clone_slot_gpu, q38_batch_forward_ragged
 global q38_run_bench_batch, q38_run_bench_hgca, q38_tp_asym_probe
 global q38_hgca_attention_mt
@@ -115,6 +119,7 @@ m_pfx_init2:    db " MiB DDR4 URC (slots=", 0
 m_pfx_init3:    db ", kv_blks=", 0
 m_pfx_init4:    db ", kv_mode=", 0
 m_pfx_q8:       db "Q8_0_64", 0
+m_pfx_k8v4:     db "K8V4", 0
 m_pfx_fp4:      db "FP4-NoPE", 0
 m_pfx_f16:      db "FP16", 0
 m_pfx_init5:    db ", NVC3B5_overlapped=1, flags=", 0
@@ -231,6 +236,8 @@ g_pbt_cache_valid:      resd 1
 g_pbt_cache_jspec:      resd 1
 g_pbt_want_t20:         resd 1              ; 0 = greedy argmax tail, 1 = k_pr7_top20_merge_sm70 tail
 g_pbt_cache_t20:        resd 1              ; cached tail mode for g_pbt_cache_valid
+g_pbt_tap_ar512:        resd 1              ; 1 = emit AR512 (tap_en=0) on tap layers [5,19,33,47,61]
+g_pbt_cache_tap512:     resd 1              ; cached tap-AR512 mode for g_pbt_cache_valid
 g_pbt_cache_n:          resd 1
 g_pbt_cache_btot:       resd 1
 g_pbt_cache_slots:      resd 16
@@ -755,7 +762,8 @@ pr4_pfx_ce_wait:
 
 ; pr4_pfx_ce_submit_kv_blk(edi = rank, rsi = stage_va, edx = blk_idx, ecx = is_h2d) -> rax = target_seq
 ;   Builds ONE batched NVC3B5 pushbuffer for all 16 Full-Attn layers of 64-tok block `blk_idx`!
-;   Supports BOTH Q8_0_64 KV (64 DMAs = 2336 B) and FP16 KV (32 DMAs = 1184 B)!
+;   Supports FP16 (32 DMAs = 1184 B), Q8_0_64 (64 DMAs = 2336 B), K8V4 (64 DMAs = 2336 B),
+;   and FP4-NoPE (96 DMAs = 3488 B) -- all well within the 12 KiB PFX_ACE_PB_OFF budget!
 pr4_pfx_ce_submit_kv_blk:
     push    rbx
     push    rbp
@@ -787,6 +795,8 @@ pr4_pfx_ce_submit_kv_blk:
 
     cmp     dword [rel g_kv_fp4_nope], 0
     jne     .pkb_fp4_lp
+    cmp     dword [rel g_kv_k8v4], 0
+    jne     .pkb_k8v4_lp
     cmp     dword [rel g_kv_q8], 0
     je      .pkb_fp16_lp
 
@@ -952,6 +962,88 @@ pr4_pfx_ce_submit_kv_blk:
     add     r14, 2048
     inc     r15d
     jmp     .pkb_q8e_lp
+
+    ; --- K8V4 KV (kv_mode=3): 16 layers x 4 sub-tensors (K_q8 32K, K_sc 2K, V_fp4 16K, V_sc 2K) ---
+    ;   Exact 53,248 B/blk/layer -> 851,968 B/blk/rank; 64 DMAs * 36 B + 32 B rel = 2,336 B <= 12 KiB PB!
+.pkb_k8v4_lp:
+    cmp     r15d, 16
+    jae     .pkb_emit_rel
+    mov     r8, r15
+    imul    r8, [rel g_kv_q8_layer_bytes]   ; max_seq * 832 B/layer
+    add     r8, [r13 + G_KV_Q8_VA]          ; layer base (K_q8[0])
+    mov     eax, [rel g_max_seq]
+    mov     r9, rax
+    shl     r9, 9                           ; max_seq * 512 (K_q8 plane size)
+    mov     r10, rax
+    shl     r10, 5                          ; max_seq * 32  (K_sc / V_sc plane size)
+    mov     r11d, [rsp + 16]                ; blk_idx
+
+    ; 1. K_q8: 64 * 512 = 32,768 B at layer_base + blk_idx * 32768
+    mov     rax, r11
+    shl     rax, 15
+    lea     rdx, [r8 + rax]
+    mov     rsi, r14
+    cmp     dword [rsp + 24], 0
+    jne     .pkb_k8_kq_h2d
+    xchg    rsi, rdx
+.pkb_k8_kq_h2d:
+    mov     rdi, rbp
+    mov     ecx, 32768
+    call    ace_pb_emit_dma_1d_bare
+    mov     rbp, rax
+    add     r14, 32768
+    add     r8, r9                          ; K_sc base (+max_seq * 512)
+
+    ; 2. K_sc: 64 * 32 = 2,048 B at K_sc_base + blk_idx * 2048
+    mov     rax, r11
+    shl     rax, 11
+    lea     rdx, [r8 + rax]
+    mov     rsi, r14
+    cmp     dword [rsp + 24], 0
+    jne     .pkb_k8_ks_h2d
+    xchg    rsi, rdx
+.pkb_k8_ks_h2d:
+    mov     rdi, rbp
+    mov     ecx, 2048
+    call    ace_pb_emit_dma_1d_bare
+    mov     rbp, rax
+    add     r14, 2048
+    add     r8, r10                         ; V_fp4 base (+max_seq * 32)
+
+    ; 3. V_fp4: 64 * 256 = 16,384 B at V_fp4_base + blk_idx * 16384
+    mov     rax, r11
+    shl     rax, 14
+    lea     rdx, [r8 + rax]
+    mov     rsi, r14
+    cmp     dword [rsp + 24], 0
+    jne     .pkb_k8_vp_h2d
+    xchg    rsi, rdx
+.pkb_k8_vp_h2d:
+    mov     rdi, rbp
+    mov     ecx, 16384
+    call    ace_pb_emit_dma_1d_bare
+    mov     rbp, rax
+    add     r14, 16384
+    shr     r9, 1                           ; max_seq * 256 (V_fp4 plane size)
+    add     r8, r9                          ; V_sc base (+max_seq * 256)
+
+    ; 4. V_sc: 64 * 32 = 2,048 B at V_sc_base + blk_idx * 2048
+    mov     rax, r11
+    shl     rax, 11
+    lea     rdx, [r8 + rax]
+    mov     rsi, r14
+    cmp     dword [rsp + 24], 0
+    jne     .pkb_k8_vs_h2d
+    xchg    rsi, rdx
+.pkb_k8_vs_h2d:
+    mov     rdi, rbp
+    mov     ecx, 2048
+    call    ace_pb_emit_dma_1d_bare
+    mov     rbp, rax
+    add     r14, 2048
+
+    inc     r15d
+    jmp     .pkb_k8v4_lp
 
     ; --- FP4-NoPE KV: 16 layers x 6 sub-planes (40,960 B/blk/layer, 96 DMAs = 3488 B <= 12 KiB PB!) ---
 .pkb_fp4_lp:
@@ -1264,14 +1356,18 @@ q38_pfx_init_engine:
     add     rax, DF2_URC_TOTAL_BYTES
 .pie_df2_ok:
     mov     [rsp + PFX_CFG_GDN_BYTES], rax
-    mov     eax, 40960
+    mov     edi, PFX_KV_MODE_FP4_NOPE
     cmp     dword [rel g_kv_fp4_nope], 0
     jne     .pie_kv_ok
-    mov     eax, 69632
+    mov     edi, PFX_KV_MODE_K8V4
+    cmp     dword [rel g_kv_k8v4], 0
+    jne     .pie_kv_ok
+    mov     edi, PFX_KV_MODE_Q8
     cmp     dword [rel g_kv_q8], 0
     jne     .pie_kv_ok
-    mov     eax, 131072
+    mov     edi, PFX_KV_MODE_FP16
 .pie_kv_ok:
+    call    pfx_kv_blk_bytes_per_layer
     imul    eax, ecx
     mov     [rsp + PFX_CFG_KV_BLK_BYTES], eax
     mov     dword [rsp + PFX_CFG_BLK_TOKS], 64
@@ -1412,6 +1508,9 @@ q38_pfx_init_engine:
     lea     rdi, [rel m_pfx_fp4]
     cmp     dword [rel g_kv_fp4_nope], 0
     jne     .pie_pm
+    lea     rdi, [rel m_pfx_k8v4]
+    cmp     dword [rel g_kv_k8v4], 0
+    jne     .pie_pm
     lea     rdi, [rel m_pfx_q8]
     cmp     dword [rel g_kv_q8], 0
     jne     .pie_pm
@@ -1439,6 +1538,28 @@ q38_pfx_init_engine:
     ret
 
 ; ----------------------------------------------------------------------------
+; u64 q38_pfx_effective_ns_salt(rdi = base_salt) -> rax
+;   Mixes Loop T/adapter/LoopCD salt + URC kv_mode (isolating kv_mode=3 K8V4)
+;   + g_kv_v_center_hash uniformly across peek, lookup/restore, and save!
+; ----------------------------------------------------------------------------
+q38_pfx_effective_ns_salt:
+    call    q38_loop_mix_ns_salt
+    mov     rdi, rax
+    mov     esi, PFX_KV_MODE_FP4_NOPE
+    cmp     dword [rel g_kv_fp4_nope], 0
+    jne     .pens_go
+    mov     esi, PFX_KV_MODE_K8V4
+    cmp     dword [rel g_kv_k8v4], 0
+    jne     .pens_go
+    mov     esi, PFX_KV_MODE_Q8
+    cmp     dword [rel g_kv_q8], 0
+    jne     .pens_go
+    mov     esi, PFX_KV_MODE_FP16
+.pens_go:
+    mov     rdx, [rel g_kv_v_center_hash]
+    jmp     pfx_mix_kv_salt
+
+; ----------------------------------------------------------------------------
 ; u32 q38_pfx_peek_longest(rdi = toks_ptr, esi = n_toks, rdx = ns_salt)
 ;   -> eax = longest cached prefix len <= (n_toks - 1), or 0 on miss.
 ;   Strictly read-only (zero GPU DMA, preserves URC namespace salt & LRU stats).
@@ -1455,8 +1576,7 @@ q38_pfx_peek_longest:
     mov     r12d, esi
     mov     r13, [rel g_pfx_ctx + PFX_CTX_NS_SALT]
     mov     rdi, rdx
-    call    q38_loop_mix_ns_salt
-    xor     rax, [rel g_kv_v_center_hash]
+    call    q38_pfx_effective_ns_salt
     mov     [rel g_pfx_ctx + PFX_CTX_NS_SALT], rax
     lea     rdi, [rel g_pfx_ctx]
     mov     rsi, rbx
@@ -1509,12 +1629,11 @@ q38_pfx_lookup_and_restore:
     cmp     esi, 2
     jb      .plr_miss
 
-    ; Set active namespace salt (vision hash + Project Diamond-Loop T/adapter/LoopCD salt!)
+    ; Set active namespace salt (vision hash + Loop salt + kv_mode=3 + V-center hash!)
     push    rdi
     push    rsi
     mov     rdi, rdx
-    call    q38_loop_mix_ns_salt
-    xor     rax, [rel g_kv_v_center_hash]
+    call    q38_pfx_effective_ns_salt
     mov     rsi, rax
     lea     rdi, [rel g_pfx_ctx]
     call    pfx_set_namespace_salt
@@ -2061,11 +2180,10 @@ _q38_pfx_save_ckpt_impl:
 .psc_cp0:
     mov     [rsp + 72], rax
 
-    ; Set namespace salt (incl. Project Diamond-Loop salt!) + current rope_delta
+    ; Set namespace salt (incl. Loop salt + kv_mode=3 + V-center hash!) + current rope_delta
     push    r8
     mov     rdi, rdx
-    call    q38_loop_mix_ns_salt
-    xor     rax, [rel g_kv_v_center_hash]
+    call    q38_pfx_effective_ns_salt
     mov     rsi, rax
     lea     rdi, [rel g_pfx_ctx]
     call    pfx_set_namespace_salt
@@ -2944,6 +3062,8 @@ q38_batch_init_engine:
     mov     dword [rel g_pbt_cache_valid], 0
     mov     dword [rel g_pbt_want_t20], 0
     mov     dword [rel g_pbt_cache_t20], 0
+    mov     dword [rel g_pbt_tap_ar512], 0
+    mov     dword [rel g_pbt_cache_tap512], 0
 
     lea     rdi, [rel m_pbt_init1]
     call    sys_write_str
@@ -3477,6 +3597,10 @@ pbt_fill_slot_kv_q8:
     mov     [rdx + rsi + 8],  r8
     add     r8, r10
     mov     [rdx + rsi + 16], r8
+    cmp     dword [rel g_kv_k8v4], 0
+    je      .pfsk_v_q8
+    shr     r9, 1                           ; max_seq * 256 (V FP4-E2M1 packed bytes)
+.pfsk_v_q8:
     add     r8, r9
     mov     [rdx + rsi + 24], r8
     ret
@@ -4155,9 +4279,13 @@ pbt_build_graph:
     add     rsp, 8
 .pbg_att_qkv_done:
 
-    ; 4. Full-Attention Q/K norm+RoPE + Q8_0_64 KV write + HMMA.884 Split-K FlashDecode + Reduce!
-    ;    Default: batched multi-slot waves (16L x 3 = 48 QMDs at B=16, -976 QMDs, 0-ULP bit-exact).
+    ; 4. Full-Attention Q/K norm+RoPE + Q8_0_64/K8V4 KV write + HMMA.884 Split-K FlashDecode + Reduce!
+    ;    Under --kv-k8v4 (Stage 1 Zero-SASS): per-slot loop emitting single-slot K8V4 kernels
+    ;    (Q-only norm+RoPE + k_kv_write_k8v4_sm70 + k_fa_verify_hmma_k8v4_sm70 + red w/ v_center_va).
+    ;    Default Q8_0_64: batched multi-slot waves (16L x 3 = 48 QMDs at B=16, -976 QMDs, 0-ULP exact).
     ;    Opt-out via -DATTN_MULTISLOT_LEGACY restores 16L * n_slots * 4 serial QMDs for ABBA.
+    cmp     dword [rel g_kv_k8v4], 0
+    jne     .pbg_fa_k8v4
 %ifdef ATTN_MULTISLOT_LEGACY
     mov     dword [rsp + 48], 0             ; row_off = 0
     mov     dword [rsp + 52], 0             ; s_idx = 0
@@ -4613,6 +4741,165 @@ pbt_build_graph:
     inc     dword [rsp + 60]
     jmp     .pbg_fa_wv_lp
 %endif
+    jmp     .pbg_fa_sl_dn
+
+    ; --- Stage 1 Zero-SASS K8V4 Multi-Slot Full-Attention Loop (0 new SASS, bit-exact!) ---
+    ; Stack scratch inside existing 88 B frame (zero mid-loop pushes -> strict 16B alignment):
+    ;   [48]=row_off, [52]=s_idx, [56]=rem_k, [60]=sub_idx, [64]=sub_k,
+    ;   [68]=slot_id, [72]=slot_state_va (u64)
+.pbg_fa_k8v4:
+    mov     dword [rsp + 48], 0             ; row_off = 0
+    mov     dword [rsp + 52], 0             ; s_idx = 0
+.pbg_fa_k8_sl_lp:
+    mov     ebx, [rsp + 52]
+    cmp     ebx, [rsp + 16]
+    jae     .pbg_fa_sl_dn
+    mov     rax, [rsp + 0]
+    mov     eax, [rax + rbx*4]
+    mov     [rsp + 68], eax                 ; slot_id
+    mov     rax, [rsp + 8]
+    mov     eax, [rax + rbx*4]
+    mov     [rsp + 56], eax                 ; rem_k = K_s
+    mov     dword [rsp + 60], 0             ; sub_idx = 0
+.pbg_fa_k8_sub_lp:
+    mov     eax, [rsp + 56]
+    test    eax, eax
+    jle     .pbg_fa_k8_sl_nx
+    cmp     eax, 8
+    jbe     .pbg_fa_k8_ck_ok
+    mov     eax, 8
+.pbg_fa_k8_ck_ok:
+    mov     [rsp + 64], eax                 ; sub_k (1..8)
+
+    mov     edi, r13d                       ; rank
+    mov     esi, [rsp + 68]                 ; slot_id
+    call    pbt_slot_st_va
+    mov     r11d, [rsp + 60]                ; sub_idx
+    shl     r11, 6
+    lea     r11, [rax + ST_SLOT_STATE_OFF + r11]
+    mov     [rsp + 72], r11                 ; slot_state_va
+
+    mov     r15d, [rsp + 48]                ; row_off
+    mov     ecx, [rsp + 64]                 ; sub_k
+
+    ; (a) Q-only RMSNorm + RoPE64 (grid=(12, sub_k, 1), never touches KV!)
+    PBT_Q   k_qk_norm_rope_kv_256_batch_q38, 12, ecx, 32, 48, 0x400
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     r8, r15
+    imul    r8, 24576                       ; row_off * 6144 * 4
+    add     r8, ACT_BUFA_OFF
+    add     r8, rcx
+    mov     [rdx + 0x160], r8               ; qg_f32_va
+    mov     r8, r15
+    shl     r8, 11                          ; row_off * 512 * 4
+    add     r8, ACT_BUFC_OFF
+    add     r8, rcx
+    mov     [rdx + 0x168], r8               ; k_f32_va
+    mov     r8, r15
+    shl     r8, 11
+    add     r8, ACT_BUFY_OFF
+    add     r8, rcx
+    mov     [rdx + 0x170], r8               ; v_f32_va
+    lea     r8, [rcx + ACT_BUFB_OFF]        ; q_out_f32_va scratch [sub_k, 12, 256]
+    mov     [rdx + 0x178], r8
+    mov     qword [rdx + 0x180], 0
+    mov     qword [rdx + 0x188], 0
+    mov     r9, [rsp + 32]
+    mov     r8, [r9 + SL_ATT_QNORM*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x190], r8               ; q_norm_va
+    mov     r8, [r9 + SL_ATT_KNORM*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x198], r8               ; k_norm_va
+    mov     r8, [r12 + G_ROPE_VA]
+    mov     [rdx + 0x1a0], r8               ; rope_cos_va
+    add     r8, [rel g_rope_sin_off]
+    mov     [rdx + 0x1a8], r8               ; rope_sin_va
+    mov     r8, [rsp + 72]
+    mov     [rdx + 0x1b0], r8               ; slot_state_va
+
+    ; (b) Fused K-RMSNorm + RoPE64 + K8V4 KV Write (grid=(2, sub_k, 1), v_center_va at 0x1b8)
+    mov     ecx, [rsp + 64]
+    PBT_Q   k_kv_write_k8v4_sm70, 2, ecx, 128, 48, 0x400
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     r8, r15
+    shl     r8, 11
+    add     r8, ACT_BUFC_OFF
+    add     r8, rcx
+    mov     [rdx + 0x160], r8               ; k_in_f32_va
+    mov     r8, r15
+    shl     r8, 11
+    add     r8, ACT_BUFY_OFF
+    add     r8, rcx
+    mov     [rdx + 0x168], r8               ; v_in_f32_va
+    mov     edi, [rsp + 68]                 ; slot_id
+    mov     ebp, [rsp + 44]                 ; fa_idx (zero-extended into rbp)
+    mov     esi, 0x170
+    call    pbt_fill_slot_kv_q8
+    mov     r9, [rsp + 32]
+    mov     r8, [r9 + SL_ATT_KNORM*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x190], r8               ; k_norm_va
+    mov     r8, [r12 + G_ROPE_VA]
+    mov     [rdx + 0x198], r8               ; rope_cos_va
+    add     r8, [rel g_rope_sin_off]
+    mov     [rdx + 0x1a0], r8               ; rope_sin_va
+    mov     r8, [rsp + 72]
+    mov     [rdx + 0x1a8], r8               ; slot_state_va
+    mov     dword [rdx + 0x1b0], 0          ; start_pos_imm
+    mov     dword [rdx + 0x1b4], 0          ; B_imm
+    call    get_kv_v_center_layer_va        ; rbp = fa_idx, r13d = rank -> r8
+    mov     [rdx + 0x1b8], r8               ; v_center_va ([2, 256] f32 or 0)
+
+    ; (c) Split-K Single-Pass T14-Bc32 HMMA.884 K8V4 FlashDecoding (grid=(2, 40, 1))
+    PBT_Q   k_fa_verify_hmma_k8v4_sm70, 2, PBT_ATTN_SPLIT_K, 384, 96, 0xFB00
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_SK_OFF]
+    mov     [rdx + 0x160], r8               ; sk_buf_va
+    lea     r8, [rcx + ACT_BUFB_OFF]
+    mov     [rdx + 0x168], r8               ; q_f32_va
+    mov     edi, [rsp + 68]                 ; slot_id
+    mov     ebp, [rsp + 44]                 ; fa_idx
+    mov     esi, 0x170
+    call    pbt_fill_slot_kv_q8
+    mov     r8, [rsp + 72]
+    mov     [rdx + 0x190], r8               ; slot_state_va
+    mov     dword [rdx + 0x198], PBT_ATTN_SPLIT_K
+    mov     dword [rdx + 0x19c], 0          ; start_pos_imm
+    mov     dword [rdx + 0x1a0], 0          ; B_imm
+
+    ; (d) Split-K LSE Reduce + Attention Gate + V-Center Add -> ACT_XF16_OFF + row_off * 6144
+    mov     ecx, [rsp + 64]
+    PBT_Q   k_flash_decode_q8_0_64_red_sm70, 12, ecx, 32, 48, 0
+    mov     rcx, [r12 + G_ACT_VA]
+    mov     r8, r15
+    imul    r8, 6144
+    add     r8, ACT_XF16_OFF
+    add     r8, rcx
+    mov     [rdx + 0x160], r8               ; out_f16_va
+    lea     r8, [rcx + ACT_SK_OFF]
+    mov     [rdx + 0x168], r8               ; sk_buf_va
+    mov     r8, r15
+    imul    r8, 24576
+    add     r8, ACT_BUFA_OFF
+    add     r8, rcx
+    mov     [rdx + 0x170], r8               ; qg_f32_va
+    mov     r8, [rsp + 72]
+    mov     [rdx + 0x178], r8               ; slot_state_va
+    mov     dword [rdx + 0x180], PBT_ATTN_SPLIT_K
+    mov     dword [rdx + 0x184], 0          ; start_pos_imm
+    mov     dword [rdx + 0x188], 0          ; B_imm
+    mov     dword [rdx + 0x18c], 0          ; _pad
+    mov     ebp, [rsp + 44]                 ; fa_idx
+    call    get_kv_v_center_layer_va        ; rbp = fa_idx, r13d = rank -> r8
+    mov     [rdx + 0x190], r8               ; v_center_va ([2, 256] f32 or 0)
+
+    mov     eax, [rsp + 64]
+    add     [rsp + 48], eax                 ; row_off += sub_k
+    sub     [rsp + 56], eax                 ; rem_k -= sub_k
+    inc     dword [rsp + 60]                ; sub_idx++
+    jmp     .pbg_fa_k8_sub_lp
+.pbg_fa_k8_sl_nx:
+    inc     dword [rsp + 52]
+    jmp     .pbg_fa_k8_sl_lp
+
 .pbg_fa_sl_dn:
 
     ; 5. att_o (M=5120, K=3072, out_flag=2 FP16 -> PEER_PART0_OFF)
@@ -4770,8 +5057,9 @@ pbt_build_graph:
 
     cmp     r14d, 63
     je      .pbg_ar2_last
-    cmp     dword [rel g_jspec_build_mode], 0
-    je      .pbg_ar2_std
+    mov     eax, [rel g_jspec_build_mode]
+    or      eax, [rel g_pbt_tap_ar512]
+    jz      .pbg_ar2_std
     mov     edi, r14d
     call    jspec_is_tap_layer
     test    eax, eax
@@ -5074,6 +5362,9 @@ q38_batch_forward_ragged:
     mov     r9d, [rel g_pbt_want_t20]
     cmp     r9d, [rel g_pbt_cache_t20]
     jne     .bfr_rebuild
+    mov     r9d, [rel g_pbt_tap_ar512]
+    cmp     r9d, [rel g_pbt_cache_tap512]
+    jne     .bfr_rebuild
     cmp     ecx, [rel g_pbt_cache_n]
     jne     .bfr_rebuild
     cmp     eax, [rel g_pbt_cache_btot]
@@ -5123,6 +5414,8 @@ q38_batch_forward_ragged:
     mov     [rel g_pbt_cache_jspec], eax
     mov     eax, [rel g_pbt_want_t20]
     mov     [rel g_pbt_cache_t20], eax
+    mov     eax, [rel g_pbt_tap_ar512]
+    mov     [rel g_pbt_cache_tap512], eax
     mov     dword [rel g_pbt_cache_valid], 1
 
 .bfr_cache_hit:

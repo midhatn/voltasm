@@ -144,7 +144,7 @@ m_err_ss_need_srv: db "[ERR] --serve-slots 2..4 requires --serve [host:port]", 1
 m_err_ss_need_df2: db "[ERR] --serve-slots 2..4 requires --dflash2 <df2_dir|gguf>", 10, 0
 m_err_ss_no_ret:   db "[ERR] --serve-slots 2..4 is incompatible with --df2-retrieve (Phase-1 uses single shared far-KV ring)", 10, 0
 m_err_ss_no_loop:  db "[ERR] --serve-slots 2..4 is incompatible with --loop-adapter", 10, 0
-m_err_ss_need_q8:  db "[ERR] --serve-slots 2..4 requires default Q8_0_64 KV (incompatible with --kv-fp16 / --kv-fp4-nope)", 10, 0
+m_err_ss_need_q8:  db "[ERR] --serve-slots 2..4 requires Q8_0_64 or K8V4 KV (incompatible with --kv-fp16 / --kv-fp4-nope)", 10, 0
 m_err_ss_no_bjsp:  db "[ERR] --serve-slots 2..4 cannot be combined with --bench-joint-spec", 10, 0
 m_fl_hgca:  db "--hgca", 0
 m_fl_hthr:  db "--hgca-threads", 0
@@ -169,13 +169,8 @@ m_fl_kvfp4: db "--kv-fp4-nope", 0
 m_fl_kvk8v4: db "--kv-k8v4", 0
 m_err_k8v4_kv:   db "[ERR] --kv-k8v4 is mutually exclusive with --kv-q8, --kv-fp16q, --kv-fp4-nope, and --kv-fp16", 10, 0
 m_err_k8v4_loop: db "[ERR] --kv-k8v4 is incompatible with --loop-adapter", 10, 0
-m_err_k8v4_ss:   db "[ERR] --kv-k8v4 does not yet support multi-slot serving (--serve-slots >= 2); use single-slot --serve-slots 1", 10, 0
-m_err_k8v4_bmax: db "[ERR] --kv-k8v4 does not yet support --batch-max >= 2 (single-stream B=1..8 only)", 10, 0
-m_err_k8v4_bbat: db "[ERR] --kv-k8v4 is incompatible with --bench-batch", 10, 0
-m_err_k8v4_bjsp: db "[ERR] --kv-k8v4 is incompatible with --bench-joint-spec", 10, 0
 m_err_k8v4_hgca: db "[ERR] --kv-k8v4 is incompatible with --hgca / --bench-hgca", 10, 0
 m_err_k8v4_ret:  db "[ERR] --kv-k8v4 is incompatible with --df2-retrieve", 10, 0
-m_err_k8v4_pfx:  db "[ERR] --kv-k8v4 is incompatible with --prefix-cache (URC kv_mode=3 pending follow-up)", 10, 0
 m_fl_kvvc:  db "--kv-v-center", 0
 m_fl_nokvvc: db "--no-kv-v-center", 0
 m_fl_adlsa: db "--attn-dlsa", 0
@@ -2089,32 +2084,8 @@ _start:
     jmp     .die
 .k8v4_chk_loop:
     cmp     qword [rel g_loop_path], 0
-    je      .k8v4_chk_ss
-    lea     rdi, [rel m_err_k8v4_loop]
-    call    sys_write_str
-    jmp     .die
-.k8v4_chk_ss:
-    cmp     dword [rel cfg_serve_slots], 2
-    jb      .k8v4_chk_bmax
-    lea     rdi, [rel m_err_k8v4_ss]
-    call    sys_write_str
-    jmp     .die
-.k8v4_chk_bmax:
-    cmp     dword [rel g_batch_max], 2
-    jb      .k8v4_chk_bbat
-    lea     rdi, [rel m_err_k8v4_bmax]
-    call    sys_write_str
-    jmp     .die
-.k8v4_chk_bbat:
-    cmp     dword [rel g_bench_batch], 0
-    je      .k8v4_chk_bjsp
-    lea     rdi, [rel m_err_k8v4_bbat]
-    call    sys_write_str
-    jmp     .die
-.k8v4_chk_bjsp:
-    cmp     dword [rel g_bench_jspec], 0
     je      .k8v4_chk_hgca
-    lea     rdi, [rel m_err_k8v4_bjsp]
+    lea     rdi, [rel m_err_k8v4_loop]
     call    sys_write_str
     jmp     .die
 .k8v4_chk_hgca:
@@ -2126,14 +2097,8 @@ _start:
     jmp     .die
 .k8v4_chk_ret:
     cmp     dword [rel g_df2_ret_cap], 0
-    je      .k8v4_chk_pfx
-    lea     rdi, [rel m_err_k8v4_ret]
-    call    sys_write_str
-    jmp     .die
-.k8v4_chk_pfx:
-    cmp     dword [rel g_pfx_budget_mib], 0
     je      .k8v4_cfg_ok
-    lea     rdi, [rel m_err_k8v4_pfx]
+    lea     rdi, [rel m_err_k8v4_ret]
     call    sys_write_str
     jmp     .die
 .k8v4_cfg_ok:
