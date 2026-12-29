@@ -4064,6 +4064,51 @@ pbt_build_graph:
 
     ; ============== FULL ATTENTION LAYER (fa_idx 0..15) ==============
 .pbg_full_attn:
+%ifndef BN16_LEGACY
+%ifndef BN16_NO_MULTI
+    ; Fused 3-way BN=16 VFP6 att_q (6144) + att_k (512) + att_v (512) = 7168 rows (224 CTAs = 1.0 wave, -32 QMDs!)
+    cmp     dword [rsp + 20], 16
+    ja      .pbg_att_qkv_unfused
+    mov     rdi, [rsp + 32]
+    cmp     dword [rdi + SL_ATT_Q*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
+    jne     .pbg_att_qkv_unfused
+    cmp     dword [rdi + SL_ATT_K*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
+    jne     .pbg_att_qkv_unfused
+    cmp     dword [rdi + SL_ATT_V*GSLOT_SIZE + GSLOT_QTYPE], QT_VFP6_RD32
+    jne     .pbg_att_qkv_unfused
+    PBT_Q   k_gemv_bn16_vfp6_bm32_multi_sm70, 224, 1, 256, 80, 0x4000
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_BUFA_OFF]
+    mov     [rdx + 0x160], r8               ; Y0_va = att_q [B, 6144]
+    mov     rdi, [rsp + 32]
+    mov     r8, [rdi + SL_ATT_Q*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x168], r8               ; W0_va
+    lea     r8, [rcx + ACT_XF16_OFF]
+    mov     [rdx + 0x170], r8               ; x_f16_va
+    lea     r8, [rcx + ACT_STATE_OFF]
+    mov     [rdx + 0x178], r8               ; state_va ([+16] = B_tot)
+    mov     dword [rdx + 0x180], 7168       ; M_total = 6144 + 512 + 512
+    mov     dword [rdx + 0x184], 5120       ; K = 5120
+    mov     dword [rdx + 0x188], 6144       ; ldY0 = 6144
+    mov     dword [rdx + 0x18c], 0          ; out_flag = FP32
+    mov     dword [rdx + 0x190], 192        ; bm_split1 = 6144 / 32
+    mov     dword [rdx + 0x194], 208        ; bm_split2 = (6144 + 512) / 32
+    mov     r8d, [rsp + 20]
+    mov     [rdx + 0x198], r8d              ; B_imm = B_tot
+    mov     r8, [rdi + SL_ATT_K*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1a0], r8               ; W1_va = att_k
+    lea     r8, [rcx + ACT_BUFC_OFF]
+    mov     [rdx + 0x1a8], r8               ; Y1_va = att_k [B, 512]
+    mov     dword [rdx + 0x1b0], 512        ; ldY1 = 512
+    mov     dword [rdx + 0x1b4], 512        ; ldY2 = 512
+    mov     r8, [rdi + SL_ATT_V*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1b8], r8               ; W2_va = att_v
+    lea     r8, [rcx + ACT_BUFY_OFF]
+    mov     [rdx + 0x1c0], r8               ; Y2_va = att_v [B, 512]
+    jmp     .pbg_att_qkv_done
+.pbg_att_qkv_unfused:
+%endif
+%endif
     ; 1. att_q (M=6144, K=5120) -> ACT_BUFA_OFF
     mov     eax, [rsp + 20]
     push    rax
@@ -4108,6 +4153,7 @@ pbt_build_graph:
     xor     r9d, r9d
     call    pbt_emit_bn_gemm
     add     rsp, 8
+.pbg_att_qkv_done:
 
     ; 4. Full-Attention Q/K norm+RoPE + Q8_0_64 KV write + HMMA.884 Split-K FlashDecode + Reduce!
     ;    Default: batched multi-slot waves (16L x 3 = 48 QMDs at B=16, -976 QMDs, 0-ULP bit-exact).

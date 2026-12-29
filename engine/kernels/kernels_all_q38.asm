@@ -53,7 +53,9 @@ sass_kernels_start:
 %include "kernels_fa_verify_hmma_fp4_sm70.asm"
 %include "kernels_df2_swa_hmma_sm70.asm"
 %include "kernels_b1_fused_sm70.asm"
+%define BN16F_PART1_ONLY
 %include "kernels_bn16_fused_sm70.asm"
+%undef BN16F_PART1_ONLY
 %include "kernels_attn_multislot_sm70.asm"
 %include "kernels_dlsa_sm70.asm"
 %include "kernels_df2_multislot_sm70.asm"
@@ -63,6 +65,9 @@ sass_kernels_start:
 %include "kernels_diamond_v3_fast_sm70.asm"
 %include "kernels_diamond_v3_decode_sm70.asm"
 %include "kernels_tp1_sm70.asm"
+%define BN16F_PART2_ONLY
+%include "kernels_bn16_fused_sm70.asm"
+%undef BN16F_PART2_ONLY
 
 S_PAD_256
 sass_kernels_end:
