@@ -4036,7 +4036,11 @@ pbt_build_graph:
     jbe     .pbg_gdn_ck_ok
     mov     ebx, PBT_GDN_SPEC_MAX_WAVE
 .pbg_gdn_ck_ok:
+%ifdef GDN_MS_V1
     PBT_Q   k_gdn_decode_fused_multislot_sm70, 24, ebx, 512, 64, 0x4100
+%else
+    PBT_Q   k_gdn_decode_fused_multislot_v2_sm70, 24, ebx, 512, 64, 0x5100
+%endif
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_BUFY_OFF]
     mov     [rdx + 0x160], r8               ; out_f16_base_va

@@ -44,6 +44,8 @@ TOOLCHAIN_DIR = REPO_ROOT / "toolchain"
 if str(TOOLCHAIN_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLCHAIN_DIR))
 
+import audit_sass_sm70  # noqa: E402
+import check_raw_sm70  # noqa: E402
 import codec  # noqa: E402
 import emu_sm70  # noqa: E402
 import hazards  # noqa: E402
@@ -263,7 +265,9 @@ class GdnMultislotSm70Tests(unittest.TestCase):
         reverse_ctas: bool = False,
         high_va_base: int = 0x1_3FFF_E000,
         seed: int = 42,
-    ) -> None:
+        kernel_name: str = "k_gdn_decode_fused_multislot_sm70",
+        smem_size: int = 0x4100,
+    ) -> int:
         rng = random.Random(seed)
         n_slots = len(slot_specs)
         tok_offs: list[int] = []
@@ -389,10 +393,10 @@ class GdnMultislotSm70Tests(unittest.TestCase):
         for off in range(0, len(cb0_ms), 4):
             cbuf_ms.write_u32(0x160 + off, struct.unpack_from("<I", cb0_ms, off)[0], bank=0)
         sim_ms = emu_sm70.Sm70Emulator(
-            self.kernels["k_gdn_decode_fused_multislot_sm70"].code,
+            self.kernels[kernel_name].code,
             gmem=mem_ms,
             cbuf=cbuf_ms,
-            smem_size=0x4100,
+            smem_size=smem_size,
             max_steps=1_000_000,
             check_scoreboard=True,
         )
@@ -406,14 +410,16 @@ class GdnMultislotSm70Tests(unittest.TestCase):
         )
         slot_order = list(reversed(checked_slots)) if reverse_ctas else list(checked_slots)
 
+        total_bars = 0
         for si in slot_order:
             for vh in ms_vhs:
                 _, st_ms = sim_ms.run_cta(block=(512, 1, 1), ctaid=(vh, si, 0))
                 self.assertEqual(
                     st_ms.smem_bank_conflicts,
                     0,
-                    f"SMEM bank conflict in multislot cta=({vh},{si}): {st_ms.smem_bank_conflicts}",
+                    f"SMEM bank conflict in {kernel_name} cta=({vh},{si}): {st_ms.smem_bank_conflicts}",
                 )
+                total_bars += st_ms.bar_syncs
 
         # Reference k_gdn_decode_fused_b8_sm70 per checked slot
         for si in checked_slots:
@@ -595,6 +601,7 @@ class GdnMultislotSm70Tests(unittest.TestCase):
                             mem_b8.read_raw(gbl_b8_va + gb + 96, 4),
                             f"gb_log beta mismatch slot={si} t={t} vh={vh}",
                         )
+        return total_bars
 
     def test_01_kernel_budget_regs_and_zero_hazards(self) -> None:
         img = self.kernels["k_gdn_decode_fused_multislot_sm70"]
@@ -910,9 +917,14 @@ class GdnMultislotSm70Tests(unittest.TestCase):
     def test_09_serve_scale_wiring_and_qmd_reduction(self) -> None:
         eng = ENGINE_ASM.read_text(encoding="utf-8")
         self.assertIn("k_gdn_decode_fused_multislot_sm70", eng)
+        self.assertIn("k_gdn_decode_fused_multislot_v2_sm70", eng)
         src = SCALE_INC.read_text(encoding="utf-8")
         self.assertIn("%ifdef GDN_MULTISLOT_LEGACY", src)
+        self.assertIn("%ifdef GDN_MS_V1", src)
         self.assertIn("PBT_Q   k_gdn_decode_fused_multislot_sm70, 24, ebx, 512, 64, 0x4100", src)
+        self.assertIn("PBT_Q   k_gdn_decode_fused_multislot_v2_sm70, 24, ebx, 512, 64, 0x5100", src)
+        # 2 CTAs/SM SMEM occupancy invariant under 0x11 64 KiB carveout
+        self.assertLessEqual(2 * 0x5100, 0x10000)
         self.assertIn("%define PBT_GDN_DESC_STRIDE     64", src)
         self.assertIn("%define PBT_GDN_DESC_OFF        0x3D0000", src)
         self.assertIn("%define PBT_GDN_SPEC_MAX_WAVE   6", src)
@@ -944,6 +956,193 @@ class GdnMultislotSm70Tests(unittest.TestCase):
         self.assertEqual(gdn_qmds([4, 3, 2, 1]), 48)          # TETRIS 192 -> 48 (-144 QMDs)
         self.assertEqual(gdn_qmds([0, 3, 0, 7]), 48)          # Zero-length slots skipped
         self.assertEqual(gdn_qmds([1]), 48)                   # B=1 stays 48 (96-CTA b8)
+
+    def test_10_v2_static_budget_regs_spills_and_zero_hazards(self) -> None:
+        img = self.kernels["k_gdn_decode_fused_multislot_v2_sm70"]
+        slots = len(img.code) // 16
+        self.assertLess(slots, 768, f"v2 slots={slots} exceeds 768-slot 12 KiB L0I$ cliff")
+
+        insns = list(codec.instructions(img.code, base=img.offset, arch="SM70"))
+        self.assertEqual(len(insns), slots)
+        text = "\n".join(i.text("SM70") for i in insns)
+        self.assertEqual(codec.assemble(text, arch="SM70", base=img.offset), img.code)
+
+        fs = hazards.audit(insns)
+        self.assertEqual(fs, [], f"v2 unexpected hazard findings: {fs}")
+
+        n_k, n_s, n_b, _ = audit_sass_sm70.audit_blob(
+            img.code, [(0, "k_gdn_decode_fused_multislot_v2_sm70")], disasm_mode="builtin"
+        )
+        self.assertEqual((n_k, n_s, n_b), (1, slots, len(img.code)))
+
+        dis = check_raw_sm70.disassemble_chunk(
+            img.code, "builtin", name="k_gdn_decode_fused_multislot_v2_sm70"
+        )
+        raw_e, war_e = check_raw_sm70.analyze_kernel(img.code, dis)
+        self.assertEqual(raw_e, set(), f"v2 RAW errors: {raw_e}")
+        self.assertEqual(war_e, set(), f"v2 MIO-WAR errors: {war_e}")
+
+        max_r = -1
+        for ins in insns:
+            self.assertNotIn(ins.form.name, ("STL", "LDL"), f"v2 local spill: {ins.form.name}")
+            eff = hazards.operands(ins)
+            bits = (eff.reads | eff.writes) & ((1 << 255) - 1)
+            if bits:
+                max_r = max(max_r, bits.bit_length() - 1)
+        self.assertLessEqual(max_r, 61, f"v2 MaxR=R{max_r} exceeds R61 (regs=64 budget)")
+
+    def test_11_v2_bit_exact_vs_b8_t9_tetris_sarathi_and_jspec_u4(self) -> None:
+        v2 = "k_gdn_decode_fused_multislot_v2_sm70"
+        # 1) T9 B=16 x b_slot=1 (fused 16/16-warp Stage 1A+1B + triple overlap), reverse CTAs, >4 GiB VA
+        specs16 = [{"b": 1, "call_seq": 10 + i, "conv_parity": i & 1} for i in range(16)]
+        b_v1_16 = self._compare_multislot_vs_b8(
+            specs16, [0, 8, 16], slots_to_check=[3, 15], gdn_layer_id=42,
+            reverse_ctas=True, high_va_base=0x5_0000_0000, seed=701,
+        )
+        b_v2_16 = self._compare_multislot_vs_b8(
+            specs16, [0, 8, 16], slots_to_check=[3, 15], gdn_layer_id=42,
+            reverse_ctas=True, high_va_base=0x5_0000_0000, seed=701,
+            kernel_name=v2, smem_size=0x5100,
+        )
+        self.assertLess(b_v2_16, b_v1_16, "v2 must strictly reduce BAR.SYNCs on B=1")
+
+        # 2) TETRIS {4, 3, 2, 1} + zero/clamp/B=5 mixture
+        specs_tet = [
+            {"b": 4, "conv_parity": 0},
+            {"b": 3, "conv_parity": 1},
+            {"b": 2, "conv_parity": 0},
+            {"b": 1, "conv_parity": 1},
+        ]
+        b_v1_t = self._compare_multislot_vs_b8(
+            specs_tet, [3], slots_to_check=[0, 1, 3], gdn_layer_id=5, seed=702,
+        )
+        b_v2_t = self._compare_multislot_vs_b8(
+            specs_tet, [3], slots_to_check=[0, 1, 3], gdn_layer_id=5, seed=702,
+            kernel_name=v2, smem_size=0x5100,
+        )
+        self.assertLess(b_v2_t, b_v1_t, "v2 must strictly reduce BAR.SYNCs on TETRIS")
+
+        self._compare_multislot_vs_b8(
+            [
+                {"b": 0, "alloc_rows": 0, "conv_parity": 0},
+                {"b": 12, "alloc_rows": 8, "conv_parity": 1},
+                {"b": 5, "conv_parity": 0},
+                {"b": 1, "conv_parity": 1},
+            ],
+            [5],
+            slots_to_check=[0, 1, 2, 3],
+            gdn_layer_id=31,
+            seed=703,
+            kernel_name=v2,
+            smem_size=0x5100,
+        )
+
+        # 3) JointSpec U=4 (spec_mode=1, B={4,3,5,1}, prev_a={0,1,2,4}, curr_slot={0,1})
+        specs_u4 = [
+            {"b": 4, "call_seq": 5, "prev_a": 0, "curr_slot": 1},
+            {"b": 3, "call_seq": 6, "prev_a": 1, "curr_slot": 1},
+            {"b": 5, "call_seq": 7, "prev_a": 2, "curr_slot": 0},
+            {"b": 1, "call_seq": 8, "prev_a": 4, "curr_slot": 0},
+        ]
+        b_v1_u4 = self._compare_multislot_vs_b8(
+            specs_u4, [6, 14], slots_to_check=[0, 2, 3], gdn_layer_id=33,
+            spec_mode=True, high_va_base=0x4_8000_0000, seed=704,
+        )
+        b_v2_u4 = self._compare_multislot_vs_b8(
+            specs_u4, [6, 14], slots_to_check=[0, 2, 3], gdn_layer_id=33,
+            spec_mode=True, high_va_base=0x4_8000_0000, seed=704,
+            kernel_name=v2, smem_size=0x5100,
+        )
+        self.assertLess(b_v2_u4, b_v1_u4, "v2 must strictly reduce BAR.SYNCs on JointSpec U=4")
+
+        # 4) Sarathi 2-wave mixed prefill+decode (slot 0: K=9, slot 1: K=10, slot 2: K=1)
+        #    wave 0 (b={8,8,1}) -> wave 1 (b={1,2}) verified 0-ULP vs v1 on slot 1 & slot 2
+        rng_s = random.Random(705)
+        b_tot_s = 20
+        x_s = bytes(_rand_f16_bytes(rng_s, b_tot_s * D_MODEL, 0.3))
+        qkv_s = bytes(_rand_f32_bytes(rng_s, b_tot_s * D_MODEL, 0.4))
+        z_s = bytes(_rand_f32_bytes(rng_s, b_tot_s * D_V_TOT, 0.5))
+        init_s = []
+        for _ in range(3):
+            c0 = bytes(_rand_f32_bytes(rng_s, 3 * D_MODEL, 0.25))
+            c1 = bytes(_rand_f32_bytes(rng_s, 3 * D_MODEL, 0.25))
+            ssm = bytearray(SSM_ST_B)
+            ssm[SSM_HEAD_B : 2 * SSM_HEAD_B] = _rand_f32_bytes(rng_s, D_K * D_V, 0.15)
+            init_s.append((c0, c1, bytes(ssm)))
+
+        def _run_sarathi_k(kname: str, smem_sz: int):
+            mem_k, wvas_k = _make_mem_with_weights(self.weights, high_base=0x2_1000_0000)
+            out_k, xk, qkvk, zk = 0x2_2000_0000, 0x2_2100_0000, 0x2_2200_0000, 0x2_2300_0000
+            mem_k.map_region(out_k, bytearray(b_tot_s * D_V_TOT * 2))
+            mem_k.map_region(xk, x_s, readonly=True)
+            mem_k.map_region(qkvk, qkv_s, readonly=True)
+            mem_k.map_region(zk, z_s, readonly=True)
+            sv_k = []
+            for si in range(3):
+                sb = 0x4_0000_0000 + si * 0x0400_0000
+                c0, c1, ssm = init_s[si]
+                mem_k.map_region(sb, bytearray(c0))
+                mem_k.map_region(sb + 0x20000, bytearray(c1))
+                mem_k.map_region(sb + 0x100000, bytearray(ssm))
+                sv_k.append((sb, sb + 0x20000, sb + 0x100000, sb + 0x300000))
+            mem_k.map_region(sv_k[0][3], bytes(_pack_state(8, 2, 0) + _pack_state(1, 2, 1)), readonly=True)
+            mem_k.map_region(sv_k[1][3], bytes(_pack_state(8, 5, 1) + _pack_state(2, 5, 0)), readonly=True)
+            mem_k.map_region(sv_k[2][3], bytes(_pack_state(1, 9, 0)), readonly=True)
+            for dva, entries, ex in (
+                (0x2_3000_0000, [(0, 0, 0, 8), (1, 0, 9, 8), (2, 0, 19, 1)], (1, 2)),
+                (0x2_3001_0000, [(0, 1, 8, 1), (1, 1, 17, 2)], (1,)),
+            ):
+                dbuf = bytearray(len(entries) * DESC_STRIDE)
+                for idx_e, (si, sub_i, toff, bsub) in enumerate(entries):
+                    c0v, c1v, ssmv, stv = sv_k[si]
+                    struct.pack_into(
+                        "<QQQQQQQII", dbuf, idx_e * DESC_STRIDE,
+                        c0v, c1v, ssmv, stv + sub_i * 64, 0, 0, 0, toff, bsub,
+                    )
+                mem_k.map_region(dva, bytes(dbuf), readonly=True)
+                cb0 = struct.pack(
+                    "<QQQQQQQQQQQQII",
+                    out_k, xk, qkvk, zk,
+                    wvas_k["w_alpha"], wvas_k["w_beta"], wvas_k["conv_w_t"],
+                    wvas_k["acoef"], wvas_k["dt"], wvas_k["ssm_norm"],
+                    0, dva, 9, len(entries),
+                )
+                cb = emu_sm70.ConstantMemory()
+                for off in range(0, len(cb0), 4):
+                    cb.write_u32(0x160 + off, struct.unpack_from("<I", cb0, off)[0], bank=0)
+                sim_k = emu_sm70.Sm70Emulator(
+                    self.kernels[kname].code, gmem=mem_k, cbuf=cb,
+                    smem_size=smem_sz, max_steps=1_000_000, check_scoreboard=True,
+                )
+                for idx_e in ex:
+                    _, st_k = sim_k.run_cta(block=(512, 1, 1), ctaid=(1, idx_e, 0))
+                    self.assertEqual(st_k.smem_bank_conflicts, 0)
+            return mem_k, out_k, sv_k
+
+        mk1, ok1, svk1 = _run_sarathi_k("k_gdn_decode_fused_multislot_sm70", 0x4100)
+        mk2, ok2, svk2 = _run_sarathi_k(v2, 0x5100)
+        self.assertEqual(mk1.read_raw(ok1, b_tot_s * D_V_TOT * 2), mk2.read_raw(ok2, b_tot_s * D_V_TOT * 2))
+        for si in (1, 2):
+            self.assertEqual(
+                mk1.read_raw(svk1[si][2] + SSM_HEAD_B, SSM_HEAD_B),
+                mk2.read_raw(svk2[si][2] + SSM_HEAD_B, SSM_HEAD_B),
+            )
+
+        # 5) OOB CTA guards exit cleanly with 0 global accesses
+        mem = emu_sm70.GlobalMemory()
+        cb0 = struct.pack("<QQQQQQQQQQQQII", *([0] * 12), 0, 3)
+        cbuf = emu_sm70.ConstantMemory()
+        for off in range(0, len(cb0), 4):
+            cbuf.write_u32(0x160 + off, struct.unpack_from("<I", cb0, off)[0], bank=0)
+        sim = emu_sm70.Sm70Emulator(
+            self.kernels[v2].code, gmem=mem, cbuf=cbuf, smem_size=0x5100,
+            max_steps=10_000, check_scoreboard=True,
+        )
+        for ctaid in ((0, 3, 0), (15, 7, 0), (24, 0, 0), (31, 2, 0)):
+            _, st = sim.run_cta(block=(512, 1, 1), ctaid=ctaid)
+            self.assertEqual(st.global_loads, 0)
+            self.assertEqual(st.global_stores, 0)
+            self.assertEqual(st.smem_bank_conflicts, 0)
 
 
 if __name__ == "__main__":

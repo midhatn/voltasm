@@ -367,11 +367,12 @@ class TestK8v4AttnMultislotSm70(unittest.TestCase):
         self.assertEqual(len(prefix) // 16, PREFIX_208_SLOTS)
         self.assertEqual(hashlib.sha256(prefix).hexdigest(), PREFIX_208_SHA256)
 
-        # Tail-only registration: the 2 new kernels start at exact byte offset PREFIX_208_BYTES
+        # Tail-only registration: the 2 K8V4 MS kernels sit at exact byte offset PREFIX_208_BYTES
         entries = audit_sass_sm70.kernel_entries(OBJ_PATH)
-        self.assertEqual(entries[-2][0], PREFIX_208_BYTES)
-        self.assertEqual(entries[-2][1], K8V4_MS_KERNELS[0])
-        self.assertEqual(entries[-1][1], K8V4_MS_KERNELS[1])
+        self.assertGreaterEqual(len(entries), 210)
+        self.assertEqual(entries[208][0], PREFIX_208_BYTES)
+        self.assertEqual(entries[208][1], K8V4_MS_KERNELS[0])
+        self.assertEqual(entries[209][1], K8V4_MS_KERNELS[1])
 
         specs = [
             # (name, qmd_regs, smem_lim, max_loop_slots, max_total_slots)

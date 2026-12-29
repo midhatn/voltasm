@@ -494,9 +494,9 @@ class TestSpecSassLegalNative(unittest.TestCase):
             if code != SSV_OK
         ]
         self.assertEqual(fails, [], f"false rejects on real kernels: {fails[:10]}")
-        self.assertEqual(len(self.kernels), 211)
-        self.assertEqual(total_slots, 112784)
-        self.assertLess(dt, 0.5, f"211-kernel verify too slow: {dt:.3f}s")
+        self.assertEqual(len(self.kernels), 212)
+        self.assertEqual(total_slots, 113536)
+        self.assertLess(dt, 0.5, f"212-kernel verify too slow: {dt:.3f}s")
 
     def test_03_all_169_sm70_forms_decode(self):
         import isa
