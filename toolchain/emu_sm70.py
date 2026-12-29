@@ -266,6 +266,401 @@ def _f32_add_rnd(a: float, b: float, rnd: int) -> int:
     return _f64_to_f32_rnd(s, rnd)
 
 
+_MATH_FMA = getattr(math, "fma", None)
+
+
+def _ieee_fma_bits(
+    a_bits: int,
+    b_bits: int,
+    c_bits: int,
+    *,
+    exp_bits: int,
+    frac_bits: int,
+    bias: int,
+    canonical_nan: int,
+) -> int:
+    """Exact single-rounded IEEE-754 RNE fused multiply-add (a*b + c) on raw bits."""
+    sign_shift = exp_bits + frac_bits
+    exp_max = (1 << exp_bits) - 1
+    frac_mask = (1 << frac_bits) - 1
+    implicit_bit = 1 << frac_bits
+    min_exp = 1 - bias
+    max_exp = bias
+    p = frac_bits + 1
+
+    sa = (a_bits >> sign_shift) & 1
+    ea = (a_bits >> frac_bits) & exp_max
+    fa = a_bits & frac_mask
+    sb = (b_bits >> sign_shift) & 1
+    eb = (b_bits >> frac_bits) & exp_max
+    fb = b_bits & frac_mask
+    sc = (c_bits >> sign_shift) & 1
+    ec = (c_bits >> frac_bits) & exp_max
+    fc = c_bits & frac_mask
+
+    if (ea == exp_max and fa != 0) or (eb == exp_max and fb != 0) or (ec == exp_max and fc != 0):
+        return canonical_nan
+
+    a_inf = ea == exp_max
+    b_inf = eb == exp_max
+    c_inf = ec == exp_max
+    a_zero = ea == 0 and fa == 0
+    b_zero = eb == 0 and fb == 0
+    c_zero = ec == 0 and fc == 0
+    p_sign = sa ^ sb
+
+    if (a_inf and b_zero) or (b_inf and a_zero):
+        return canonical_nan
+    if a_inf or b_inf:
+        if c_inf and p_sign != sc:
+            return canonical_nan
+        return (p_sign << sign_shift) | (exp_max << frac_bits)
+    if c_inf:
+        return (sc << sign_shift) | (exp_max << frac_bits)
+
+    if a_zero or b_zero:
+        if c_zero:
+            return (p_sign & sc) << sign_shift
+        return c_bits & ((1 << (sign_shift + 1)) - 1)
+
+    sub_lsb_exp = min_exp - frac_bits
+    if ea == 0:
+        ma, xa = fa, sub_lsb_exp
+    else:
+        ma, xa = implicit_bit | fa, (ea - bias) - frac_bits
+    if eb == 0:
+        mb, xb = fb, sub_lsb_exp
+    else:
+        mb, xb = implicit_bit | fb, (eb - bias) - frac_bits
+
+    mp = ma * mb
+    xp = xa + xb
+
+    if c_zero:
+        out_sign = p_sign
+        mag = mp
+        e_lsb = xp
+    else:
+        if ec == 0:
+            mc, xc = fc, sub_lsb_exp
+        else:
+            mc, xc = implicit_bit | fc, (ec - bias) - frac_bits
+        if xc >= xp:
+            signed_sum = (-mp if p_sign else mp) + ((-mc if sc else mc) << (xc - xp))
+            e_lsb = xp
+        else:
+            signed_sum = ((-mp if p_sign else mp) << (xp - xc)) + (-mc if sc else mc)
+            e_lsb = xc
+        if signed_sum == 0:
+            return 0
+        out_sign = 1 if signed_sum < 0 else 0
+        mag = -signed_sum if out_sign else signed_sum
+
+    bl = mag.bit_length()
+    exp = e_lsb + bl - 1
+
+    if exp > max_exp:
+        return (out_sign << sign_shift) | (exp_max << frac_bits)
+
+    if exp < min_exp:
+        rshift = sub_lsb_exp - e_lsb
+        if rshift <= 0:
+            q = mag << (-rshift)
+        elif rshift > bl:
+            q = 0
+        else:
+            q = mag >> rshift
+            rem = mag & ((1 << rshift) - 1)
+            half = 1 << (rshift - 1)
+            if rem > half or (rem == half and (q & 1)):
+                q += 1
+        return (out_sign << sign_shift) | q
+
+    rshift = bl - p
+    if rshift <= 0:
+        sig = mag << (-rshift)
+    else:
+        sig = mag >> rshift
+        rem = mag & ((1 << rshift) - 1)
+        half = 1 << (rshift - 1)
+        if rem > half or (rem == half and (sig & 1)):
+            sig += 1
+            if sig == (1 << p):
+                sig >>= 1
+                exp += 1
+    if exp > max_exp:
+        return (out_sign << sign_shift) | (exp_max << frac_bits)
+    return (out_sign << sign_shift) | ((exp + bias) << frac_bits) | (sig & frac_mask)
+
+
+def _f64_fma_u64(a_u: int, b_u: int, c_u: int) -> int:
+    """True single-rounded IEEE-754 binary64 FMA (uses math.fma on Python 3.13+)."""
+    a_u &= 0xFFFFFFFFFFFFFFFF
+    b_u &= 0xFFFFFFFFFFFFFFFF
+    c_u &= 0xFFFFFFFFFFFFFFFF
+    if _MATH_FMA is not None:
+        a = struct.unpack("<d", struct.pack("<Q", a_u))[0]
+        b = struct.unpack("<d", struct.pack("<Q", b_u))[0]
+        c = struct.unpack("<d", struct.pack("<Q", c_u))[0]
+        if math.isfinite(a) and math.isfinite(b) and math.isfinite(c):
+            try:
+                res = _MATH_FMA(a, b, c)
+                return struct.unpack("<Q", struct.pack("<d", res))[0]
+            except (OverflowError, ValueError):
+                pass
+    return _ieee_fma_bits(
+        a_u, b_u, c_u,
+        exp_bits=11, frac_bits=52, bias=1023, canonical_nan=0x7FF8000000000000,
+    )
+
+
+def _f32_fma_u32(a_u: int, b_u: int, c_u: int) -> int:
+    """True single-rounded IEEE-754 binary32 FMA (no FP64 double-rounding)."""
+    return _ieee_fma_bits(
+        a_u & 0xFFFFFFFF, b_u & 0xFFFFFFFF, c_u & 0xFFFFFFFF,
+        exp_bits=8, frac_bits=23, bias=127, canonical_nan=0x7FC00000,
+    )
+
+
+def _f16_fma_u16(a_u: int, b_u: int, c_u: int) -> int:
+    """True single-rounded IEEE-754 binary16 FMA (non-FTZ, exact sticky bits)."""
+    return _ieee_fma_bits(
+        a_u & 0xFFFF, b_u & 0xFFFF, c_u & 0xFFFF,
+        exp_bits=5, frac_bits=10, bias=15, canonical_nan=0x7E00,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Bit-Accurate Volta V100 (SM70) HMMA.884 Tensor Core Inner Product
+# ---------------------------------------------------------------------------
+# Hardware model following Khattak & Mikaitis (ACM TACO, 2026):
+#   - Block FMA size N_FMA = 4 with early inclusion of accumulator c (5-term sum)
+#   - Denormalized partial products aligned to (2, 23, 0): 2 integer bits,
+#     23 fractional bits, n_eab = 0 extra alignment bits, 28-bit accumulator
+#   - Alignment shift truncates toward zero with no sticky bits
+#   - Subnormal inputs and outputs preserved (non-FTZ)
+#   - Final rounding: truncation (RZ) for FP32 output; RNE on all surviving
+#     grid bits with alignment exponent floor -19 for FP16 output
+#   - Exceptional values: NaN takes precedence over +/-Inf; 0*Inf and +Inf-Inf -> NaN
+
+
+def _u16_to_f32_bits_exact(h: int) -> int:
+    """Losslessly widen raw IEEE-754 binary16 bits to raw binary32 bits."""
+    h &= 0xFFFF
+    s = (h >> 15) & 1
+    e = (h >> 10) & 0x1F
+    f = h & 0x3FF
+    if e == 31:
+        return 0x7FC00000 if f else ((s << 31) | 0x7F800000)
+    if e == 0:
+        if f == 0:
+            return s << 31
+        bl = f.bit_length()
+        return (s << 31) | ((bl + 102) << 23) | ((f << (24 - bl)) & 0x7FFFFF)
+    return (s << 31) | ((e + 112) << 23) | (f << 13)
+
+
+def _hmma_v100_dot4(
+    a_u16: Sequence[int],
+    b_u16: Sequence[int],
+    c_raw: int,
+    *,
+    out_f16: bool,
+    c_is_f16: bool = False,
+    preserve_neg_zero: bool = False,
+) -> int:
+    """Bit-accurate V100 SM70 HMMA.884 4-term inner product + c.
+
+    When c_is_f16=True (HMMA.884.F32.F16 and HMMA.884.F16.F16), c_raw is raw
+    binary16 bits and subnormal FP16 c enters denormalized at exp=-14,
+    sig=fc<<13 (verified on live Tesla V100-SXM2-16GB silicon).
+    Signed-zero note: live Tesla V100-SXM2-16GB silicon canonicalizes all zero
+    HMMA.884 outputs to +0.0 (preserve_neg_zero=False, default).
+    """
+    has_nan = False
+    has_pos_inf = False
+    has_neg_inf = False
+    all_neg_zero = True
+    terms: List[Tuple[int, int, int]] = []
+
+    for i in range(4):
+        a_u = a_u16[i] & 0xFFFF
+        b_u = b_u16[i] & 0xFFFF
+        sa = a_u >> 15
+        ea = (a_u >> 10) & 0x1F
+        fa = a_u & 0x3FF
+        sb = b_u >> 15
+        eb = (b_u >> 10) & 0x1F
+        fb = b_u & 0x3FF
+
+        if (ea == 31 and fa != 0) or (eb == 31 and fb != 0):
+            has_nan = True
+            continue
+        a_zero = ea == 0 and fa == 0
+        b_zero = eb == 0 and fb == 0
+        if ea == 31 or eb == 31:
+            if a_zero or b_zero:
+                has_nan = True
+            elif sa ^ sb:
+                has_neg_inf = True
+            else:
+                has_pos_inf = True
+            continue
+        if a_zero or b_zero:
+            all_neg_zero &= bool(sa ^ sb)
+            continue
+
+        all_neg_zero = False
+        if ea == 0:
+            exp_a, sig_a = -14, fa
+        else:
+            exp_a, sig_a = ea - 15, 0x400 | fa
+        if eb == 0:
+            exp_b, sig_b = -14, fb
+        else:
+            exp_b, sig_b = eb - 15, 0x400 | fb
+        # Keep product denormalized: 20 fractional bits shifted left 3 -> (2, 23, 0).
+        terms.append((sa ^ sb, exp_a + exp_b, (sig_a * sig_b) << 3))
+
+    if c_is_f16:
+        c_u16 = c_raw & 0xFFFF
+        sc = c_u16 >> 15
+        ec = (c_u16 >> 10) & 0x1F
+        fc = c_u16 & 0x3FF
+        if ec == 31:
+            if fc != 0:
+                has_nan = True
+            elif sc:
+                has_neg_inf = True
+            else:
+                has_pos_inf = True
+        elif ec != 0 or fc != 0:
+            all_neg_zero = False
+            if ec == 0:
+                # V100 keeps subnormal FP16 c denormalized at exp=-14 on the 23-frac-bit grid.
+                terms.append((sc, -14, fc << 13))
+            else:
+                terms.append((sc, ec - 15, (0x400 | fc) << 13))
+        else:
+            all_neg_zero &= bool(sc)
+    else:
+        c_u32 = c_raw & 0xFFFFFFFF
+        sc = c_u32 >> 31
+        ec = (c_u32 >> 23) & 0xFF
+        fc = c_u32 & 0x7FFFFF
+        if ec == 255:
+            if fc != 0:
+                has_nan = True
+            elif sc:
+                has_neg_inf = True
+            else:
+                has_pos_inf = True
+        elif ec != 0 or fc != 0:
+            all_neg_zero = False
+            if ec == 0:
+                terms.append((sc, -126, fc))
+            else:
+                terms.append((sc, ec - 127, 0x800000 | fc))
+        else:
+            all_neg_zero &= bool(sc)
+
+    if has_nan or (has_pos_inf and has_neg_inf):
+        return 0x7E00 if out_f16 else 0x7FC00000
+    if has_pos_inf:
+        return 0x7C00 if out_f16 else 0x7F800000
+    if has_neg_inf:
+        return 0xFC00 if out_f16 else 0xFF800000
+    if not terms:
+        if preserve_neg_zero and all_neg_zero:
+            return 0x8000 if out_f16 else 0x80000000
+        return 0
+
+    max_exp = max(t[1] for t in terms)
+    if out_f16 and max_exp < -19:
+        max_exp = -19
+
+    acc = 0
+    for sign, exp, sig in terms:
+        shift = max_exp - exp
+        aligned = (sig >> shift) if shift < 32 else 0
+        acc += -aligned if sign else aligned
+
+    if acc == 0:
+        return 0
+
+    out_sign = 1 if acc < 0 else 0
+    mag = -acc if out_sign else acc
+    bl = mag.bit_length()
+    dexp = max_exp + bl - 24
+
+    if not out_f16:
+        # FP32 output: truncation toward zero (RZ) after normalization.
+        if dexp > 127:
+            return (out_sign << 31) | 0x7F800000
+        if dexp < -126:
+            shift = -(max_exp + 126)
+            frac = (mag >> shift) if shift >= 0 else (mag << (-shift))
+            if frac == 0:
+                return (out_sign << 31) if (preserve_neg_zero and out_sign) else 0
+            return (out_sign << 31) | frac
+        sig24 = (mag >> (bl - 24)) if bl >= 24 else (mag << (24 - bl))
+        return (out_sign << 31) | ((dexp + 127) << 23) | (sig24 & 0x7FFFFF)
+
+    # FP16 output: round-to-nearest-even (RNE) over all surviving grid bits.
+    if dexp < -14:
+        rshift = -1 - max_exp
+        if rshift <= 0:
+            q = mag << (-rshift)
+        else:
+            q = mag >> rshift
+            rem = mag & ((1 << rshift) - 1)
+            half = 1 << (rshift - 1)
+            if rem > half or (rem == half and (q & 1)):
+                q += 1
+        if q == 0:
+            return (out_sign << 15) if (preserve_neg_zero and out_sign) else 0
+        if q >= 0x400:
+            return (out_sign << 15) | 0x0400
+        return (out_sign << 15) | q
+
+    rshift = bl - 11
+    if rshift <= 0:
+        sig11 = mag << (-rshift)
+    else:
+        sig11 = mag >> rshift
+        rem = mag & ((1 << rshift) - 1)
+        half = 1 << (rshift - 1)
+        if rem > half or (rem == half and (sig11 & 1)):
+            sig11 += 1
+            if sig11 == 0x800:
+                sig11 >>= 1
+                dexp += 1
+    if dexp > 15:
+        return (out_sign << 15) | 0x7C00
+    return (out_sign << 15) | ((dexp + 15) << 10) | (sig11 & 0x3FF)
+
+
+def hmma_v100_dot4_f32(
+    a_u16: Sequence[int], b_u16: Sequence[int], c_u32: int
+) -> int:
+    """Bit-accurate V100 HMMA.884.F32.F32 4-term FP16 dot product + FP32 c -> FP32 bits."""
+    return _hmma_v100_dot4(a_u16, b_u16, c_u32, out_f16=False, c_is_f16=False)
+
+
+def hmma_v100_dot4_f32_f16(
+    a_u16: Sequence[int], b_u16: Sequence[int], c_u16: int
+) -> int:
+    """Bit-accurate V100 HMMA.884.F32.F16 4-term FP16 dot product + FP16 c -> FP32 bits."""
+    return _hmma_v100_dot4(a_u16, b_u16, c_u16, out_f16=False, c_is_f16=True)
+
+
+def hmma_v100_dot4_f16(
+    a_u16: Sequence[int], b_u16: Sequence[int], c_u16: int
+) -> int:
+    """Bit-accurate V100 HMMA.884.F16.F16 4-term FP16 dot product + FP16 c -> FP16 bits."""
+    return _hmma_v100_dot4(a_u16, b_u16, c_u16, out_f16=True, c_is_f16=True)
+
+
 # ---------------------------------------------------------------------------
 # Pure-Python ELF64 .o .rodata Kernel Extractor (Zero Subprocesses)
 # ---------------------------------------------------------------------------
@@ -655,17 +1050,23 @@ def decode_word(word: int, pc: int) -> DecodedInstr:
         hi = word >> 64
         a_col = (hi >> 9) & 1
         b_col = (hi >> 10) & 1
-        c_f32 = (hi >> 12) & 1
-        d_f32 = (hi >> 14) & 1
+        d_f32 = (hi >> 12) & 1
+        c_f32 = (hi >> 14) & 1
         step = (hi >> 15) & 3
-        if c_f32 != d_f32:
-            raise DecodeError(f"pc={pc:#x}: unsupported mixed HMMA.884 accum c={c_f32} d={d_f32}")
+        # Verified against CUDA 12.6 ptxas -arch=sm_70 and nvdisasm -b SM70:
+        #   hi[12]=d_f32, hi[14]=c_f32 (hi[13]=.SATFINITE).
+        #   Valid SM70 forms: F16.F16 (d=0,c=0, STEP0..1), F32.F16 (d=1,c=0, STEP0..3),
+        #   and F32.F32 (d=1,c=1, STEP0..3). F16.F32 (d=0,c=1) is illegal on SM70.
+        if c_f32 and not d_f32:
+            raise DecodeError(
+                f"pc={pc:#x}: illegal SM70 HMMA.884.F16.F32 encoding (d_f32=0, c_f32=1)"
+            )
         if not d_f32 and step >= 2:
             raise DecodeError(f"pc={pc:#x}: invalid HMMA.884.F16.F16 step {step}")
         return DecodedInstr(
             pc, word, "HMMA.884", guard, guard_inv, dst=dst,
             srcs=(_reg_opnd(word, 24), _reg_opnd(word, 32), _reg_opnd(word, 64)),
-            imm_a=step, imm_b=(a_col | (b_col << 1)), imm_c=d_f32, ctrl=ctrl,
+            imm_a=step, imm_b=(a_col | (b_col << 1)), imm_c=(d_f32 | (c_f32 << 1)), ctrl=ctrl,
         )
 
     # --- Memory Operations: LDG, STG, LDS, STS, LDC, ATOMG ---
@@ -1354,10 +1755,16 @@ class Sm70Emulator:
             return self.cbuf.read_u32(opnd.reg, opnd.imm, ctx)
         raise DecodeError(f"{ctx}: empty operand")
 
-    def _eval_f32(self, lane: _Lane, opnd: Operand, ctx: str) -> float:
+    def _eval_f32_bits(self, lane: _Lane, opnd: Operand, ctx: str) -> int:
         bits = self._eval_u32(lane, opnd, ctx)
-        val = u32_to_f32(bits)
-        return _apply_f32_mod(val, opnd.neg, opnd.abs)
+        if opnd.abs:
+            bits &= 0x7FFFFFFF
+        if opnd.neg:
+            bits ^= 0x80000000
+        return bits
+
+    def _eval_f32(self, lane: _Lane, opnd: Operand, ctx: str) -> float:
+        return u32_to_f32(self._eval_f32_bits(lane, opnd, ctx))
 
     # --- Quadpair HMMA.884 Tensor Core Semantics ---
 
@@ -1377,11 +1784,12 @@ class Sm70Emulator:
         step = ins.imm_a
         a_col = bool(ins.imm_b & 1)
         b_col = bool(ins.imm_b & 2)
-        acc_f32 = bool(ins.imm_c)
+        d_f32 = bool(ins.imm_c & 1)
+        c_f32 = bool(ins.imm_c & 2)
 
         active_set = {l.lane_id for l in group}
-        lane_a: Dict[int, Tuple[float, float, float, float]] = {}
-        lane_b: Dict[int, Tuple[float, float, float, float]] = {}
+        lane_a: Dict[int, Tuple[int, int, int, int]] = {}
+        lane_b: Dict[int, Tuple[int, int, int, int]] = {}
         lane_c: Dict[int, Tuple[int, int]] = {}
         for l in group:
             if a_reg == REG_RZ:
@@ -1395,12 +1803,12 @@ class Sm70Emulator:
                 rb0 = self._read_r(l, b_reg, ctx)
                 rb1 = self._read_r(l, b_reg + 1, ctx)
             lane_a[l.lane_id] = (
-                u16_to_f32(ra0 & 0xFFFF), u16_to_f32(ra0 >> 16),
-                u16_to_f32(ra1 & 0xFFFF), u16_to_f32(ra1 >> 16),
+                ra0 & 0xFFFF, ra0 >> 16,
+                ra1 & 0xFFFF, ra1 >> 16,
             )
             lane_b[l.lane_id] = (
-                u16_to_f32(rb0 & 0xFFFF), u16_to_f32(rb0 >> 16),
-                u16_to_f32(rb1 & 0xFFFF), u16_to_f32(rb1 >> 16),
+                rb0 & 0xFFFF, rb0 >> 16,
+                rb1 & 0xFFFF, rb1 >> 16,
             )
             if c_reg == REG_RZ:
                 lane_c[l.lane_id] = (0, 0)
@@ -1421,8 +1829,11 @@ class Sm70Emulator:
                     f"(only {len(present)}/8 lanes active)"
                 )
 
-            mat_a = [[0.0] * 4 for _ in range(8)]
-            mat_b = [[0.0] * 8 for _ in range(4)]
+            if d_reg == REG_RZ:
+                continue
+
+            mat_a = [[0] * 4 for _ in range(8)]
+            mat_b_t = [[0] * 4 for _ in range(8)]
             for t, lid in enumerate(qp_lanes):
                 av = lane_a[lid]
                 bv = lane_b[lid]
@@ -1436,45 +1847,48 @@ class Sm70Emulator:
                         mat_a[m0 + v][k] = av[v]
                 if b_col:
                     for k in range(4):
-                        mat_b[k][t] = bv[k]
+                        mat_b_t[t][k] = bv[k]
                 else:
                     n0 = (t >> 2) * 4
                     k = t & 3
                     for v in range(4):
-                        mat_b[k][n0 + v] = bv[v]
+                        mat_b_t[n0 + v][k] = bv[v]
 
-            dot = [
-                [
-                    mat_a[m][0] * mat_b[0][n]
-                    + mat_a[m][1] * mat_b[1][n]
-                    + mat_a[m][2] * mat_b[2][n]
-                    + mat_a[m][3] * mat_b[3][n]
-                    for n in range(8)
-                ]
-                for m in range(8)
-            ]
+            mat_c: Optional[List[Tuple[int, int, int, int]]] = None
+            if d_f32 and not c_f32:
+                # HMMA.884.F32.F16: Rc:Rc+1 carries the .f16 C fragment layout (PTX ISA
+                # Fig. 53: thread t holds row t, cols 0..3 in STEP0..1 / cols 4..7 in STEP2..3).
+                mat_c = []
+                for lid in qp_lanes:
+                    lc0, lc1 = lane_c[lid]
+                    mat_c.append((lc0 & 0xFFFF, lc0 >> 16, lc1 & 0xFFFF, lc1 >> 16))
 
             for t, lid in enumerate(qp_lanes):
                 lane = warp.lanes[lid]
                 c0, c1 = lane_c[lid]
-                if acc_f32:
+                if d_f32:
                     m = (t & 1) + ((step & 1) * 2) + ((t >> 2) * 4)
-                    n0 = (t & 2) + ((step >> 1) * 4)
-                    out0 = f32_to_u32(u32_to_f32(c0) + dot[m][n0])
-                    out1 = f32_to_u32(u32_to_f32(c1) + dot[m][n0 + 1])
-                    if d_reg != REG_RZ:
-                        self._write_r(lane, d_reg, out0)
-                        self._write_r(lane, d_reg + 1, out1)
+                    n_sub = t & 2
+                    n0 = n_sub + ((step >> 1) * 4)
+                    row_a = mat_a[m]
+                    if c_f32:
+                        out0 = hmma_v100_dot4_f32(row_a, mat_b_t[n0], c0)
+                        out1 = hmma_v100_dot4_f32(row_a, mat_b_t[n0 + 1], c1)
+                    else:
+                        assert mat_c is not None
+                        out0 = hmma_v100_dot4_f32_f16(row_a, mat_b_t[n0], mat_c[m][n_sub])
+                        out1 = hmma_v100_dot4_f32_f16(row_a, mat_b_t[n0 + 1], mat_c[m][n_sub + 1])
+                    self._write_r(lane, d_reg, out0)
+                    self._write_r(lane, d_reg + 1, out1)
                 else:
-                    m = t
+                    row_a = mat_a[t]
                     n0 = step * 4
-                    d0 = f32_to_u16(u16_to_f32(c0 & 0xFFFF) + dot[m][n0])
-                    d1 = f32_to_u16(u16_to_f32(c0 >> 16) + dot[m][n0 + 1])
-                    d2 = f32_to_u16(u16_to_f32(c1 & 0xFFFF) + dot[m][n0 + 2])
-                    d3 = f32_to_u16(u16_to_f32(c1 >> 16) + dot[m][n0 + 3])
-                    if d_reg != REG_RZ:
-                        self._write_r(lane, d_reg, d0 | (d1 << 16))
-                        self._write_r(lane, d_reg + 1, d2 | (d3 << 16))
+                    d0 = hmma_v100_dot4_f16(row_a, mat_b_t[n0], c0 & 0xFFFF)
+                    d1 = hmma_v100_dot4_f16(row_a, mat_b_t[n0 + 1], c0 >> 16)
+                    d2 = hmma_v100_dot4_f16(row_a, mat_b_t[n0 + 2], c1 & 0xFFFF)
+                    d3 = hmma_v100_dot4_f16(row_a, mat_b_t[n0 + 3], c1 >> 16)
+                    self._write_r(lane, d_reg, d0 | (d1 << 16))
+                    self._write_r(lane, d_reg + 1, d2 | (d3 << 16))
         stats.hmma_steps += 1
 
     # --- Convergence & Single Warp Step ---
@@ -2434,13 +2848,16 @@ class Sm70Emulator:
             return
 
         if op == "FFMA":
-            a = self._eval_f32(l, ins.srcs[0], ctx)
-            b = self._eval_f32(l, ins.srcs[1], ctx)
-            c = self._eval_f32(l, ins.srcs[2], ctx)
-            fv = a * b + c
-            if ins.imm_a:  # .SAT
-                fv = 0.0 if (math.isnan(fv) or fv < 0.0) else (1.0 if fv > 1.0 else fv)
-            self._write_r(l, ins.dst, f32_to_u32(fv))
+            a_u = self._eval_f32_bits(l, ins.srcs[0], ctx)
+            b_u = self._eval_f32_bits(l, ins.srcs[1], ctx)
+            c_u = self._eval_f32_bits(l, ins.srcs[2], ctx)
+            out_u = _f32_fma_u32(a_u, b_u, c_u)
+            if ins.imm_a:  # .SAT -> clamp to [+0.0, +1.0], NaN & -0.0 -> +0.0
+                if ((out_u & 0x7FFFFFFF) > 0x7F800000) or (out_u & 0x80000000):
+                    out_u = 0
+                elif out_u > 0x3F800000:
+                    out_u = 0x3F800000
+            self._write_r(l, ins.dst, out_u)
             l.pc += 16
             return
 
@@ -2489,6 +2906,45 @@ class Sm70Emulator:
             return
 
         if op in ("HADD2.F32", "HADD2", "HMUL2", "HFMA2"):
+            a_u = self._eval_u32(l, ins.srcs[0], ctx)
+            b_u = self._eval_u32(l, ins.srcs[1], ctx)
+            sat = bool(ins.imm_c & 1)
+            if op == "HFMA2":
+                def _unpack_h2_u16(u: int, swiz: int, opnd: Operand) -> Tuple[int, int]:
+                    h0, h1 = u & 0xFFFF, (u >> 16) & 0xFFFF
+                    if swiz == 2:  # .H0_H0
+                        x0, x1 = h0, h0
+                    elif swiz == 3:  # .H1_H1
+                        x0, x1 = h1, h1
+                    else:  # 0 = .F16x2 packed
+                        x0, x1 = h0, h1
+                    if opnd.abs:
+                        x0 &= 0x7FFF
+                        x1 &= 0x7FFF
+                    if opnd.neg:
+                        x0 ^= 0x8000
+                        x1 ^= 0x8000
+                    return x0, x1
+
+                a0_u, a1_u = _unpack_h2_u16(a_u, ins.imm_a, ins.srcs[0])
+                b0_u, b1_u = _unpack_h2_u16(b_u, ins.imm_b, ins.srcs[1])
+                c_u = self._eval_u32(l, ins.srcs[2], ctx)
+                c0_u, c1_u = _unpack_h2_u16(c_u, (ins.imm_c >> 1) & 3, ins.srcs[2])
+                r0 = _f16_fma_u16(a0_u, b0_u, c0_u)
+                r1 = _f16_fma_u16(a1_u, b1_u, c1_u)
+                if sat:  # .SAT -> clamp to [+0.0, +1.0], NaN & -0.0 -> +0.0
+                    if ((r0 & 0x7FFF) > 0x7C00) or (r0 & 0x8000):
+                        r0 = 0
+                    elif r0 > 0x3C00:
+                        r0 = 0x3C00
+                    if ((r1 & 0x7FFF) > 0x7C00) or (r1 & 0x8000):
+                        r1 = 0
+                    elif r1 > 0x3C00:
+                        r1 = 0x3C00
+                self._write_r(l, ins.dst, r0 | (r1 << 16))
+                l.pc += 16
+                return
+
             def _unpack_h2(u: int, swiz: int, opnd: Operand) -> Tuple[float, float]:
                 h0, h1 = u16_to_f32(u & 0xFFFF), u16_to_f32(u >> 16)
                 if swiz == 2:  # .H0_H0
@@ -2499,29 +2955,22 @@ class Sm70Emulator:
                     x0, x1 = h0, h1
                 return _apply_f32_mod(x0, opnd.neg, opnd.abs), _apply_f32_mod(x1, opnd.neg, opnd.abs)
 
-            a_u = self._eval_u32(l, ins.srcs[0], ctx)
-            b_u = self._eval_u32(l, ins.srcs[1], ctx)
             a0, a1 = _unpack_h2(a_u, ins.imm_a, ins.srcs[0])
             b0, b1 = _unpack_h2(b_u, ins.imm_b, ins.srcs[1])
-            sat = bool(ins.imm_c & 1)
             if op == "HADD2.F32":
                 fv = a0 + b0
                 if sat:  # .SAT
-                    fv = 0.0 if (math.isnan(fv) or fv < 0.0) else (1.0 if fv > 1.0 else fv)
+                    fv = 0.0 if (math.isnan(fv) or fv <= 0.0) else (1.0 if fv > 1.0 else fv)
                 self._write_r(l, ins.dst, f32_to_u32(fv))
                 l.pc += 16
                 return
             if op == "HADD2":
                 v0, v1 = a0 + b0, a1 + b1
-            elif op == "HMUL2":
-                v0, v1 = a0 * b0, a1 * b1
             else:
-                c_u = self._eval_u32(l, ins.srcs[2], ctx)
-                c0, c1 = _unpack_h2(c_u, (ins.imm_c >> 1) & 3, ins.srcs[2])
-                v0, v1 = a0 * b0 + c0, a1 * b1 + c1
+                v0, v1 = a0 * b0, a1 * b1
             if sat:  # .SAT
-                v0 = 0.0 if (math.isnan(v0) or v0 < 0.0) else (1.0 if v0 > 1.0 else v0)
-                v1 = 0.0 if (math.isnan(v1) or v1 < 0.0) else (1.0 if v1 > 1.0 else v1)
+                v0 = 0.0 if (math.isnan(v0) or v0 <= 0.0) else (1.0 if v0 > 1.0 else v0)
+                v1 = 0.0 if (math.isnan(v1) or v1 <= 0.0) else (1.0 if v1 > 1.0 else v1)
             self._write_r(l, ins.dst, f32_to_u16(v0) | (f32_to_u16(v1) << 16))
             l.pc += 16
             return
@@ -2631,22 +3080,31 @@ class Sm70Emulator:
         if op in ("DMUL", "DADD", "DFMA"):
             va = self._read_r64(l, ins.srcs[0].reg, ctx)
             vb = self._read_r64(l, ins.srcs[1].reg, ctx)
+            if op == "DFMA":
+                vc = self._read_r64(l, ins.srcs[2].reg, ctx)
+                if ins.srcs[0].abs:
+                    va &= 0x7FFFFFFFFFFFFFFF
+                if ins.srcs[0].neg:
+                    va ^= 0x8000000000000000
+                if ins.srcs[1].abs:
+                    vb &= 0x7FFFFFFFFFFFFFFF
+                if ins.srcs[1].neg:
+                    vb ^= 0x8000000000000000
+                if ins.srcs[2].abs:
+                    vc &= 0x7FFFFFFFFFFFFFFF
+                if ins.srcs[2].neg:
+                    vc ^= 0x8000000000000000
+                out_u64 = _f64_fma_u64(va, vb, vc)
+                self._write_r64(l, ins.dst, out_u64 & 0xFFFFFFFF, (out_u64 >> 32) & 0xFFFFFFFF, ctx)
+                l.pc += 16
+                return
             a = _apply_f64_mod(
                 u64_to_f64(va & 0xFFFFFFFF, va >> 32), ins.srcs[0].neg, ins.srcs[0].abs
             )
             b = _apply_f64_mod(
                 u64_to_f64(vb & 0xFFFFFFFF, vb >> 32), ins.srcs[1].neg, ins.srcs[1].abs
             )
-            if op == "DMUL":
-                out = a * b
-            elif op == "DADD":
-                out = a + b
-            else:
-                vc = self._read_r64(l, ins.srcs[2].reg, ctx)
-                c = _apply_f64_mod(
-                    u64_to_f64(vc & 0xFFFFFFFF, vc >> 32), ins.srcs[2].neg, ins.srcs[2].abs
-                )
-                out = a * b + c
+            out = (a * b) if op == "DMUL" else (a + b)
             lo, hi = f64_to_u64_pair(out)
             self._write_r64(l, ins.dst, lo, hi, ctx)
             l.pc += 16
@@ -2854,4 +3312,7 @@ __all__ = [
     "f32_to_u32",
     "u16_to_f32",
     "f32_to_u16",
+    "hmma_v100_dot4_f32",
+    "hmma_v100_dot4_f32_f16",
+    "hmma_v100_dot4_f16",
 ]

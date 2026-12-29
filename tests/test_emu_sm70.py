@@ -42,9 +42,13 @@ from emu_sm70 import (  # noqa: E402
     Sm70Emulator,
     UninitRegError,
     decode_program,
+    decode_word,
     disassemble_instr,
     f32_to_u16,
     f32_to_u32,
+    hmma_v100_dot4_f16,
+    hmma_v100_dot4_f32,
+    hmma_v100_dot4_f32_f16,
     load_elf_rodata_kernels,
     u16_to_f32,
     u32_to_f32,
@@ -1533,6 +1537,554 @@ class EmulatorInstructionAndSafetyTrapTests(unittest.TestCase):
             )
             with self.assertRaises(MisalignedRegError, msg=asm_line):
                 Sm70Emulator(bad, gmem=gmem, cbuf=cbuf).run_cta(block=(1, 1, 1))
+
+    def test_hmma_884_v100_bit_accurate_numerical_model(self) -> None:
+        """Verify bit-accurate V100 (2, 23, 0) HMMA.884 model (Khattak & Mikaitis, TACO 2026):
+        denormalized partial products, n_eab=0 alignment truncation, early c, N_FMA=4,
+        FP32 RZ vs FP16 RNE, min_exp_limit=-19, subnormals, and NaN/Inf precedence.
+        """
+        from emu_sm70 import _u16_to_f32_bits_exact
+
+        def h(v: float) -> int:
+            return f32_to_u16(v)
+
+        def f(v: float) -> int:
+            return f32_to_u32(v)
+
+        # 0. Exhaustive FP16 -> FP32 lossless widening across all 65,536 encodings.
+        for bits in range(65536):
+            self.assertEqual(_u16_to_f32_bits_exact(bits), f32_to_u32(u16_to_f32(bits)))
+
+        u = 2.0 ** -23  # FP32 unit in last place at 1.0 (G = 2^-23 for V100 n_eab=0)
+
+        # 1. Denormalized partial products (2, 23, 0) vs normalized product & early c:
+        #    1.5 * 1.5 stays denormalized as 10.01_2 * 2^0, keeping 2^-23 terms on grid.
+        self.assertEqual(
+            hmma_v100_dot4_f32([h(1.5), h(2**-12), h(2**-12), 0], [h(1.5), h(2**-11), h(2**-11), 0], 0),
+            f(2.25 + 2.0 * u),
+        )
+        #    1.0 * 2.25 is 01.001_2 * 2^1, shifting 2^-23 off the 23-bit fractional grid.
+        self.assertEqual(
+            hmma_v100_dot4_f32([h(1.0), h(2**-12), h(2**-12), 0], [h(2.25), h(2**-11), h(2**-11), 0], 0),
+            f(2.25),
+        )
+        #    c = 2.25 (normalized exp=1) also shifts 2^-23 off the grid.
+        self.assertEqual(
+            hmma_v100_dot4_f32([h(2**-12), h(2**-12), 0, 0], [h(2**-11), h(2**-11), 0, 0], f(2.25)),
+            f(2.25),
+        )
+
+        # 2. Alignment grid (n_eab=0) and truncation (no sticky bit):
+        self.assertEqual(
+            hmma_v100_dot4_f32([h(2**-12), h(2**-12), 0, 0], [h(2**-11), h(2**-11), 0, 0], f(1.0)),
+            f(1.0 + 2.0 * u),
+        )
+        self.assertEqual(
+            hmma_v100_dot4_f32([h(2**-12), h(2**-12), 0, 0], [h(2**-12), h(2**-12), 0, 0], f(1.0)),
+            f(1.0),
+        )
+        self.assertEqual(
+            hmma_v100_dot4_f32([h(-(2**-12)), 0, 0, 0], [h(2**-12), 0, 0, 0], f(1.0)),
+            f(1.0),
+        )
+
+        # 3. FP32 final rounding is truncation (RZ), symmetric around zero:
+        self.assertEqual(
+            hmma_v100_dot4_f32([h(2**-11), 0, 0, 0], [h(2**-10), 0, 0, 0], f(2.0 - u)),
+            f(2.0 + 2.0 * u),
+        )
+        self.assertEqual(
+            hmma_v100_dot4_f32([h(-(2**-11)), 0, 0, 0], [h(2**-10), 0, 0, 0], f(-(2.0 - u))),
+            f(-(2.0 + 2.0 * u)),
+        )
+
+        # 4. N_FMA = 4 block boundary: same block keeps 2 + 2u; split across 2 blocks truncates to 2.
+        same_blk = hmma_v100_dot4_f32(
+            [h(2**-11), 0, 0, h(2**-12)], [h(2**-11), 0, 0, h(2**-11)], f(2.0 - u)
+        )
+        self.assertEqual(same_blk, f(2.0 + 2.0 * u))
+        blk0 = hmma_v100_dot4_f32([h(2**-11), 0, 0, 0], [h(2**-11), 0, 0, 0], f(2.0 - u))
+        blk1 = hmma_v100_dot4_f32([h(2**-12), 0, 0, 0], [h(2**-11), 0, 0, 0], blk0)
+        self.assertEqual(blk0, f(2.0))
+        self.assertEqual(blk1, f(2.0))
+
+        # 5. Cancellation and non-FTZ subnormals:
+        self.assertEqual(
+            hmma_v100_dot4_f32([h(-1.0), h(2**-12), 0, 0], [h(1.0), h(2**-11), 0, 0], f(1.0)),
+            f(u),
+        )
+        self.assertEqual(
+            hmma_v100_dot4_f32([h(-1.0), h(2**-12), 0, 0], [h(1.0), h(2**-12), 0, 0], f(1.0)),
+            0,
+        )
+        self.assertEqual(hmma_v100_dot4_f32([0x0001, 0, 0, 0], [h(1.0), 0, 0, 0], 0), f(2**-24))
+        self.assertEqual(hmma_v100_dot4_f32([0x0001, 0, 0, 0], [0x0001, 0, 0, 0], 0), f(2**-48))
+        self.assertEqual(hmma_v100_dot4_f32([0, 0, 0, 0], [0, 0, 0, 0], 0x00000001), 0x00000001)
+
+        # 6. FP16 output mode: RNE ties-to-even, overflow, subnormals, and min_exp_limit = -19:
+        self.assertEqual(hmma_v100_dot4_f16([h(2**-5), 0, 0, 0], [h(2**-5), 0, 0, 0], h(1.0)), h(1.0 + 2**-10))
+        self.assertEqual(hmma_v100_dot4_f16([h(2**-6), 0, 0, 0], [h(2**-5), 0, 0, 0], h(1.0)), h(1.0))
+        self.assertEqual(
+            hmma_v100_dot4_f16([h(1.5 * 2**-5), 0, 0, 0], [h(2**-5), 0, 0, 0], h(1.0)),
+            h(1.0 + 2**-9),
+        )
+        self.assertEqual(
+            hmma_v100_dot4_f16([h(-1.5 * 2**-5), 0, 0, 0], [h(2**-5), 0, 0, 0], h(-1.0)),
+            h(-(1.0 + 2**-9)),
+        )
+        self.assertEqual(hmma_v100_dot4_f16([h(4.0), 0, 0, 0], [h(4.0), 0, 0, 0], h(65504.0)), 0x7C00)
+        self.assertEqual(hmma_v100_dot4_f16([h(4.0), 0, 0, 0], [h(2.0), 0, 0, 0], h(65504.0)), h(65504.0))
+        self.assertEqual(hmma_v100_dot4_f16([h(2**-9), 0, 0, 0], [h(2**-9), 0, 0, 0], 0), h(2**-18))
+        #    min_exp_limit = -19 -> alignment grid floor is 2^(-19 - 23) = 2^-42:
+        #    (A) E_max=-20 clamped to -19 drops 2^-43 -> 2^-20 + 2^-25 tie rounds to even (2^-20).
+        self.assertEqual(
+            hmma_v100_dot4_f16([h(2**-10), h(2**-12), h(2**-21), 0], [h(2**-10), h(2**-13), h(2**-22), 0], 0),
+            h(2**-20),
+        )
+        #    (B) E_max=-19 keeps 2^-42 -> breaks tie upward to 2^-19 + 2^-24.
+        self.assertEqual(
+            hmma_v100_dot4_f16([h(2**-9), h(2**-12), h(2**-21), 0], [h(2**-10), h(2**-13), h(2**-21), 0], 0),
+            h(2**-19 + 2**-24),
+        )
+
+        # 7. Exceptional values (NaN precedence, 0*Inf, +Inf + -Inf):
+        self.assertEqual(hmma_v100_dot4_f32([0x7E00, 0, 0, 0], [h(1.0), 0, 0, 0], 0), 0x7FC00000)
+        self.assertEqual(hmma_v100_dot4_f32([0x7C00, 0, 0, 0], [0, 0, 0, 0], 0), 0x7FC00000)
+        self.assertEqual(hmma_v100_dot4_f32([0x7C00, 0xFC00, 0, 0], [h(1.0), h(1.0), 0, 0], 0), 0x7FC00000)
+        self.assertEqual(hmma_v100_dot4_f32([0x7C00, 0, 0, 0], [h(2.0), 0, 0, 0], 0), 0x7F800000)
+        self.assertEqual(hmma_v100_dot4_f32([0xFC00, 0, 0, 0], [h(1.0), 0, 0, 0], 0x7F800000), 0x7FC00000)
+        self.assertEqual(hmma_v100_dot4_f16([0x7C00, 0, 0, 0], [0, 0, 0, 0], 0), 0x7E00)
+        self.assertEqual(hmma_v100_dot4_f16([0xFC00, 0, 0, 0], [h(1.0), 0, 0, 0], 0), 0xFC00)
+
+        # 8. End-to-end SM70 SASS verification via Sm70Emulator on HMMA.884.F32.F32.STEP0:
+        #    Row 0 computes 1.5*1.5 + 2^-23 + 2^-23 -> 2.25 + 2^-22 (denormalized product),
+        #    Row 1 computes 1.0*2.25 + 2^-23 + 2^-23 -> 2.25 (normalized product).
+        in_a = bytearray(32 * 8)
+        in_b = bytearray(32 * 8)
+        for t in range(8):
+            lid = (t & 3) + (t >> 2) * 16  # qp=0
+            if t == 0:
+                av = (h(1.5), h(2**-12), h(2**-12), 0)
+                bv = (h(1.5), h(2**-11), h(2**-11), 0)
+            elif t == 1:
+                av = (h(1.0), h(2**-12), h(2**-12), 0)
+                bv = (h(2.25), h(2**-11), h(2**-11), 0)
+            else:
+                av = (0, 0, 0, 0)
+                bv = (0, 0, 0, 0)
+            struct.pack_into("<4H", in_a, lid * 8, *av)
+            struct.pack_into("<4H", in_b, lid * 8, *bv)
+
+        va_a, va_b, va_out = 0x99_0000_0000, 0x99_0010_0000, 0x99_0020_0000
+        gmem = GlobalMemory()
+        gmem.map_region(va_a, bytes(in_a), readonly=True)
+        gmem.map_region(va_b, bytes(in_b), readonly=True)
+        gmem.map_region(va_out, 32 * 8)
+        cbuf = ConstantMemory()
+        cbuf.write_u64(0x160, va_a)
+        cbuf.write_u64(0x168, va_b)
+        cbuf.write_u64(0x170, va_out)
+
+        prog = (
+            codec.assemble(
+                "S2R R0, SR_LANEID | wr=0 stall=4\n"
+                "IMAD.MOV.U32 R2, RZ, RZ, c[0x0][0x160] | stall=2\n"
+                "IMAD.MOV.U32 R3, RZ, RZ, c[0x0][0x164] | stall=2\n"
+                "IMAD.MOV.U32 R4, RZ, RZ, c[0x0][0x168] | stall=2\n"
+                "IMAD.MOV.U32 R5, RZ, RZ, c[0x0][0x16c] | stall=2\n"
+                "IMAD.MOV.U32 R6, RZ, RZ, c[0x0][0x170] | stall=2\n"
+                "IMAD.MOV.U32 R7, RZ, RZ, c[0x0][0x174] | stall=2\n"
+                "IMAD.WIDE.U32 R8, R0, 0x8, R2 | wait=1 stall=6\n"
+                "IMAD.WIDE.U32 R10, R0, 0x8, R4 | stall=6\n"
+                "IMAD.WIDE.U32 R16, R0, 0x8, R6 | stall=6\n"
+                "LDG.E.64.SYS R12, [R8] | wr=0 stall=4\n"
+                "LDG.E.64.SYS R14, [R10] | wr=1 stall=4\n",
+                arch="SM70",
+            )
+            + _w(
+                0x0236 | (7 << 12) | (20 << 16) | (12 << 24) | (14 << 32),
+                0x54FF | (1 << 10) | _ctrl(6, wait=3),
+            )
+            + codec.assemble(
+                "STG.E.64.SYS [R16], R20 | stall=4\n"
+                "EXIT | stall=5\n",
+                arch="SM70",
+            )
+        )
+        Sm70Emulator(prog, gmem=gmem, cbuf=cbuf, check_scoreboard=True).run_cta(block=(32, 1, 1))
+        # Lane 0 (t=0, m=0, n=0..1): d[0][0] = 1.5*1.5 + 2^-23 + 2^-23 -> 2.25 + 2^-22
+        # Lane 1 (t=1, m=1, n=0..1): d[1][1] = 1.0*2.25 + 2^-23 + 2^-23 -> 2.25
+        lane0_d0, _ = struct.unpack_from("<II", gmem.read_raw(va_out, 8), 0)
+        _, lane1_d1 = struct.unpack_from("<II", gmem.read_raw(va_out + 8, 8), 0)
+        self.assertEqual(lane0_d0, f(2.25 + 2.0 * u))
+        self.assertEqual(lane1_d1, f(2.25))
+
+    def test_hmma_884_mixed_precision_f32_f16_and_illegal_f16_f32(self) -> None:
+        """Verify HMMA.884.F32.F16 decode + execution across all 4 layouts and 4 steps,
+        and verify illegal SM70 HMMA.884.F16.F32 (d_f32=0, c_f32=1) raises DecodeError.
+        """
+        from emu_sm70 import _hmma_v100_dot4
+
+        def _enc_hmma_raw(
+            dst: int, ra: int, rb: int, rc: int, step: int,
+            a_col: int, b_col: int, d_f32: int, c_f32: int,
+        ) -> bytes:
+            lo = 0x0236 | (7 << 12) | (dst << 16) | (ra << 24) | (rb << 32)
+            hi = (
+                rc
+                | ((a_col & 1) << 9)
+                | ((b_col & 1) << 10)
+                | ((d_f32 & 1) << 12)
+                | ((c_f32 & 1) << 14)
+                | ((step & 3) << 15)
+                | _ctrl(6)
+            )
+            return _w(lo, hi)
+
+        # 1. Decode round-trip of all valid HMMA.884.F32.F16 STEP0..3 encodings (d_f32=1, c_f32=0)
+        for step in range(4):
+            raw = _enc_hmma_raw(12, 4, 6, 8, step, a_col=0, b_col=1, d_f32=1, c_f32=0)
+            di = decode_word(int.from_bytes(raw, "little"), 0x60)
+            self.assertEqual(di.op, "HMMA.884")
+            self.assertEqual(di.dst, 12)
+            self.assertEqual(di.imm_a, step)
+            self.assertEqual(di.imm_b, 2)  # ROW.COL
+            self.assertEqual(di.imm_c, 1)  # d_f32=1, c_f32=0
+
+        # 2. Illegal SM70 HMMA.884.F16.F32 (d_f32=0, c_f32=1) and F16.F16 STEP2..3 -> DecodeError
+        for step in range(4):
+            bad_f16_f32 = _enc_hmma_raw(12, 4, 6, 8, step, a_col=0, b_col=1, d_f32=0, c_f32=1)
+            with self.assertRaises(DecodeError):
+                decode_word(int.from_bytes(bad_f16_f32, "little"), 0)
+        for step in (2, 3):
+            bad_f16_step = _enc_hmma_raw(12, 4, 6, 8, step, a_col=0, b_col=1, d_f32=0, c_f32=0)
+            with self.assertRaises(DecodeError):
+                decode_word(int.from_bytes(bad_f16_step, "little"), 0)
+
+        # 3. Core _hmma_v100_dot4 decouples c (FP32) and d (FP16) cleanly for analytical models
+        h = f32_to_u16
+        f = f32_to_u32
+        #    FP32 c = 1.0 + 2^-11 (exact FP16 midpoint), plus 2^-20 breaks tie upward -> 1.0 + 2^-10
+        self.assertEqual(
+            _hmma_v100_dot4([h(2**-10), 0, 0, 0], [h(2**-10), 0, 0, 0], f(1.0 + 2**-11), out_f16=True),
+            h(1.0 + 2**-10),
+        )
+        #    HMMA.884.F32.F16 keeps full FP32 RZ output while accepting FP16 c
+        self.assertEqual(
+            hmma_v100_dot4_f32_f16([h(1.5), h(2**-12), h(2**-12), 0], [h(1.5), h(2**-11), h(2**-11), 0], h(0.0)),
+            f(2.25 + 2.0 * (2.0**-23)),
+        )
+
+        # 4. End-to-end SM70 HMMA.884.F32.F16 across all 4 (A, B) layouts and non-symmetric FP16 C
+        mat_a = [[0.25 * ((m * 3 + k + 1) % 7 - 3) for k in range(4)] for m in range(8)]
+        mat_b = [[0.5 * ((k * 5 + n + 2) % 5 - 2) for n in range(8)] for k in range(4)]
+        mat_c_h = [[f32_to_u16(10.0 * m + n + 0.25) for n in range(8)] for m in range(8)]
+
+        for a_col in (0, 1):
+            for b_col in (0, 1):
+                in_a = bytearray(32 * 8)
+                in_b = bytearray(32 * 8)
+                in_c = bytearray(32 * 16)  # 4x .f16x2 regs per thread (PTX ISA Fig. 53)
+                for qp in range(4):
+                    for t in range(8):
+                        lid = qp * 4 + (t & 3) + (t >> 2) * 16
+                        if not a_col:
+                            av = [mat_a[t][k] for k in range(4)]
+                        else:
+                            m0, k = (t >> 2) * 4, t & 3
+                            av = [mat_a[m0 + v][k] for v in range(4)]
+                        if b_col:
+                            bv = [mat_b[k][t] for k in range(4)]
+                        else:
+                            n0, k = (t >> 2) * 4, t & 3
+                            bv = [mat_b[k][n0 + v] for v in range(4)]
+                        struct.pack_into("<4H", in_a, lid * 8, *(f32_to_u16(v) for v in av))
+                        struct.pack_into("<4H", in_b, lid * 8, *(f32_to_u16(v) for v in bv))
+                        struct.pack_into("<8H", in_c, lid * 16, *mat_c_h[t])
+
+                va_a, va_b, va_c, va_out = 0x9A_0000_0000, 0x9A_0010_0000, 0x9A_0020_0000, 0x9A_0030_0000
+                gmem = GlobalMemory()
+                gmem.map_region(va_a, bytes(in_a), readonly=True)
+                gmem.map_region(va_b, bytes(in_b), readonly=True)
+                gmem.map_region(va_c, bytes(in_c), readonly=True)
+                gmem.map_region(va_out, 32 * 32)
+                cbuf = ConstantMemory()
+                cbuf.write_u64(0x160, va_a)
+                cbuf.write_u64(0x168, va_b)
+                cbuf.write_u64(0x170, va_c)
+                cbuf.write_u64(0x178, va_out)
+
+                prog = (
+                    codec.assemble(
+                        "S2R R0, SR_LANEID | wr=0 stall=4\n"
+                        "IMAD.MOV.U32 R2, RZ, RZ, c[0x0][0x160] | stall=2\n"
+                        "IMAD.MOV.U32 R3, RZ, RZ, c[0x0][0x164] | stall=2\n"
+                        "IMAD.MOV.U32 R4, RZ, RZ, c[0x0][0x168] | stall=2\n"
+                        "IMAD.MOV.U32 R5, RZ, RZ, c[0x0][0x16c] | stall=2\n"
+                        "IMAD.MOV.U32 R6, RZ, RZ, c[0x0][0x170] | stall=2\n"
+                        "IMAD.MOV.U32 R7, RZ, RZ, c[0x0][0x174] | stall=2\n"
+                        "IMAD.MOV.U32 R26, RZ, RZ, c[0x0][0x178] | stall=2\n"
+                        "IMAD.MOV.U32 R27, RZ, RZ, c[0x0][0x17c] | stall=2\n"
+                        "IMAD.WIDE.U32 R8, R0, 0x8, R2 | wait=1 stall=6\n"
+                        "IMAD.WIDE.U32 R10, R0, 0x8, R4 | stall=6\n"
+                        "IMAD.WIDE.U32 R28, R0, 0x10, R6 | stall=6\n"
+                        "IMAD.WIDE.U32 R30, R0, 0x20, R26 | stall=6\n"
+                        "LDG.E.64.SYS R12, [R8] | wr=0 stall=4\n"
+                        "LDG.E.64.SYS R14, [R10] | wr=1 stall=4\n"
+                        "LDG.E.128.SYS R16, [R28] | wr=2 stall=4\n"
+                        "NOP | wait=7 stall=1\n",
+                        arch="SM70",
+                    )
+                    # STEP0 & STEP1 share C cols 0..3 in R16:R17; STEP2 & STEP3 share cols 4..7 in R18:R19
+                    + _enc_hmma_raw(20, 12, 14, 16, 0, a_col, b_col, d_f32=1, c_f32=0)
+                    + _enc_hmma_raw(22, 12, 14, 16, 1, a_col, b_col, d_f32=1, c_f32=0)
+                    + _enc_hmma_raw(16, 12, 14, 18, 2, a_col, b_col, d_f32=1, c_f32=0)
+                    + _enc_hmma_raw(18, 12, 14, 18, 3, a_col, b_col, d_f32=1, c_f32=0)
+                    + codec.assemble(
+                        "STG.E.128.SYS [R30+0x0], R20 | stall=4\n"
+                        "STG.E.128.SYS [R30+0x10], R16 | stall=4\n"
+                        "EXIT | stall=5\n",
+                        arch="SM70",
+                    )
+                )
+                Sm70Emulator(prog, gmem=gmem, cbuf=cbuf, check_scoreboard=True).run_cta(block=(32, 1, 1))
+                raw_out = gmem.read_raw(va_out, 32 * 32)
+                for t in range(8):
+                    lid = (t & 3) + (t >> 2) * 16  # qp=0
+                    for step in range(4):
+                        g0, g1 = struct.unpack_from("<II", raw_out, lid * 32 + step * 8)
+                        m = (t & 1) + ((step & 1) * 2) + ((t >> 2) * 4)
+                        n0 = (t & 2) + ((step >> 1) * 4)
+                        a_row = [f32_to_u16(mat_a[m][k]) for k in range(4)]
+                        b_c0 = [f32_to_u16(mat_b[k][n0]) for k in range(4)]
+                        b_c1 = [f32_to_u16(mat_b[k][n0 + 1]) for k in range(4)]
+                        self.assertEqual(g0, hmma_v100_dot4_f32_f16(a_row, b_c0, mat_c_h[m][n0]))
+                        self.assertEqual(g1, hmma_v100_dot4_f32_f16(a_row, b_c1, mat_c_h[m][n0 + 1]))
+
+    def test_hmma_884_two_subnormal_alignment_and_signed_zero_hook(self) -> None:
+        """Verify two-subnormal-product dynamic-range alignment (out_f16=False & True)
+        and the preserve_neg_zero hook in _hmma_v100_dot4.
+        """
+        from emu_sm70 import _hmma_v100_dot4
+
+        h = f32_to_u16
+        f = f32_to_u32
+
+        # 1. Two-subnormal products with out_f16=False (FP32 output):
+        #    Unnormalized subnormal multiplier wire (exp_a=-14, exp_b=-14 -> prod_exp=-28):
+        #    (a) 2^-15 * 2^-15 (2^-30) + 2^-24 * 2^-24 (2^-48) both sit on exp=-28 grid -> exact sum!
+        self.assertEqual(
+            hmma_v100_dot4_f32([0x0200, 0x0001, 0, 0], [0x0200, 0x0001, 0, 0], 0),
+            f(2**-30 + 2**-48),
+        )
+        #    (b) 2^-24 * 2^-24 (exp=-28, sig=8) + c = 2^-47*(1 + 2^-20) (exp=-47):
+        #        max_exp=-28 shifts c right by 19 bits, truncating c's 2^-20 tail -> 1.5 * 2^-47.
+        self.assertEqual(
+            hmma_v100_dot4_f32([0x0001, 0, 0, 0], [0x0001, 0, 0, 0], f(2**-47 * (1.0 + 2**-20))),
+            f(1.5 * 2**-47),
+        )
+        #    (c) 2^-24 * 2^-24 + c = 2^-149 (FP32 min subnormal, shift=98 >= 32 -> truncated to 0)
+        self.assertEqual(
+            hmma_v100_dot4_f32([0x0001, 0, 0, 0], [0x0001, 0, 0, 0], 0x00000001),
+            f(2**-48),
+        )
+
+        # 2. Two-subnormal products with out_f16=True (FP16 output, min_exp_limit=-19 -> 2^-42 grid):
+        #    (a) 2^-20 * 2^-20 = 2^-40 survives on the 2^-42 grid and breaks a 2^-20 + 2^-25 tie upward!
+        self.assertEqual(
+            hmma_v100_dot4_f16([h(2**-10), h(2**-12), 0x0010, 0], [h(2**-10), h(2**-13), 0x0010, 0], 0),
+            h(2**-20 + 2**-24),
+        )
+        #    (b) 2^-22 * 2^-21 = 2^-43 falls below the 2^-42 grid -> truncated; tie rounds to even 2^-20.
+        self.assertEqual(
+            hmma_v100_dot4_f16([h(2**-10), h(2**-12), 0x0004, 0], [h(2**-10), h(2**-13), 0x0008, 0], 0),
+            h(2**-20),
+        )
+        #    (c) 2^-15 * 2^-15 (2^-30) + c = 2^-24 (FP16 min subnormal) -> 2^-24
+        self.assertEqual(
+            hmma_v100_dot4_f16([0x0200, 0, 0, 0], [0x0200, 0, 0, 0], 0x0001),
+            0x0001,
+        )
+
+        # 3. Signed-zero hook (preserve_neg_zero=False default vs True):
+        neg0_h = [0x8000, 0x8000, 0x8000, 0x8000]
+        pos0_h = [0x0000, 0x0000, 0x0000, 0x0000]
+        #    All 5 summands -0.0:
+        self.assertEqual(_hmma_v100_dot4(neg0_h, pos0_h, 0x80000000, out_f16=False, preserve_neg_zero=False), 0)
+        self.assertEqual(_hmma_v100_dot4(neg0_h, pos0_h, 0x80000000, out_f16=False, preserve_neg_zero=True), 0x80000000)
+        self.assertEqual(_hmma_v100_dot4(neg0_h, pos0_h, 0x80000000, out_f16=True, preserve_neg_zero=False), 0)
+        self.assertEqual(_hmma_v100_dot4(neg0_h, pos0_h, 0x80000000, out_f16=True, preserve_neg_zero=True), 0x8000)
+        #    One +0.0 summand breaks all-neg-zero -> +0.0 under both modes:
+        self.assertEqual(_hmma_v100_dot4(pos0_h, pos0_h, 0x80000000, out_f16=False, preserve_neg_zero=True), 0)
+        #    Exact cancellation (-1)*1 + 1 -> +0.0 under both modes:
+        self.assertEqual(_hmma_v100_dot4([h(-1.0), 0, 0, 0], [h(1.0), 0, 0, 0], f(1.0), out_f16=False, preserve_neg_zero=True), 0)
+        #    Negative underflow to zero in FP16 (-2^-15 * 2^-15 = -2^-30 -> q=0):
+        self.assertEqual(_hmma_v100_dot4([0x8200, 0, 0, 0], [0x0200, 0, 0, 0], 0, out_f16=True, preserve_neg_zero=False), 0)
+        self.assertEqual(_hmma_v100_dot4([0x8200, 0, 0, 0], [0x0200, 0, 0, 0], 0, out_f16=True, preserve_neg_zero=True), 0x8000)
+
+        # 4. Live Tesla V100-SXM2-16GB silicon regression vectors for HMMA.884.F32.F16 with
+        #    subnormal FP16 c: V100 keeps subnormal FP16 c denormalized at exp=-14 (sig=fc<<13),
+        #    increasing alignment shift on smaller products instead of normalizing c to -15..-24.
+        v100_f32_f16_subnormal_c = [
+            ([0x0CB6, 0x1433, 0x158E, 0x8C85], [0x84CE, 0x8B77, 0x0728, 0x09CC], 0x831B, 0xB84766CA),
+            ([0x8F49, 0x8B6B, 0x09E5, 0x8DEF], [0x152D, 0x9A92, 0x8A52, 0x03A8], 0x0261, 0x3818B594),
+            ([0x1B33, 0x08CE, 0x8D85, 0x072C], [0x071E, 0x9379, 0x0C01, 0x8FA8], 0x802E, 0xB6305040),
+            ([0x06D6, 0x098A, 0x835D, 0x831F], [0x1327, 0x0D30, 0x9574, 0x870F], 0x01E4, 0x37F3D434),
+            ([0x9BC5, 0x9265, 0x91C7, 0x0B19], [0x0F2F, 0x971F, 0x1AB2, 0x096B], 0x0210, 0x37F26400),
+        ]
+        for a_vec, b_vec, c_h, v100_bits in v100_f32_f16_subnormal_c:
+            self.assertEqual(hmma_v100_dot4_f32_f16(a_vec, b_vec, c_h), v100_bits)
+
+    def test_true_single_rounded_fma_dfma_ffma_and_hfma2(self) -> None:
+        """Verify true single-rounded IEEE-754 FMA for DFMA, FFMA, and HFMA2
+        (double-rounding traps, catastrophic cancellation, sticky bits, signed zeros, NaN/Inf, .SAT).
+        """
+        from emu_sm70 import _f16_fma_u16, _f32_fma_u32, _f64_fma_u64, _ieee_fma_bits
+
+        def d2u(x: float) -> int:
+            return struct.unpack("<Q", struct.pack("<d", x))[0]
+
+        def u2d(u: int) -> float:
+            return struct.unpack("<d", struct.pack("<Q", u))[0]
+
+        # 1. Direct helper checks (testing BOTH _f64_fma_u64 and pure-integer _ieee_fma_bits fallback!)
+        dfma_cases = [
+            # Catastrophic cancellation: (1 + 2^-52)*(1 - 2^-52) - 1 = -2^-104 (unfused gives 0.0!)
+            (d2u(1.0 + 2**-52), d2u(1.0 - 2**-52), d2u(-1.0), d2u(-(2**-104))),
+            # 1 + 2^-53 / low-bit preservation: (1 + 2^-27)^2 - 1 = 2^-26 + 2^-54 (unfused drops 2^-54!)
+            (d2u(1.0 + 2**-27), d2u(1.0 + 2**-27), d2u(-1.0), d2u(2**-26 + 2**-54)),
+            # Exact double-rounding edge: (1 + 2^-52)^2 - (1 + 2^-51) = +2^-104 (unfused gives 0.0!)
+            (d2u(1.0 + 2**-52), d2u(1.0 + 2**-52), d2u(-(1.0 + 2**-51)), d2u(2**-104)),
+            # Intermediate FP64 overflow cancelled by c: 1e308 * 2.0 - 1e308 = 1e308
+            (d2u(1e308), d2u(2.0), d2u(-1e308), d2u(1e308)),
+            # Signed zeros & exact cancellation
+            (0x8000000000000000, d2u(1.0), 0x8000000000000000, 0x8000000000000000),
+            (0x8000000000000000, d2u(1.0), 0x0000000000000000, 0x0000000000000000),
+            (d2u(-1.0), d2u(1.0), d2u(1.0), 0x0000000000000000),
+            # NaN / Inf edge cases
+            (0x0000000000000000, 0x7FF0000000000000, d2u(1.0), 0x7FF8000000000000),
+            (0x7FF0000000000000, d2u(1.0), 0xFFF0000000000000, 0x7FF8000000000000),
+        ]
+        for a_u, b_u, c_u, exp_u in dfma_cases:
+            self.assertEqual(_f64_fma_u64(a_u, b_u, c_u), exp_u)
+            self.assertEqual(
+                _ieee_fma_bits(
+                    a_u, b_u, c_u,
+                    exp_bits=11, frac_bits=52, bias=1023, canonical_nan=0x7FF8000000000000,
+                ),
+                exp_u,
+            )
+
+        # 2. FFMA double-rounding trap: FP64 (a*b + c) rounded to FP32 gives 0x3F800002 (+1 ULP wrong!),
+        #    while true single-rounded FP32 FMA gives 0x3F800001!
+        ff_a = f32_to_u32((2.0**-12) * (1.0 + 2.0**-15))
+        ff_b = f32_to_u32((2.0**-12) * (1.0 - 2.0**-15))
+        ff_c = 0x3F800001  # 1.0 + 2^-23 (odd significand)
+        self.assertEqual(f32_to_u32(u32_to_f32(ff_a) * u32_to_f32(ff_b) + u32_to_f32(ff_c)), 0x3F800002)
+        self.assertEqual(_f32_fma_u32(ff_a, ff_b, ff_c), 0x3F800001)
+        #    Catastrophic cancellation & intermediate FP32 overflow cancelled by c:
+        self.assertEqual(
+            _f32_fma_u32(f32_to_u32(1.0 + 2**-23), f32_to_u32(1.0 - 2**-23), f32_to_u32(-1.0)),
+            f32_to_u32(-(2.0**-46)),
+        )
+        self.assertEqual(
+            _f32_fma_u32(f32_to_u32(3.0e38), f32_to_u32(2.0), f32_to_u32(-3.0e38)),
+            f32_to_u32(3.0e38),
+        )
+        #    Negative underflow to -0.0:
+        self.assertEqual(_f32_fma_u32(f32_to_u32(-(2.0**-100)), f32_to_u32(2.0**-100), 0), 0x80000000)
+
+        # 3. HFMA2 sticky-bit preservation on extreme subnormal product 2^-24 * 2^-24 + c,
+        #    exact FP16 midpoint tie-breaking via subnormal c=+-2^-24, cancellation, and overflow rescue:
+        self.assertEqual(_f16_fma_u16(0x0001, 0x0001, 0x7BFF), 0x7BFF)  # 2^-48 + 65504 -> 65504
+        self.assertEqual(_f16_fma_u16(0x0001, 0x0001, 0x8000), 0x0000)  # +2^-48 + (-0.0) -> +0.0
+        self.assertEqual(_f16_fma_u16(0x8001, 0x0001, 0x0000), 0x8000)  # -2^-48 + (+0.0) -> -0.0
+        #    112.0 * 439.0 = 49168.0 (exact midpoint between 0x7A00=49152 even & 0x7A01=49184 odd):
+        self.assertEqual(_f16_fma_u16(f32_to_u16(112.0), f32_to_u16(439.0), 0x0000), 0x7A00)
+        self.assertEqual(_f16_fma_u16(f32_to_u16(112.0), f32_to_u16(439.0), 0x0001), 0x7A01)
+        #    256.25 * 192.0 = 49200.0 (exact midpoint between 0x7A01=49184 odd & 0x7A02=49216 even):
+        self.assertEqual(_f16_fma_u16(0x5C01, 0x5A00, 0x0000), 0x7A02)
+        self.assertEqual(_f16_fma_u16(0x5C01, 0x5A00, 0x8001), 0x7A01)
+        #    Catastrophic cancellation & overflow rescue:
+        #    (1 + 2^-10)*(1 - 2^-11) - 1 = 2^-11 - 2^-21 = 2^-12 * (1 + 1022/1024) = 0x0FFE
+        self.assertEqual(_f16_fma_u16(0x3C01, 0x3BFF, f32_to_u16(-1.0)), 0x0FFE)
+        self.assertEqual(_f16_fma_u16(0x7BFF, f32_to_u16(2.0), 0xFBFF), 0x7BFF)
+
+        # 4. End-to-end SM70 SASS execution for DFMA, FFMA (+ .SAT), and HFMA2 (+ .SAT)
+        out_va = 0x9B_0000_0000
+        gmem = GlobalMemory()
+        gmem.map_region(out_va, 64, name="fma_out")
+        cbuf = ConstantMemory()
+        cbuf.write_u64(0x160, out_va)
+        cbuf.write_u64(0x168, d2u(1.0 + 2**-52))
+        cbuf.write_u64(0x170, d2u(1.0 - 2**-52))
+        cbuf.write_u64(0x178, d2u(-1.0))
+        cbuf.write_u32(0x180, ff_a)
+        cbuf.write_u32(0x184, ff_b)
+        cbuf.write_u32(0x188, ff_c)
+        cbuf.write_u32(0x18C, 0x80000000)  # -0.0f
+        # Packed HFMA2 lanes: lo = 112.0 * 439.0 + 2^-24 -> 0x7A01; hi = (-2^-24)*(2^-24) + (+0.0) -> 0x8000
+        cbuf.write_u32(0x190, f32_to_u16(112.0) | (0x8001 << 16))
+        cbuf.write_u32(0x194, f32_to_u16(439.0) | (0x0001 << 16))
+        cbuf.write_u32(0x198, 0x0001 | (0x0000 << 16))
+        # Packed HFMA2.SAT lanes: lo = 0x7E00 (NaN -> +0.0); hi = 2^-24 * 1.0 + (-0.0) -> 0x0001 (subnormal preserved)
+        cbuf.write_u32(0x19C, 0x7E00 | (0x0001 << 16))
+        cbuf.write_u32(0x1A0, 0x3C00 | (0x3C00 << 16))
+        cbuf.write_u32(0x1A4, 0x0000 | (0x8000 << 16))
+
+        # FFMA.SAT R15, R12 (-0.0), R12 (-0.0? use R13=1.0 -> -0.0 * 1.0 + (-0.0) = -0.0 -> SAT -> +0.0)
+        ffma_sat_neg0 = _w(0x0223 | (7 << 12) | (15 << 16) | (12 << 24) | (13 << 32), 12 | (1 << 13) | _ctrl(4))
+        # HFMA2.SAT R23, R20, R21, R22 (op=0x231, bit 77 = hi bit 13 = .SAT)
+        hfma2_sat = _w(0x0231 | (7 << 12) | (23 << 16) | (20 << 24) | (21 << 32), 22 | (1 << 13) | _ctrl(4))
+
+        prog = (
+            codec.assemble(
+                "IMAD.MOV.U32 R0, RZ, RZ, c[0x0][0x160] | stall=2\n"
+                "IMAD.MOV.U32 R1, RZ, RZ, c[0x0][0x164] | stall=2\n"
+                "IMAD.MOV.U32 R2, RZ, RZ, c[0x0][0x168] | stall=2\n"
+                "IMAD.MOV.U32 R3, RZ, RZ, c[0x0][0x16c] | stall=2\n"
+                "IMAD.MOV.U32 R4, RZ, RZ, c[0x0][0x170] | stall=2\n"
+                "IMAD.MOV.U32 R5, RZ, RZ, c[0x0][0x174] | stall=2\n"
+                "IMAD.MOV.U32 R6, RZ, RZ, c[0x0][0x178] | stall=2\n"
+                "IMAD.MOV.U32 R7, RZ, RZ, c[0x0][0x17c] | stall=2\n"
+                "DFMA R8, R2, R4, R6 | stall=9\n"
+                "IMAD.MOV.U32 R10, RZ, RZ, c[0x0][0x180] | stall=2\n"
+                "IMAD.MOV.U32 R11, RZ, RZ, c[0x0][0x184] | stall=2\n"
+                "IMAD.MOV.U32 R14, RZ, RZ, c[0x0][0x188] | stall=2\n"
+                "FFMA R14, R10, R11, R14 | stall=4\n"
+                "IMAD.MOV.U32 R12, RZ, RZ, c[0x0][0x18c] | stall=2\n"
+                "IMAD.MOV.U32 R13, RZ, RZ, 0x3f800000 | stall=2\n"
+                "IMAD.MOV.U32 R16, RZ, RZ, c[0x0][0x190] | stall=2\n"
+                "IMAD.MOV.U32 R17, RZ, RZ, c[0x0][0x194] | stall=2\n"
+                "IMAD.MOV.U32 R18, RZ, RZ, c[0x0][0x198] | stall=2\n"
+                "HFMA2 R19, R16, R17, R18 | stall=4\n"
+                "IMAD.MOV.U32 R20, RZ, RZ, c[0x0][0x19c] | stall=2\n"
+                "IMAD.MOV.U32 R21, RZ, RZ, c[0x0][0x1a0] | stall=2\n"
+                "IMAD.MOV.U32 R22, RZ, RZ, c[0x0][0x1a4] | stall=2\n",
+                arch="SM70",
+            )
+            + ffma_sat_neg0
+            + hfma2_sat
+            + codec.assemble(
+                "STG.E.64.SYS [R0+0x0], R8 | stall=4\n"
+                "STG.E.SYS [R0+0x8], R14 | stall=4\n"
+                "STG.E.SYS [R0+0xc], R15 | stall=4\n"
+                "STG.E.SYS [R0+0x10], R19 | stall=4\n"
+                "STG.E.SYS [R0+0x14], R23 | stall=4\n"
+                "EXIT | stall=5\n",
+                arch="SM70",
+            )
+        )
+        Sm70Emulator(prog, gmem=gmem, cbuf=cbuf, check_scoreboard=True).run_cta(block=(1, 1, 1))
+        dfma_u64, ffma_u32, ffma_sat_u32, hfma2_u32, hfma2_sat_u32 = struct.unpack(
+            "<QIIII", gmem.read_raw(out_va, 24)
+        )
+        self.assertEqual(dfma_u64, d2u(-(2**-104)))
+        self.assertEqual(u2d(dfma_u64), -(2**-104))
+        self.assertEqual(ffma_u32, 0x3F800001)
+        self.assertEqual(ffma_sat_u32, 0x00000000)  # SAT(-0.0) -> +0.0
+        self.assertEqual(hfma2_u32, 0x7A01 | (0x8000 << 16))
+        self.assertEqual(hfma2_sat_u32, 0x0000 | (0x0001 << 16))
 
 
 if __name__ == "__main__":
