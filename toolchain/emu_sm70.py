@@ -267,6 +267,189 @@ def _f32_add_rnd(a: float, b: float, rnd: int) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Bit-Accurate Volta V100 (SM70) HMMA.884 Tensor Core Inner Product
+# ---------------------------------------------------------------------------
+# Hardware model following Khattak & Mikaitis (ACM TACO, 2026):
+#   - Block FMA size N_FMA = 4 with early inclusion of accumulator c (5-term sum)
+#   - Denormalized partial products aligned to (2, 23, 0): 2 integer bits,
+#     23 fractional bits, n_eab = 0 extra alignment bits, 28-bit accumulator
+#   - Alignment shift truncates toward zero with no sticky bits
+#   - Subnormal inputs and outputs preserved (non-FTZ)
+#   - Final rounding: truncation (RZ) for FP32 output; RNE on all surviving
+#     grid bits with alignment exponent floor -19 for FP16 output
+#   - Exceptional values: NaN takes precedence over +/-Inf; 0*Inf and +Inf-Inf -> NaN
+
+
+def _u16_to_f32_bits_exact(h: int) -> int:
+    """Losslessly widen raw IEEE-754 binary16 bits to raw binary32 bits."""
+    h &= 0xFFFF
+    s = (h >> 15) & 1
+    e = (h >> 10) & 0x1F
+    f = h & 0x3FF
+    if e == 31:
+        return 0x7FC00000 if f else ((s << 31) | 0x7F800000)
+    if e == 0:
+        if f == 0:
+            return s << 31
+        bl = f.bit_length()
+        return (s << 31) | ((bl + 102) << 23) | ((f << (24 - bl)) & 0x7FFFFF)
+    return (s << 31) | ((e + 112) << 23) | (f << 13)
+
+
+def _hmma_v100_dot4(
+    a_u16: Sequence[int],
+    b_u16: Sequence[int],
+    c_u32: int,
+    *,
+    out_f16: bool,
+) -> int:
+    """Bit-accurate V100 SM70 HMMA.884 4-term inner product + c."""
+    has_nan = False
+    has_pos_inf = False
+    has_neg_inf = False
+    terms: List[Tuple[int, int, int]] = []
+
+    for i in range(4):
+        a_u = a_u16[i] & 0xFFFF
+        b_u = b_u16[i] & 0xFFFF
+        sa = a_u >> 15
+        ea = (a_u >> 10) & 0x1F
+        fa = a_u & 0x3FF
+        sb = b_u >> 15
+        eb = (b_u >> 10) & 0x1F
+        fb = b_u & 0x3FF
+
+        if (ea == 31 and fa != 0) or (eb == 31 and fb != 0):
+            has_nan = True
+            continue
+        a_zero = ea == 0 and fa == 0
+        b_zero = eb == 0 and fb == 0
+        if ea == 31 or eb == 31:
+            if a_zero or b_zero:
+                has_nan = True
+            elif sa ^ sb:
+                has_neg_inf = True
+            else:
+                has_pos_inf = True
+            continue
+        if a_zero or b_zero:
+            continue
+
+        if ea == 0:
+            exp_a, sig_a = -14, fa
+        else:
+            exp_a, sig_a = ea - 15, 0x400 | fa
+        if eb == 0:
+            exp_b, sig_b = -14, fb
+        else:
+            exp_b, sig_b = eb - 15, 0x400 | fb
+        # Keep product denormalized: 20 fractional bits shifted left 3 -> (2, 23, 0).
+        terms.append((sa ^ sb, exp_a + exp_b, (sig_a * sig_b) << 3))
+
+    c_u32 &= 0xFFFFFFFF
+    sc = c_u32 >> 31
+    ec = (c_u32 >> 23) & 0xFF
+    fc = c_u32 & 0x7FFFFF
+    if ec == 255:
+        if fc != 0:
+            has_nan = True
+        elif sc:
+            has_neg_inf = True
+        else:
+            has_pos_inf = True
+    elif ec != 0 or fc != 0:
+        if ec == 0:
+            terms.append((sc, -126, fc))
+        else:
+            terms.append((sc, ec - 127, 0x800000 | fc))
+
+    if has_nan or (has_pos_inf and has_neg_inf):
+        return 0x7E00 if out_f16 else 0x7FC00000
+    if has_pos_inf:
+        return 0x7C00 if out_f16 else 0x7F800000
+    if has_neg_inf:
+        return 0xFC00 if out_f16 else 0xFF800000
+    if not terms:
+        return 0
+
+    max_exp = max(t[1] for t in terms)
+    if out_f16 and max_exp < -19:
+        max_exp = -19
+
+    acc = 0
+    for sign, exp, sig in terms:
+        shift = max_exp - exp
+        aligned = (sig >> shift) if shift < 32 else 0
+        acc += -aligned if sign else aligned
+
+    if acc == 0:
+        return 0
+
+    out_sign = 1 if acc < 0 else 0
+    mag = -acc if out_sign else acc
+    bl = mag.bit_length()
+    dexp = max_exp + bl - 24
+
+    if not out_f16:
+        # FP32 output: truncation toward zero (RZ) after normalization.
+        if dexp > 127:
+            return (out_sign << 31) | 0x7F800000
+        if dexp < -126:
+            shift = -(max_exp + 126)
+            frac = (mag >> shift) if shift >= 0 else (mag << (-shift))
+            return 0 if frac == 0 else ((out_sign << 31) | frac)
+        sig24 = (mag >> (bl - 24)) if bl >= 24 else (mag << (24 - bl))
+        return (out_sign << 31) | ((dexp + 127) << 23) | (sig24 & 0x7FFFFF)
+
+    # FP16 output: round-to-nearest-even (RNE) over all surviving grid bits.
+    if dexp < -14:
+        rshift = -1 - max_exp
+        if rshift <= 0:
+            q = mag << (-rshift)
+        else:
+            q = mag >> rshift
+            rem = mag & ((1 << rshift) - 1)
+            half = 1 << (rshift - 1)
+            if rem > half or (rem == half and (q & 1)):
+                q += 1
+        if q == 0:
+            return 0
+        if q >= 0x400:
+            return (out_sign << 15) | 0x0400
+        return (out_sign << 15) | q
+
+    rshift = bl - 11
+    if rshift <= 0:
+        sig11 = mag << (-rshift)
+    else:
+        sig11 = mag >> rshift
+        rem = mag & ((1 << rshift) - 1)
+        half = 1 << (rshift - 1)
+        if rem > half or (rem == half and (sig11 & 1)):
+            sig11 += 1
+            if sig11 == 0x800:
+                sig11 >>= 1
+                dexp += 1
+    if dexp > 15:
+        return (out_sign << 15) | 0x7C00
+    return (out_sign << 15) | ((dexp + 15) << 10) | (sig11 & 0x3FF)
+
+
+def hmma_v100_dot4_f32(
+    a_u16: Sequence[int], b_u16: Sequence[int], c_u32: int
+) -> int:
+    """Bit-accurate V100 HMMA.884.F32.F32 4-term FP16 dot product + FP32 c -> FP32 bits."""
+    return _hmma_v100_dot4(a_u16, b_u16, c_u32, out_f16=False)
+
+
+def hmma_v100_dot4_f16(
+    a_u16: Sequence[int], b_u16: Sequence[int], c_u16: int
+) -> int:
+    """Bit-accurate V100 HMMA.884.F16.F16 4-term FP16 dot product + FP16 c -> FP16 bits."""
+    return _hmma_v100_dot4(a_u16, b_u16, _u16_to_f32_bits_exact(c_u16), out_f16=True)
+
+
+# ---------------------------------------------------------------------------
 # Pure-Python ELF64 .o .rodata Kernel Extractor (Zero Subprocesses)
 # ---------------------------------------------------------------------------
 
@@ -1380,8 +1563,8 @@ class Sm70Emulator:
         acc_f32 = bool(ins.imm_c)
 
         active_set = {l.lane_id for l in group}
-        lane_a: Dict[int, Tuple[float, float, float, float]] = {}
-        lane_b: Dict[int, Tuple[float, float, float, float]] = {}
+        lane_a: Dict[int, Tuple[int, int, int, int]] = {}
+        lane_b: Dict[int, Tuple[int, int, int, int]] = {}
         lane_c: Dict[int, Tuple[int, int]] = {}
         for l in group:
             if a_reg == REG_RZ:
@@ -1395,12 +1578,12 @@ class Sm70Emulator:
                 rb0 = self._read_r(l, b_reg, ctx)
                 rb1 = self._read_r(l, b_reg + 1, ctx)
             lane_a[l.lane_id] = (
-                u16_to_f32(ra0 & 0xFFFF), u16_to_f32(ra0 >> 16),
-                u16_to_f32(ra1 & 0xFFFF), u16_to_f32(ra1 >> 16),
+                ra0 & 0xFFFF, ra0 >> 16,
+                ra1 & 0xFFFF, ra1 >> 16,
             )
             lane_b[l.lane_id] = (
-                u16_to_f32(rb0 & 0xFFFF), u16_to_f32(rb0 >> 16),
-                u16_to_f32(rb1 & 0xFFFF), u16_to_f32(rb1 >> 16),
+                rb0 & 0xFFFF, rb0 >> 16,
+                rb1 & 0xFFFF, rb1 >> 16,
             )
             if c_reg == REG_RZ:
                 lane_c[l.lane_id] = (0, 0)
@@ -1421,8 +1604,11 @@ class Sm70Emulator:
                     f"(only {len(present)}/8 lanes active)"
                 )
 
-            mat_a = [[0.0] * 4 for _ in range(8)]
-            mat_b = [[0.0] * 8 for _ in range(4)]
+            if d_reg == REG_RZ:
+                continue
+
+            mat_a = [[0] * 4 for _ in range(8)]
+            mat_b_t = [[0] * 4 for _ in range(8)]
             for t, lid in enumerate(qp_lanes):
                 av = lane_a[lid]
                 bv = lane_b[lid]
@@ -1436,23 +1622,12 @@ class Sm70Emulator:
                         mat_a[m0 + v][k] = av[v]
                 if b_col:
                     for k in range(4):
-                        mat_b[k][t] = bv[k]
+                        mat_b_t[t][k] = bv[k]
                 else:
                     n0 = (t >> 2) * 4
                     k = t & 3
                     for v in range(4):
-                        mat_b[k][n0 + v] = bv[v]
-
-            dot = [
-                [
-                    mat_a[m][0] * mat_b[0][n]
-                    + mat_a[m][1] * mat_b[1][n]
-                    + mat_a[m][2] * mat_b[2][n]
-                    + mat_a[m][3] * mat_b[3][n]
-                    for n in range(8)
-                ]
-                for m in range(8)
-            ]
+                        mat_b_t[n0 + v][k] = bv[v]
 
             for t, lid in enumerate(qp_lanes):
                 lane = warp.lanes[lid]
@@ -1460,21 +1635,20 @@ class Sm70Emulator:
                 if acc_f32:
                     m = (t & 1) + ((step & 1) * 2) + ((t >> 2) * 4)
                     n0 = (t & 2) + ((step >> 1) * 4)
-                    out0 = f32_to_u32(u32_to_f32(c0) + dot[m][n0])
-                    out1 = f32_to_u32(u32_to_f32(c1) + dot[m][n0 + 1])
-                    if d_reg != REG_RZ:
-                        self._write_r(lane, d_reg, out0)
-                        self._write_r(lane, d_reg + 1, out1)
+                    row_a = mat_a[m]
+                    out0 = hmma_v100_dot4_f32(row_a, mat_b_t[n0], c0)
+                    out1 = hmma_v100_dot4_f32(row_a, mat_b_t[n0 + 1], c1)
+                    self._write_r(lane, d_reg, out0)
+                    self._write_r(lane, d_reg + 1, out1)
                 else:
-                    m = t
+                    row_a = mat_a[t]
                     n0 = step * 4
-                    d0 = f32_to_u16(u16_to_f32(c0 & 0xFFFF) + dot[m][n0])
-                    d1 = f32_to_u16(u16_to_f32(c0 >> 16) + dot[m][n0 + 1])
-                    d2 = f32_to_u16(u16_to_f32(c1 & 0xFFFF) + dot[m][n0 + 2])
-                    d3 = f32_to_u16(u16_to_f32(c1 >> 16) + dot[m][n0 + 3])
-                    if d_reg != REG_RZ:
-                        self._write_r(lane, d_reg, d0 | (d1 << 16))
-                        self._write_r(lane, d_reg + 1, d2 | (d3 << 16))
+                    d0 = hmma_v100_dot4_f16(row_a, mat_b_t[n0], c0 & 0xFFFF)
+                    d1 = hmma_v100_dot4_f16(row_a, mat_b_t[n0 + 1], c0 >> 16)
+                    d2 = hmma_v100_dot4_f16(row_a, mat_b_t[n0 + 2], c1 & 0xFFFF)
+                    d3 = hmma_v100_dot4_f16(row_a, mat_b_t[n0 + 3], c1 >> 16)
+                    self._write_r(lane, d_reg, d0 | (d1 << 16))
+                    self._write_r(lane, d_reg + 1, d2 | (d3 << 16))
         stats.hmma_steps += 1
 
     # --- Convergence & Single Warp Step ---
@@ -2854,4 +3028,6 @@ __all__ = [
     "f32_to_u32",
     "u16_to_f32",
     "f32_to_u16",
+    "hmma_v100_dot4_f32",
+    "hmma_v100_dot4_f16",
 ]
