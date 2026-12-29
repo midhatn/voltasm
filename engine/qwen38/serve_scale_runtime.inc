@@ -5325,7 +5325,8 @@ pbt_build_graph:
     cmp     dword [rel g_pbt_want_t20], 0
     je      .pbg_tail_greedy
 
-    ; Sampled/mixed batch tail: single QMD/GPU k_pr7_top20_merge_sm70 (0 new SASS, -2 QMDs vs argmax+remap!)
+%ifdef LMHEAD_T20_LEGACY
+    ; Legacy 1-CTA/row top-20 fallback (-DLMHEAD_T20_LEGACY): single QMD/GPU k_pr7_top20_merge_sm70
     mov     ecx, [rsp + 20]
     PBT_Q   k_pr7_top20_merge_sm70, ecx, 1, 256, 56, 0x400
     mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
@@ -5347,6 +5348,50 @@ pbt_build_graph:
     mov     [rdx + 0x19c], r8d              ; vocab_off_a = rank * 124160
     mov     dword [rdx + 0x1a0], 0          ; vocab_off_b = 0
     jmp     .pbg_tail_rel0
+%else
+    ; Sampled/mixed batch tail (Upgrade #10b): 2-stage parallel register-resident Top-20
+    ;   Stage 1: grid=(80, B_tot, 1), block=256, regs=48, smem=0x100 -> ACT_SK_OFF (+0 B VRAM!)
+    ;            VOCAB_HALF = 124,160 = 80 * 1,552 (exact 80-SM multiple; single-pass coalesced LDG)
+    mov     ecx, [rsp + 20]
+    PBT_Q   k_top20_batch_sm70, 80, ecx, 256, 48, 0x100
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_SK_OFF]
+    mov     [rdx + 0x160], r8               ; out_val_va [B_tot, 1600] f32 (<= 200 KiB)
+    add     r8, 0x100000
+    mov     [rdx + 0x168], r8               ; out_id_va  [B_tot, 1600] u32 (<= 200 KiB)
+    mov     r9, [r12 + G_WF16_VA]
+    mov     [rdx + 0x170], r9               ; in_val_va  [B_tot, VOCAB_HALF] f32
+    mov     qword [rdx + 0x178], 0          ; in_id_va = 0 -> implicit idx + vocab_off
+    mov     dword [rdx + 0x180], VOCAB_HALF ; N = 124160
+    mov     dword [rdx + 0x184], 20         ; K = 20
+    mov     r8d, r13d
+    imul    r8d, VOCAB_HALF
+    mov     [rdx + 0x188], r8d              ; vocab_off = rank * 124160
+    mov     dword [rdx + 0x18c], 80         ; grid_x = 80
+    mov     dword [rdx + 0x190], 1552       ; chunk_size = 124160 / 80
+
+    ;   Stage 2: grid=(1, B_tot, 1), block=256, regs=48, smem=0x100 -> G_CTRL_VA (+SYSMEMBAR)
+    ;            Reduces L2-resident 80 * 20 = 1,600 candidates/row -> final [B_tot, 20]
+    mov     ecx, [rsp + 20]
+    PBT_Q   k_top20_batch_sm70, 1, ecx, 256, 48, 0x100
+    mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
+    mov     r8, [r12 + G_CTRL_VA]
+    lea     r9, [r8 + CTRL_PBT_T20_VAL_OFF]
+    mov     [rdx + 0x160], r9               ; out_val_va [B_tot, 20] f32
+    lea     r9, [r8 + CTRL_PBT_T20_ID_OFF]
+    mov     [rdx + 0x168], r9               ; out_id_va  [B_tot, 20] u32
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_SK_OFF]
+    mov     [rdx + 0x170], r8               ; in_val_va  [B_tot, 1600] f32
+    add     r8, 0x100000
+    mov     [rdx + 0x178], r8               ; in_id_va   [B_tot, 1600] u32
+    mov     dword [rdx + 0x180], 1600       ; N = 80 * 20
+    mov     dword [rdx + 0x184], 20         ; K = 20
+    mov     dword [rdx + 0x188], 0          ; vocab_off = 0 (unused since in_id_va != 0)
+    mov     dword [rdx + 0x18c], 1          ; grid_x = 1
+    mov     dword [rdx + 0x190], 1600       ; chunk_size = 1600
+    jmp     .pbg_tail_rel0
+%endif
 
 .pbg_tail_greedy:
     ; Batched Stage-1 Argmax: grid = (256, B_tot, 1) -> ACT_SK_OFF

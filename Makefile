@@ -59,7 +59,8 @@ KERNEL_SRCS := \
 	engine/kernels/kernels_k8v4_attn_ms_sm70.asm \
 	engine/kernels/kernels_gdn_multislot_v2_sm70.asm \
 	engine/kernels/kernels_i8g64_16w_v2_sm70.asm \
-	engine/kernels/kernels_bn32_v2_sm70.asm
+	engine/kernels/kernels_bn32_v2_sm70.asm \
+	engine/kernels/kernels_batch_top20_sm70.asm
 
 COMMON_OBJS := \
 	$(BUILD)/nvrm.o \
@@ -197,7 +198,8 @@ EMU_CI_TESTS := \
 	tests/test_hw_sdc_sm70.py \
 	tests/test_k8v4_attn_ms.py \
 	tests/test_i8g64_16w_v2_sm70.py \
-	tests/test_bn32_v2_sm70.py
+	tests/test_bn32_v2_sm70.py \
+	tests/test_batch_top20_sm70.py
 
 # Auto-discover all non-emu-ci tests so CORE_TESTS + EMU_CI_TESTS partitions tests/test_*.py with 0 duplicates.
 CORE_TESTS := $(sort $(filter-out $(EMU_CI_TESTS),$(wildcard tests/test_*.py)))
