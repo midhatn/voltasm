@@ -1565,7 +1565,11 @@ q38_tp1_build_graphs:
     je      .t1_b8_gq_vfp6
     cmp     ecx, QT_I3G128_RD32
     jne     .t1_b8_gq_unf
+%ifdef I3G128_V2_LEGACY
     EMIT_Q  k_gemv_bn8_i3g128_bm32_multi_sm70, 256, 1, 256, 64, 0x2400
+%else
+    EMIT_Q  k_gemv_bn8_i3g128_bm32_multi_v2_sm70, 256, 1, 256, 64, 0x2400
+%endif
     jmp     .t1_b8_gq_cbuf
 .t1_b8_gq_vfp6:
     EMIT_Q  k_gemv_bn8_vfp6_bm32_multi_sm70, 256, 1, 256, 64, 0x2400
@@ -1778,7 +1782,11 @@ q38_tp1_build_graphs:
     je      .t1_b8_aq_vfp6
     cmp     ecx, QT_I3G128_RD32
     jne     .t1_b8_aq_unf
+%ifdef I3G128_V2_LEGACY
     EMIT_Q  k_gemv_bn8_i3g128_bm32_multi_sm70, 224, 1, 256, 64, 0x2400
+%else
+    EMIT_Q  k_gemv_bn8_i3g128_bm32_multi_v2_sm70, 224, 1, 256, 64, 0x2400
+%endif
     jmp     .t1_b8_aq_cbuf
 .t1_b8_aq_vfp6:
     EMIT_Q  k_gemv_bn8_vfp6_bm32_multi_sm70, 224, 1, 256, 64, 0x2400
@@ -2304,7 +2312,11 @@ q38_tp1_build_graphs:
     je      .t1_b8_ffn_vfp6
     cmp     eax, QT_I3G128_RD32
     jne     .t1_b8_ffn_unf
+%ifdef I3G128_V2_LEGACY
     lea     rsi, [rel k_gemv_bn8_ffn_swiglu_i3g128_sm70]
+%else
+    lea     rsi, [rel k_gemv_bn8_ffn_swiglu_i3g128_v2_sm70]
+%endif
     jmp     .t1_b8_ffn_emit
 .t1_b8_ffn_vfp6:
     lea     rsi, [rel k_gemv_bn8_ffn_swiglu_vfp6_sm70]

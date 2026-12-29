@@ -56,6 +56,9 @@ extern k_gemv_bn8_i8g64_16w_v2_sm70
 extern k_gemv_bn8_ffn_swiglu_i3g128_sm70
 extern k_gemv_bn8_i3g128_bm32_multi_sm70
 extern k_gemv_bn8_i3g128_16w_sm70
+extern k_gemv_bn8_ffn_swiglu_i3g128_v2_sm70
+extern k_gemv_bn8_i3g128_bm32_multi_v2_sm70
+extern k_gemv_bn8_i3g128_16w_v2_sm70
 extern k_tp1_f16_res_rmsnorm_sm70, k_tp1_f16_res_rmsnorm_b8_sm70, k_tp1_f32_res_rmsnorm_b8_sm70
 extern k_frspec_remap_top16_sm70
 extern k_kv_write_q8_0_64_sm70, k_flash_decode_q8_0_64_idp4a_sm70, k_flash_decode_q8_0_64_red_sm70
@@ -2048,7 +2051,11 @@ emit_bn8_gemm:
     jne     .bn8_i3g128_8w
     test    r8d, 511
     jnz     .bn8_i3g128_8w
+%ifdef I3G128_V2_LEGACY
     lea     rbx, [rel k_gemv_bn8_i3g128_16w_sm70]
+%else
+    lea     rbx, [rel k_gemv_bn8_i3g128_16w_v2_sm70]
+%endif
     mov     dword [rsp + 40], 512               ; 16 warps x 160 CTAs = 2 CTAs/SM = 32 warps/SM
     mov     ebp, ecx
     shr     ebp, 5                              ; grid_x = 160
@@ -5788,7 +5795,11 @@ q38_engine_init:
     je      .b8_gdn_qkv_vfp6
     cmp     ecx, QT_I3G128_RD32
     jne     .b8_gdn_qkv_unfused
+%ifdef I3G128_V2_LEGACY
     EMIT_Q  k_gemv_bn8_i3g128_bm32_multi_sm70, 256, 1, 256, 64, 0x2400
+%else
+    EMIT_Q  k_gemv_bn8_i3g128_bm32_multi_v2_sm70, 256, 1, 256, 64, 0x2400
+%endif
     jmp     .b8_gdn_qkv_cbuf
 .b8_gdn_qkv_vfp6:
     EMIT_Q  k_gemv_bn8_vfp6_bm32_multi_sm70, 256, 1, 256, 64, 0x2400
@@ -5971,7 +5982,11 @@ q38_engine_init:
     je      .b8_att_qkv_vfp6
     cmp     ecx, QT_I3G128_RD32
     jne     .b8_att_qkv_unfused
+%ifdef I3G128_V2_LEGACY
     EMIT_Q  k_gemv_bn8_i3g128_bm32_multi_sm70, 224, 1, 256, 64, 0x2400
+%else
+    EMIT_Q  k_gemv_bn8_i3g128_bm32_multi_v2_sm70, 224, 1, 256, 64, 0x2400
+%endif
     jmp     .b8_att_qkv_cbuf
 .b8_att_qkv_vfp6:
     EMIT_Q  k_gemv_bn8_vfp6_bm32_multi_sm70, 224, 1, 256, 64, 0x2400
@@ -6500,7 +6515,11 @@ q38_engine_init:
     jne     .b8_fc_chk_compact
     cmp     ecx, QT_I3G128_RD32
     jne     .b8_fc_chk_compact
+%ifdef I3G128_V2_LEGACY
     lea     rsi, [rel k_gemv_bn8_ffn_swiglu_i3g128_sm70]
+%else
+    lea     rsi, [rel k_gemv_bn8_ffn_swiglu_i3g128_v2_sm70]
+%endif
     jmp     .b8_ffn_fused_emit
 .b8_fc_chk_compact:
     cmp     dword [rel g_decode_compact], 0
