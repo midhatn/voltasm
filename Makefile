@@ -4,7 +4,11 @@
 NASM      := nasm
 LD        := ld
 PYTHON    := python3
+CC        ?= cc
 BUILD     := build
+EMU_C_SRC := toolchain/_emu_sm70_fast.c
+EMU_C_SO  := toolchain/_emu_sm70_fast.so
+EMU_CI_JOBS ?= $(shell n=$$(nproc 2>/dev/null || echo 4); [ "$$n" -gt 4 ] && echo 4 || echo "$$n")
 NASMFLAGS := -Werror -f elf64 -Iengine/driver -Iengine/runtime -Iengine/kernels -Iengine/qwen38 $(EXTRA_NASMFLAGS)
 LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 
@@ -64,7 +68,7 @@ COMMON_OBJS := \
 	$(BUILD)/pretok.o \
 	$(BUILD)/math.o
 
-.PHONY: all prof examples verify-static test test-core emu-ci audit-cpu audit hygiene clean help
+.PHONY: all prof examples verify-static test test-core emu-c emu-ci audit-cpu audit hygiene clean help
 
 all: voltasm
 
@@ -147,6 +151,7 @@ verify-static: voltasm $(BUILD)/voltasm-prof $(BUILD)/test_hello $(BUILD)/test_n
 EMU_CI_TESTS := \
 	tests/test_emu_sm70.py \
 	tests/test_emu_mufu_sm70.py \
+	tests/test_emu_c_accel.py \
 	tests/test_qmd_ampere.py \
 	tests/test_sandbox_guard.py \
 	tests/test_sampler_x86.py \
@@ -201,8 +206,44 @@ test-core: $(BUILD)/kernels_all_q38.o voltasm | $(BUILD)
 	$(PYTHON) -B toolchain/sass.py verify --arch SM70 $(BUILD)/hmma_884_sm70.bin
 	$(PYTHON) -B tests/check_provenance.py $(BUILD)/kernels_all_q38.o
 
-emu-ci: $(BUILD)/kernels_all_q38.o
-	PYTHONPATH=toolchain:tools $(PYTHON) -B -W error -m unittest -v $(EMU_CI_TESTS)
+emu-c: $(EMU_C_SO)
+
+$(EMU_C_SO): $(EMU_C_SRC)
+	@if command -v $(CC) >/dev/null 2>&1; then \
+		$(CC) -std=c99 -O3 -shared -fPIC -Wall -Wextra -Werror -o $@ $< -lm; \
+	else \
+		echo "emu-c: $(CC) not found; falling back to pure-Python SM70 emulator"; \
+	fi
+
+emu-ci: $(BUILD)/kernels_all_q38.o $(EMU_C_SO)
+	@if [ "$(EMU_CI_JOBS)" = "1" ]; then \
+		PYTHONPATH=toolchain:tools $(PYTHON) -B -W error -m unittest -v $(EMU_CI_TESTS); \
+	else \
+		PYTHONPATH=toolchain:tools $(PYTHON) -B -W error -c 'import concurrent.futures as cf, os, re, subprocess, sys, time; \
+jobs = max(1, int(sys.argv[1])); \
+files = sys.argv[2:]; \
+prio = {"tests/test_df2_qmd_prune.py": 0, "tests/test_nvlink_watchdog.py": 1, \
+        "tests/test_fa_verify_hmma_fp4.py": 2, "tests/test_emu_sm70.py": 3, \
+        "tests/test_df2_swa_hmma.py": 4, "tests/test_gdn_multislot_sm70.py": 5, \
+        "tests/test_v100_ext_upgrades.py": 6}; \
+ordered = sorted(files, key=lambda f: (prio.get(f, 99), f)); \
+env = dict(os.environ, PYTHONPATH="toolchain:tools"); \
+t0 = time.perf_counter(); \
+run1 = lambda f: (lambda s: (f, subprocess.run( \
+    [sys.executable, "-B", "-W", "error", "-m", "unittest", "-v", f], \
+    env=env, capture_output=True, text=True), time.perf_counter() - s))(time.perf_counter()); \
+pool = cf.ThreadPoolExecutor(max_workers=jobs); \
+by_file = {f: (p, dt) for f, p, dt in pool.map(run1, ordered)}; \
+pool.shutdown(); \
+failed = []; \
+[((failed.append(f), print(f"FAIL {f} ({dt:.2f}s)\n{p.stdout}{p.stderr}", flush=True)) \
+  if p.returncode != 0 else print(f"OK   {f} ({dt:.2f}s)", flush=True)) \
+ for f in files for p, dt in [by_file[f]]]; \
+tot = sum(int(m.group(1)) for p, _ in by_file.values() if (m := re.search(r"Ran (\d+) test", p.stderr))); \
+sk = sum(int(m.group(1)) for p, _ in by_file.values() if (m := re.search(r"skipped=(\d+)", p.stderr))); \
+print(f"emu-ci: {len(files) - len(failed)}/{len(files)} files OK, {tot} tests (skipped={sk}) in {time.perf_counter() - t0:.2f}s (jobs={jobs})", flush=True); \
+sys.exit(1 if failed else 0)' "$(EMU_CI_JOBS)" $(EMU_CI_TESTS); \
+	fi
 
 test: test-core emu-ci
 
@@ -225,7 +266,7 @@ hygiene:
 	$(PYTHON) -B tests/check_hygiene.py
 
 clean:
-	rm -rf $(BUILD) voltasm
+	rm -rf $(BUILD) voltasm $(EMU_C_SO)
 
 help:
 	@echo "voltasm build & verification targets:"
@@ -235,6 +276,7 @@ help:
 	@echo "  make verify-static Assert 0 INTERP, 0 DYNAMIC, GNU_STACK RW, stripped static ELFs & --help"
 	@echo "  make test          Run full disjoint suite (test-core + emu-ci, zero duplicate runs)"
 	@echo "  make test-core     Run non-emu-ci unit/runtime/auditor tests, .sass examples & provenance"
+	@echo "  make emu-c         Build optional C99 offline accelerator for toolchain/emu_sm70.py"
 	@echo "  make emu-ci        Zero-GPU SM70 SASS emulator, Ampere QMD v3.0, sandbox, sampler & upgrade tests (-W error)"
 	@echo "  make audit-cpu     Zero-CUDA 129,280-slot SM70 round-trip + all 3 CFG hazard auditors"
 	@echo "  make audit         CUDA 12.x nvdisasm independent differential oracle audit (fail-closed)"

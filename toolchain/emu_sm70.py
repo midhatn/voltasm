@@ -15,8 +15,11 @@ trusting the assembler encoder (toolchain/isa.py / toolchain/codec.py).
 
 from __future__ import annotations
 
+import ctypes
 from dataclasses import dataclass, field
+import functools
 import math
+import os
 from pathlib import Path
 import struct
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -2212,6 +2215,8 @@ class _Warp:
         self.pending_wr: List[set[int]] = [set() for _ in range(6)]
         self.pending_rd: List[set[int]] = [set() for _ in range(6)]
         self.clock = 0
+        self._c_buf: Optional[ctypes.Array] = None
+        self._c_sync_in: bool = False
 
     def all_done(self) -> bool:
         return all(l.state in (ST_EXIT, ST_ABSENT) for l in self.lanes)
@@ -2224,6 +2229,310 @@ class _Warp:
             elif l.state in (ST_RUN, ST_WAIT_BSYNC, ST_WAIT_WARPSYNC):
                 return False
         return has_bar
+
+
+# ---------------------------------------------------------------------------
+# Optional Portable C99 Offline Execution Accelerator (toolchain/_emu_sm70_fast.so)
+# ---------------------------------------------------------------------------
+# Strictly offline accelerator for toolchain/emu_sm70.py (0 C in engine/).
+# Set VOLTASM_EMU_PURE_PY=1 to force pure-Python execution at any time.
+
+_OP_TO_ID: Dict[str, int] = {
+    "NOP": 0,
+    "EXIT": 1,
+    "BRA": 2,
+    "BSSY": 3,
+    "BSYNC": 4,
+    "BMOV_B2R": 5,
+    "BMOV_R2B": 6,
+    "WARPSYNC": 7,
+    "BAR.SYNC": 8,
+    "MEMBAR": 9,
+    "ERRBAR": 10,
+    "CCTL": 11,
+    "S2R": 12,
+    "CS2R": 13,
+    "P2R": 14,
+    "R2P": 15,
+    "VOTE": 16,
+    "POPC": 17,
+    "MUFU": 18,
+    "F2F.F16.F32": 19,
+    "F2F.F32.F16": 20,
+    "F2F.F32.F32": 21,
+    "F2F.F32.F64": 22,
+    "F2I": 23,
+    "I2F.F32": 24,
+    "I2F.F64": 25,
+    "FRND.F64": 26,
+    "DMUL": 27,
+    "DADD": 28,
+    "DFMA": 29,
+    "SHFL": 30,
+    "HMMA.884": 31,
+    "LDG": 32,
+    "STG": 33,
+    "LDS": 34,
+    "STS": 35,
+    "LDC": 36,
+    "ATOMG": 37,
+    "MOV": 38,
+    "IMAD": 39,
+    "IMAD.WIDE": 40,
+    "IMAD.HI": 41,
+    "IADD3": 42,
+    "LEA": 43,
+    "LOP3": 44,
+    "SHF": 45,
+    "PRMT": 46,
+    "IDP4A": 47,
+    "ISETP": 48,
+    "FSETP": 49,
+    "SEL": 50,
+    "FSEL": 51,
+    "FMNMX": 52,
+    "FADD": 53,
+    "FMUL": 54,
+    "FFMA": 55,
+    "HADD2.F32": 56,
+    "HADD2": 57,
+    "HMUL2": 58,
+    "HFMA2": 59,
+}
+
+_INSTR_C_STRUCT = struct.Struct("<QQiIIIBBBBIBBBBIBBBBI16B")
+_EMPTY_OPND = Operand()
+
+
+class _MemRegionC(ctypes.Structure):
+    _fields_ = [
+        ("base", ctypes.c_uint64),
+        ("size", ctypes.c_uint64),
+        ("data", ctypes.c_void_p),
+        ("readonly", ctypes.c_uint32),
+        ("_pad", ctypes.c_uint32),
+    ]
+
+
+class _CbufBankC(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint64),
+        ("data", ctypes.c_void_p),
+        ("present", ctypes.c_uint32),
+        ("_pad", ctypes.c_uint32),
+    ]
+
+
+class _EmuStatsC(ctypes.Structure):
+    _fields_ = [
+        ("instructions_executed", ctypes.c_uint64),
+        ("warp_steps", ctypes.c_uint64),
+        ("smem_transactions", ctypes.c_uint64),
+        ("smem_bank_conflicts", ctypes.c_uint64),
+        ("smem_max_way", ctypes.c_uint64),
+        ("global_loads", ctypes.c_uint64),
+        ("global_stores", ctypes.c_uint64),
+        ("hmma_steps", ctypes.c_uint64),
+        ("bar_syncs", ctypes.c_uint64),
+    ]
+
+
+class _RunArgsC(ctypes.Structure):
+    _fields_ = [
+        ("prog", ctypes.c_void_p),
+        ("sb_precomp", ctypes.c_void_p),
+        ("base_pc", ctypes.c_uint64),
+        ("n_instrs", ctypes.c_uint32),
+        ("max_steps", ctypes.c_uint32),
+        ("check_scoreboard", ctypes.c_uint32),
+        ("n_gmem", ctypes.c_uint32),
+        ("gmem", ctypes.c_void_p),
+        ("cbuf", ctypes.c_void_p),
+        ("smem_data", ctypes.c_void_p),
+        ("smem_size", ctypes.c_uint64),
+        ("bx", ctypes.c_uint32),
+        ("by", ctypes.c_uint32),
+        ("bz", ctypes.c_uint32),
+        ("cx", ctypes.c_uint32),
+        ("cy", ctypes.c_uint32),
+        ("cz", ctypes.c_uint32),
+        ("stats", ctypes.c_void_p),
+        ("err_buf", ctypes.c_void_p),
+        ("err_buf_len", ctypes.c_uint32),
+        ("_pad", ctypes.c_uint32),
+    ]
+
+
+_TRAP_CODE_TO_EXC = {
+    1: DecodeError,
+    2: UninitRegError,
+    3: MisalignedRegError,
+    4: OOBMemoryError,
+    5: MisalignedAddrError,
+    6: InvalidAddrSpaceError,
+    7: DeadlockError,
+    8: ScoreboardHazardError,
+}
+
+
+def _load_fast_lib() -> Optional[ctypes.CDLL]:
+    so_path = Path(__file__).resolve().with_name("_emu_sm70_fast.so")
+    if not so_path.is_file():
+        return None
+    try:
+        lib = ctypes.CDLL(str(so_path))
+        lib.emu_run_cta.argtypes = [ctypes.POINTER(_RunArgsC)]
+        lib.emu_run_cta.restype = ctypes.c_int
+        lib.emu_run_grid.argtypes = [ctypes.POINTER(_RunArgsC)]
+        lib.emu_run_grid.restype = ctypes.c_int
+        lib.emu_sb_sizeof.argtypes = []
+        lib.emu_sb_sizeof.restype = ctypes.c_uint32
+        lib.emu_precompute_sb.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
+        lib.emu_precompute_sb.restype = None
+        lib.emu_warp_sizeof.argtypes = []
+        lib.emu_warp_sizeof.restype = ctypes.c_uint32
+        lib.emu_warp_init.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint64,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.emu_warp_init.restype = None
+        lib.emu_warp_sync_lanes_in.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.emu_warp_sync_lanes_in.restype = None
+        lib.emu_warp_sync_lanes_out.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.emu_warp_sync_lanes_out.restype = None
+        lib.emu_step_warp_one.argtypes = [
+            ctypes.POINTER(_RunArgsC), ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.emu_step_warp_one.restype = ctypes.c_int
+        lib.emu_hmma_v100_dot4.argtypes = [
+            ctypes.POINTER(ctypes.c_uint16),
+            ctypes.POINTER(ctypes.c_uint16),
+            ctypes.c_uint32,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        lib.emu_hmma_v100_dot4.restype = ctypes.c_uint32
+        lib.emu_mufu_v100_f32.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.emu_mufu_v100_f32.restype = ctypes.c_int
+        lib.emu_f64_fma_u64.argtypes = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64]
+        lib.emu_f64_fma_u64.restype = ctypes.c_uint64
+        lib.emu_f32_fma_u32.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]
+        lib.emu_f32_fma_u32.restype = ctypes.c_uint32
+        lib.emu_f16_fma_u16.argtypes = [ctypes.c_uint16, ctypes.c_uint16, ctypes.c_uint16]
+        lib.emu_f16_fma_u16.restype = ctypes.c_uint16
+        return lib
+    except (OSError, AttributeError):
+        return None
+
+
+_FAST_LIB: Optional[ctypes.CDLL] = _load_fast_lib()
+
+
+def _use_pure_py() -> bool:
+    return os.environ.get("VOLTASM_EMU_PURE_PY", "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def c_accel_available() -> bool:
+    """Return True if the compiled C99 offline accelerator shared library is loaded."""
+    return _FAST_LIB is not None
+
+
+def c_accel_active() -> bool:
+    """Return True if the C99 accelerator is loaded and not disabled by VOLTASM_EMU_PURE_PY."""
+    return _FAST_LIB is not None and not _use_pure_py()
+
+
+def _pack_program_c(prog: Sequence[DecodedInstr]) -> Optional[ctypes.Array]:
+    n = len(prog)
+    if n == 0:
+        return None
+    raw = bytearray(n * _INSTR_C_STRUCT.size)
+    pack_into = _INSTR_C_STRUCT.pack_into
+    stride = _INSTR_C_STRUCT.size
+    op_to_id = _OP_TO_ID
+    empty = _EMPTY_OPND
+    for i, ins in enumerate(prog):
+        op_id = op_to_id.get(ins.op)
+        if op_id is None:
+            return None
+        srcs = ins.srcs
+        n_s = len(srcs)
+        s0 = srcs[0] if n_s > 0 else empty
+        s1 = srcs[1] if n_s > 1 else empty
+        s2 = srcs[2] if n_s > 2 else empty
+        c = ins.ctrl
+        pack_into(
+            raw,
+            i * stride,
+            ins.pc,
+            ins.target,
+            ins.offset,
+            ins.imm_a & 0xFFFFFFFF,
+            ins.imm_b & 0xFFFFFFFF,
+            ins.imm_c & 0xFFFFFFFF,
+            s0.kind, s0.reg, 1 if s0.neg else 0, 1 if s0.abs else 0, s0.imm & 0xFFFFFFFF,
+            s1.kind, s1.reg, 1 if s1.neg else 0, 1 if s1.abs else 0, s1.imm & 0xFFFFFFFF,
+            s2.kind, s2.reg, 1 if s2.neg else 0, 1 if s2.abs else 0, s2.imm & 0xFFFFFFFF,
+            op_id,
+            ins.guard,
+            1 if ins.guard_inv else 0,
+            ins.dst,
+            ins.pdst,
+            ins.pdst2,
+            ins.psrc,
+            1 if ins.psrc_inv else 0,
+            ins.psrc2,
+            1 if ins.psrc2_inv else 0,
+            c.stall,
+            c.wr,
+            c.rd,
+            c.wait,
+            0,
+            0,
+        )
+    return (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+
+
+@functools.lru_cache(maxsize=256)
+def _decode_and_validate_cached(
+    code: bytes, base_pc: int
+) -> Tuple[Tuple[DecodedInstr, ...], Dict[int, int], Optional[ctypes.Array], Optional[ctypes.Array]]:
+    prog = tuple(decode_program(code, base_pc=base_pc))
+    pc_to_idx = {ins.pc: i for i, ins in enumerate(prog)}
+    end_pc = base_pc + len(code)
+    for ins in prog:
+        if ins.op in ("BRA", "BSSY"):
+            if ins.target not in pc_to_idx:
+                raise DecodeError(
+                    f"pc={ins.pc:#x}: {ins.op} target {ins.target:#x} outside program "
+                    f"[{base_pc:#x}, {end_pc:#x})"
+                )
+        if ins.op == "BSSY":
+            tgt_ins = prog[pc_to_idx[ins.target]]
+            if tgt_ins.op != "BSYNC" or tgt_ins.imm_a != ins.imm_a:
+                raise DeadlockError(
+                    f"pc={ins.pc:#x}: BSSY B{ins.imm_a} target {ins.target:#x} "
+                    f"is {tgt_ins.op} (not matching BSYNC B{ins.imm_a})"
+                )
+    c_buf = _pack_program_c(prog) if _FAST_LIB is not None else None
+    sb_buf: Optional[ctypes.Array] = None
+    if _FAST_LIB is not None and c_buf is not None and len(prog) > 0:
+        sb_sz = int(_FAST_LIB.emu_sb_sizeof())
+        sb_buf = (ctypes.c_uint8 * (len(prog) * sb_sz))()
+        _FAST_LIB.emu_precompute_sb(ctypes.addressof(c_buf), len(prog), ctypes.addressof(sb_buf))
+    return prog, pc_to_idx, c_buf, sb_buf
 
 
 class Sm70Emulator:
@@ -2240,16 +2549,26 @@ class Sm70Emulator:
         max_steps: int = 200_000,
         check_scoreboard: bool = False,
     ) -> None:
+        code_bytes = bytes(code)
         self.base_pc = base_pc
-        self.prog = decode_program(code, base_pc=base_pc)
-        self.pc_to_idx: Dict[int, int] = {ins.pc: i for i, ins in enumerate(self.prog)}
-        self.end_pc = base_pc + len(code)
+        prog_t, pc_map, c_buf, sb_buf = _decode_and_validate_cached(code_bytes, base_pc)
+        self.prog: List[DecodedInstr] = list(prog_t)
+        self.pc_to_idx: Dict[int, int] = dict(pc_map)
+        self._c_prog_buf: Optional[ctypes.Array] = c_buf
+        self._c_sb_buf: Optional[ctypes.Array] = sb_buf
+        self.end_pc = base_pc + len(code_bytes)
         self.gmem = gmem if gmem is not None else GlobalMemory()
         self.cbuf = cbuf if cbuf is not None else ConstantMemory()
         self.smem_size = smem_size
         self.max_steps = max_steps
         self.check_scoreboard = check_scoreboard
-        self._validate_static_targets()
+        self._step_cbuf_arr = (_CbufBankC * 32)()
+        self._step_cbuf_multi = False
+        self._step_gmem_arr = (_MemRegionC * 16)()
+        self._step_st = _EmuStatsC()
+        self._step_err = ctypes.create_string_buffer(256)
+        self._step_flags = ctypes.c_uint32(0)
+        self._step_args = _RunArgsC()
 
     def _validate_static_targets(self) -> None:
         for ins in self.prog:
@@ -2677,6 +2996,8 @@ class Sm70Emulator:
             warp.pending_rd[ins.ctrl.rd].update(rd_regs)
 
     def _step_warp(self, warp: _Warp, smem: SharedMemory, stats: EmuStats) -> bool:
+        if self._can_use_c(smem):
+            return self._step_warp_c(warp, smem, stats)
         run_lanes = [l for l in warp.lanes if l.state == ST_RUN]
         if not run_lanes:
             if self._try_release_bsync(warp):
@@ -3726,6 +4047,310 @@ class Sm70Emulator:
 
         raise DecodeError(f"{ctx}: unimplemented opcode handler {op}")
 
+    # --- C99 Fast Execution Bridge ---
+
+    def _can_use_c(self, cta_smem: Optional[SharedMemory] = None) -> bool:
+        if _FAST_LIB is None or _use_pure_py() or self._c_prog_buf is None:
+            return False
+        if (
+            type(self) is not Sm70Emulator
+            or type(self.gmem) is not GlobalMemory
+            or type(self.cbuf) is not ConstantMemory
+        ):
+            return False
+        if cta_smem is not None and type(cta_smem) is not SharedMemory:
+            return False
+        return True
+
+    def _build_mem_views(self) -> Tuple[ctypes.Array, ctypes.Array, int, List[ctypes.c_uint8]]:
+        pins: List[ctypes.c_uint8] = []
+        regions = self.gmem._regions
+        n_gmem = len(regions)
+        gmem_arr = (_MemRegionC * max(1, n_gmem))()
+        for i, r in enumerate(regions):
+            n = len(r.data)
+            buf = ctypes.c_uint8.from_buffer(r.data)
+            pins.append(buf)
+            gmem_arr[i].base = r.base
+            gmem_arr[i].size = n
+            gmem_arr[i].data = ctypes.addressof(buf)
+            gmem_arr[i].readonly = 1 if r.readonly else 0
+
+        cbuf_arr = (_CbufBankC * 32)()
+        for bank, bdata in self.cbuf._banks.items():
+            if 0 <= bank < 32:
+                n = len(bdata)
+                cbuf_arr[bank].size = n
+                cbuf_arr[bank].present = 1
+                if n > 0:
+                    buf = ctypes.c_uint8.from_buffer(bdata)
+                    pins.append(buf)
+                    cbuf_arr[bank].data = ctypes.addressof(buf)
+        return gmem_arr, cbuf_arr, n_gmem, pins
+
+    @staticmethod
+    def _raise_c_trap(rc: int, err_buf: ctypes.Array) -> None:
+        msg = err_buf.value.decode("utf-8", "replace") or f"C emulator trap code {rc}"
+        exc_cls = _TRAP_CODE_TO_EXC.get(rc, EmuTrapError)
+        raise exc_cls(msg)
+
+    def _step_warp_c(self, warp: _Warp, smem: SharedMemory, stats: EmuStats) -> bool:
+        assert _FAST_LIB is not None and self._c_prog_buf is not None
+        if warp._c_buf is None:
+            wsz = int(_FAST_LIB.emu_warp_sizeof())
+            warp._c_buf = (ctypes.c_uint8 * wsz)()
+            tx = (ctypes.c_uint32 * LANES)(*(l.tid[0] for l in warp.lanes))
+            ty = (ctypes.c_uint32 * LANES)(*(l.tid[1] for l in warp.lanes))
+            tz = (ctypes.c_uint32 * LANES)(*(l.tid[2] for l in warp.lanes))
+            act = (ctypes.c_uint8 * LANES)(*(0 if l.state == ST_ABSENT else 1 for l in warp.lanes))
+            _FAST_LIB.emu_warp_init(
+                ctypes.addressof(warp._c_buf),
+                warp.warp_id,
+                warp.ctaid[0], warp.ctaid[1], warp.ctaid[2],
+                self.base_pc,
+                ctypes.addressof(tx), ctypes.addressof(ty), ctypes.addressof(tz),
+                ctypes.addressof(act),
+            )
+            warp._c_sync_in = False
+        elif warp._c_sync_in:
+            st_in = (ctypes.c_uint8 * LANES)(*(l.state for l in warp.lanes))
+            wb_in = (ctypes.c_int8 * LANES)(*(l.wait_bar for l in warp.lanes))
+            pc_in = (ctypes.c_uint64 * LANES)(*(l.pc for l in warp.lanes))
+            _FAST_LIB.emu_warp_sync_lanes_in(
+                ctypes.addressof(warp._c_buf),
+                ctypes.addressof(st_in), ctypes.addressof(wb_in), ctypes.addressof(pc_in),
+            )
+            warp._c_sync_in = False
+
+        regions = self.gmem._regions
+        n_gmem = len(regions)
+        if n_gmem > len(self._step_gmem_arr):
+            self._step_gmem_arr = (_MemRegionC * n_gmem)()
+        gmem_arr = self._step_gmem_arr
+        pins: List[ctypes.Array] = []
+        for i, r in enumerate(regions):
+            data = r.data
+            n = len(data)
+            buf = ctypes.c_uint8.from_buffer(data)
+            pins.append(buf)
+            g = gmem_arr[i]
+            g.base = r.base
+            g.size = n
+            g.data = ctypes.addressof(buf)
+            g.readonly = 1 if r.readonly else 0
+
+        cbuf_arr = self._step_cbuf_arr
+        banks = self.cbuf._banks
+        if len(banks) == 1 and 0 in banks:
+            if self._step_cbuf_multi:
+                ctypes.memset(ctypes.addressof(cbuf_arr), 0, ctypes.sizeof(cbuf_arr))
+                self._step_cbuf_multi = False
+            bdata = banks[0]
+            n = len(bdata)
+            cb0 = cbuf_arr[0]
+            cb0.size = n
+            cb0.present = 1
+            if n > 0:
+                buf = ctypes.c_uint8.from_buffer(bdata)
+                pins.append(buf)
+                cb0.data = ctypes.addressof(buf)
+            else:
+                cb0.data = 0
+        else:
+            self._step_cbuf_multi = True
+            ctypes.memset(ctypes.addressof(cbuf_arr), 0, ctypes.sizeof(cbuf_arr))
+            for bank, bdata in banks.items():
+                if 0 <= bank < 32:
+                    n = len(bdata)
+                    cb = cbuf_arr[bank]
+                    cb.size = n
+                    cb.present = 1
+                    if n > 0:
+                        buf = ctypes.c_uint8.from_buffer(bdata)
+                        pins.append(buf)
+                        cb.data = ctypes.addressof(buf)
+
+        smem_n = len(smem.data)
+        smem_view = ctypes.c_uint8.from_buffer(smem.data)
+        pins.append(smem_view)
+
+        st_c = self._step_st
+        st_c.instructions_executed = 0
+        st_c.warp_steps = 0
+        st_c.smem_transactions = smem.transactions
+        st_c.smem_bank_conflicts = smem.bank_conflicts
+        st_c.smem_max_way = smem.max_way
+        st_c.global_loads = 0
+        st_c.global_stores = 0
+        st_c.hmma_steps = 0
+        st_c.bar_syncs = 0
+        err_buf = self._step_err
+        flags = self._step_flags
+        flags.value = 0
+
+        args = self._step_args
+        args.prog = ctypes.addressof(self._c_prog_buf)
+        args.sb_precomp = ctypes.addressof(self._c_sb_buf) if self._c_sb_buf is not None else 0
+        args.base_pc = self.base_pc
+        args.n_instrs = len(self.prog)
+        args.max_steps = self.max_steps
+        args.check_scoreboard = 1 if self.check_scoreboard else 0
+        args.n_gmem = n_gmem
+        args.gmem = ctypes.addressof(gmem_arr)
+        args.cbuf = ctypes.addressof(cbuf_arr)
+        args.smem_data = ctypes.addressof(smem_view)
+        args.smem_size = smem_n
+        args.stats = ctypes.addressof(st_c)
+        args.err_buf = ctypes.addressof(err_buf)
+        args.err_buf_len = len(err_buf)
+
+        rc = _FAST_LIB.emu_step_warp_one(
+            ctypes.byref(args), ctypes.addressof(warp._c_buf), ctypes.byref(flags)
+        )
+        del pins
+        if rc != 0:
+            self._raise_c_trap(rc, err_buf)
+
+        smem.transactions = st_c.smem_transactions
+        smem.bank_conflicts = st_c.smem_bank_conflicts
+        smem.max_way = st_c.smem_max_way
+        stats.instructions_executed += st_c.instructions_executed
+        stats.warp_steps += st_c.warp_steps
+        stats.global_loads += st_c.global_loads
+        stats.global_stores += st_c.global_stores
+        stats.hmma_steps += st_c.hmma_steps
+        stats.bar_syncs += st_c.bar_syncs
+
+        fl = flags.value
+        if (fl & 8) or (fl & 4) or (fl & 2):
+            st_out = (ctypes.c_uint8 * LANES)()
+            wb_out = (ctypes.c_int8 * LANES)()
+            pc_out = (ctypes.c_uint64 * LANES)()
+            clk_out = ctypes.c_uint64(0)
+            _FAST_LIB.emu_warp_sync_lanes_out(
+                ctypes.addressof(warp._c_buf),
+                ctypes.addressof(st_out), ctypes.addressof(wb_out),
+                ctypes.addressof(pc_out), ctypes.byref(clk_out),
+            )
+            for i, l in enumerate(warp.lanes):
+                l.state = st_out[i]
+                l.wait_bar = wb_out[i]
+                l.pc = pc_out[i]
+            warp.clock = clk_out.value
+            if fl & 4:
+                warp._c_sync_in = True
+        return bool(fl & 1)
+
+    def _run_cta_c(
+        self,
+        block: Tuple[int, int, int],
+        ctaid: Tuple[int, int, int],
+        cta_smem: SharedMemory,
+    ) -> Tuple[SharedMemory, EmuStats]:
+        assert _FAST_LIB is not None and self._c_prog_buf is not None
+        bx, by, bz = block
+        cx, cy, cz = ctaid
+        gmem_arr, cbuf_arr, n_gmem, pins = self._build_mem_views()
+        smem_n = len(cta_smem.data)
+        smem_view = ctypes.c_uint8.from_buffer(cta_smem.data)
+        pins.append(smem_view)
+
+        st_c = _EmuStatsC()
+        st_c.smem_transactions = cta_smem.transactions
+        st_c.smem_bank_conflicts = cta_smem.bank_conflicts
+        st_c.smem_max_way = cta_smem.max_way
+        err_buf = ctypes.create_string_buffer(256)
+
+        args = _RunArgsC(
+            prog=ctypes.addressof(self._c_prog_buf),
+            sb_precomp=ctypes.addressof(self._c_sb_buf) if self._c_sb_buf is not None else 0,
+            base_pc=self.base_pc,
+            n_instrs=len(self.prog),
+            max_steps=self.max_steps,
+            check_scoreboard=1 if self.check_scoreboard else 0,
+            n_gmem=n_gmem,
+            gmem=ctypes.addressof(gmem_arr),
+            cbuf=ctypes.addressof(cbuf_arr),
+            smem_data=ctypes.addressof(smem_view),
+            smem_size=smem_n,
+            bx=bx, by=by, bz=bz,
+            cx=cx, cy=cy, cz=cz,
+            stats=ctypes.addressof(st_c),
+            err_buf=ctypes.addressof(err_buf),
+            err_buf_len=len(err_buf),
+        )
+        rc = _FAST_LIB.emu_run_cta(ctypes.byref(args))
+        del pins
+        if rc != 0:
+            self._raise_c_trap(rc, err_buf)
+
+        cta_smem.transactions = st_c.smem_transactions
+        cta_smem.bank_conflicts = st_c.smem_bank_conflicts
+        cta_smem.max_way = st_c.smem_max_way
+        stats = EmuStats(
+            instructions_executed=st_c.instructions_executed,
+            warp_steps=st_c.warp_steps,
+            smem_transactions=st_c.smem_transactions,
+            smem_bank_conflicts=st_c.smem_bank_conflicts,
+            smem_max_way=st_c.smem_max_way,
+            global_loads=st_c.global_loads,
+            global_stores=st_c.global_stores,
+            hmma_steps=st_c.hmma_steps,
+            bar_syncs=st_c.bar_syncs,
+        )
+        return cta_smem, stats
+
+    def _run_grid_c(
+        self,
+        grid: Tuple[int, int, int],
+        block: Tuple[int, int, int],
+    ) -> EmuStats:
+        assert _FAST_LIB is not None and self._c_prog_buf is not None
+        gx, gy, gz = grid
+        bx, by, bz = block
+        if bx <= 0 or by <= 0 or bz <= 0 or bx * by * bz > 1024:
+            raise ValueError(f"invalid CTA block dimensions {block}")
+        if self.smem_size <= 0 or self.smem_size % 4 != 0:
+            raise ValueError("SMEM size must be a positive multiple of 4 bytes")
+        gmem_arr, cbuf_arr, n_gmem, pins = self._build_mem_views()
+
+        st_c = _EmuStatsC()
+        err_buf = ctypes.create_string_buffer(256)
+        args = _RunArgsC(
+            prog=ctypes.addressof(self._c_prog_buf),
+            sb_precomp=ctypes.addressof(self._c_sb_buf) if self._c_sb_buf is not None else 0,
+            base_pc=self.base_pc,
+            n_instrs=len(self.prog),
+            max_steps=self.max_steps,
+            check_scoreboard=1 if self.check_scoreboard else 0,
+            n_gmem=n_gmem,
+            gmem=ctypes.addressof(gmem_arr),
+            cbuf=ctypes.addressof(cbuf_arr),
+            smem_data=0,
+            smem_size=self.smem_size,
+            bx=bx, by=by, bz=bz,
+            cx=gx, cy=gy, cz=gz,
+            stats=ctypes.addressof(st_c),
+            err_buf=ctypes.addressof(err_buf),
+            err_buf_len=len(err_buf),
+        )
+        rc = _FAST_LIB.emu_run_grid(ctypes.byref(args))
+        del pins
+        if rc != 0:
+            self._raise_c_trap(rc, err_buf)
+
+        return EmuStats(
+            instructions_executed=st_c.instructions_executed,
+            warp_steps=st_c.warp_steps,
+            smem_transactions=st_c.smem_transactions,
+            smem_bank_conflicts=st_c.smem_bank_conflicts,
+            smem_max_way=st_c.smem_max_way,
+            global_loads=st_c.global_loads,
+            global_stores=st_c.global_stores,
+            hmma_steps=st_c.hmma_steps,
+            bar_syncs=st_c.bar_syncs,
+        )
+
     # --- Public Execution Entrypoints ---
 
     def run_cta(
@@ -3739,6 +4364,10 @@ class Sm70Emulator:
         bx, by, bz = block
         if bx <= 0 or by <= 0 or bz <= 0 or bx * by * bz > 1024:
             raise ValueError(f"invalid CTA block dimensions {block}")
+        cta_smem = smem if smem is not None else SharedMemory(self.smem_size)
+        if self._can_use_c(cta_smem):
+            return self._run_cta_c(block, ctaid, cta_smem)
+
         total_threads = bx * by * bz
         tids: List[Tuple[int, int, int]] = []
         for tz in range(bz):
@@ -3755,7 +4384,6 @@ class Sm70Emulator:
                 slot_tids.append(tids[flat] if flat < total_threads else None)
             warps.append(_Warp(w, slot_tids, ctaid, self.base_pc))
 
-        cta_smem = smem if smem is not None else SharedMemory(self.smem_size)
         stats = EmuStats()
         steps = 0
 
@@ -3821,6 +4449,8 @@ class Sm70Emulator:
         gx, gy, gz = grid
         if gx <= 0 or gy <= 0 or gz <= 0:
             raise ValueError(f"invalid grid dimensions {grid}")
+        if self._can_use_c():
+            return self._run_grid_c(grid, block)
         total = EmuStats()
         for cz in range(gz):
             for cy in range(gy):
@@ -3868,4 +4498,6 @@ __all__ = [
     "hmma_v100_dot4_f32",
     "hmma_v100_dot4_f32_f16",
     "hmma_v100_dot4_f16",
+    "c_accel_available",
+    "c_accel_active",
 ]
